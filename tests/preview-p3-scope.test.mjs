@@ -9,27 +9,55 @@ import test from "node:test";
 import { gzipSync } from "node:zlib";
 import { parse } from "yaml";
 import {
+	at,
+	firstSubmissionFixture,
+	fullSchedule,
+	interruptedFile,
+	isolatedSubmission,
+	measurementFile,
+	measurementFixture,
+	minute,
+	mockMeasurementCheckout,
+	networkReceipt,
+	networkTestPin,
+	overlapFixture,
+	postInstallOriginFixture,
+	receiptPublicPin,
+	releaseReceipt,
+	reservedMeasurement,
+	reviewedP3Fixture,
+	sealedTestInput,
+	takeoverFixture,
+} from "./support/p3-reviewed-scope.mjs";
+
+const isolatedScope = await isolatedSubmission();
+const {
 	NetworkPolicyProbeError,
-	main as probe,
-} from "../deploy/ack/networkpolicy-probe.mjs";
-import {
+	settleProbeV1,
+	main: probe,
+} = await import("../deploy/ack/networkpolicy-probe.mjs");
+const {
+	firstNetworkSnapshot,
+	firstNetworkSource,
+	firstNetworkUpdate,
+	firstNetworkKey,
 	decodePreviewConfigurationPackage,
 	encodePreviewConfigurationPackage,
 	packageSha256,
-} from "../deploy/ack/preview-configuration-package.ts";
-import { deployPreview } from "../deploy/ack/preview-deploy.ts";
-import {
-	checkBrowserSiteBeforeImages,
-	publishInputs,
-	readInputs,
-} from "../deploy/ack/preview-deployment-inputs.ts";
-import {
+} = await import("../deploy/ack/preview-configuration-package.ts");
+const { deployPreview } = await import("../deploy/ack/preview-deploy.ts");
+const { checkBrowserSiteBeforeImages, publishInputs, readInputs } =
+	await import("../deploy/ack/preview-deployment-inputs.ts");
+const {
 	checkInitialApply,
 	initialMaterialWindow,
 	initialPreflightWindow,
 	initialScope,
-} from "../deploy/ack/preview-initial-evidence.ts";
-import {
+} = await import("../deploy/ack/preview-initial-evidence.ts");
+const { supplyApplyHistory, supplyExecutorHistory } = await import(
+	"../deploy/ack/preview-p3-history.ts"
+);
+const {
 	checkProbeBudget,
 	currentP3Scope,
 	p3NamespaceUidSha256,
@@ -38,37 +66,24 @@ import {
 	readPublisherP3Scope,
 	readReviewedP3Scope,
 	reviewedP3Window,
-} from "../deploy/ack/preview-p3-scope.ts";
-import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
-import {
-	cluster,
-	virtualNode,
-} from "./support/networkpolicy-probe-cluster.mjs";
-import {
-	liveCluster,
-	measureInitialPackage,
-	ordinary,
-} from "./support/p3-initial-network.mjs";
-import { initialImage, initialStatus } from "./support/p3-initial-probe.mjs";
-import { p3Release } from "./support/p3-preview-release.mjs";
-import {
-	at,
-	fullSchedule,
-	interruptedFile,
-	measurementFile,
-	measurementFixture,
-	minute,
-	mockMeasurementCheckout,
-	overlapFixture,
-	postInstallOriginFixture,
-	reviewedP3Fixture,
-	takeoverFixture,
-} from "./support/p3-reviewed-scope.mjs";
-import {
-	fixtureClusterUid,
-	fixtureNamespaceUid,
-	publisher,
-} from "./support/preview-input-publisher.mjs";
+	reviewedPrepareClock,
+} = isolatedScope;
+const { p3Deadline } = await import("../deploy/ack/preview-p3-sequence.ts");
+const { cluster, virtualNode } = await import(
+	"./support/networkpolicy-probe-cluster.mjs"
+);
+const { historyFixture } = await import("./support/p3-executor-history.mjs");
+const { liveCluster, measureInitialPackage, ordinary } = await import(
+	"./support/p3-initial-network.mjs"
+);
+const { initialImage, initialStatus } = await import(
+	"./support/p3-initial-probe.mjs"
+);
+const { p3Release } = await import("./support/p3-preview-release.mjs");
+
+const { fixtureClusterUid, fixtureNamespaceUid, publisher } = await import(
+	"./support/preview-input-publisher.mjs"
+);
 
 const invalid = /PREVIEW_P3_SCOPE_UNVERIFIED/;
 const parent = "51381248650";
@@ -846,6 +861,11 @@ function protectedTree(t, f, local, lost, checkout) {
 		f.omitInterrupted ? undefined : f.interrupted?.bytes,
 	);
 	t.mock.method(fs, "readFileSync", (path, ...args) => {
+		if (
+			f.submission &&
+			path?.href === new URL("../" + f.submission.file, import.meta.url).href
+		)
+			return Buffer.from(f.submission.bytes);
 		if (f.draft && path === f.draft) f.draftReads++;
 		if (f.previous && path?.href === extra.href) return Buffer.from(f.bytes);
 		if (f.interrupted && path?.href === stopped.href)
@@ -901,16 +921,52 @@ function protectedTree(t, f, local, lost, checkout) {
 				},
 				performance.now() + options.timeout,
 			);
-			return JSON.stringify({ ...checked, stamp });
+			return JSON.stringify({
+				...checked,
+				stamp,
+				...(checked.scope.measurement && {
+					reservation: f.reservation ?? "8".repeat(64),
+				}),
+			});
 		}
 		if (local && bin === "gh") {
 			f.executorRequests.push(args);
 			throw checkoutBoundary;
 		}
+		if (
+			f.gate &&
+			bin === "git" &&
+			args[0] === "-C" &&
+			args[1] === f.graph.source
+		)
+			return f.graph.run(["--no-replace-objects", ...args], {
+				...options,
+				env: {
+					PATH: "/usr/bin:/bin",
+					GIT_ALLOW_PROTOCOL: "",
+					GIT_NO_LAZY_FETCH: "1",
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_CONFIG_GLOBAL: "/dev/null",
+				},
+			});
+		if (
+			f.gate &&
+			bin === process.execPath &&
+			args[0] ===
+				join(f.graph.source, "deploy/ack/networkpolicy-enforcement.mjs")
+		)
+			return f.gate(execute, args, options);
 		if (checkout && bin === "git" && args.includes("--no-replace-objects"))
 			return checkout(args, options);
 		if (checkout && bin === "tar" && args[0] === "-xf")
 			return execute(bin, args, options);
+		if (bin === "kubectl" && f.networkWrite) {
+			assert(options.env.PATH.startsWith(join(local.dir, "fake-bin") + ":"));
+			if (args.includes("patch"))
+				return simulateProtectedWrite(f, local, args, options);
+			if (args.includes("secret"))
+				f.networkWrite.reads.push(args[args.indexOf("secret") + 1]);
+		}
 		if (bin === "kubectl" && lost && options.env.PATH === lost.env.PATH) {
 			const result = execute(bin, args, options);
 			if (args.includes("patch")) throw new Error("response lost");
@@ -920,7 +976,8 @@ function protectedTree(t, f, local, lost, checkout) {
 			local &&
 			((bin === "git" && ["rev-parse", "archive"].includes(args[0])) ||
 				(bin === "tar" && args[0] === "-xf") ||
-				(bin === "helm" && args[0] === "template") ||
+				(bin === "helm" &&
+					(args[0] === "template" || (f.gate && args[0] === "lint"))) ||
 				(bin === process.execPath &&
 					["--permission", "--check"].includes(args[0])) ||
 				(bin === "kubectl" &&
@@ -935,6 +992,15 @@ function protectedTree(t, f, local, lost, checkout) {
 		const route = args.at(-1).slice(origin.length);
 		const json = JSON.stringify(f.get(route));
 		if (args.at(-2) === "\n%{http_code}") return json + "\n200";
+		if (args.at(-2) === "\n%{http_code} %header{link}") {
+			assert(route.startsWith("issues/6045/comments?since="));
+			assert(
+				options.timeout > 0 &&
+					options.timeout <= 5000 &&
+					options.maxBuffer === 512 * 1024,
+			);
+			return json + "\n200 " + (f.pageLinks?.(route) ?? "");
+		}
 		assert.equal(
 			args.at(-2),
 			"\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}",
@@ -947,6 +1013,1276 @@ function protectedTree(t, f, local, lost, checkout) {
 		t.mock.restoreAll();
 		syncBuiltinESMExports();
 	});
+}
+
+// Use the ordinary commands against a fresh, disconnected four-node API.
+// The caller's first terminal records are separate from steps/*.done.
+// Mutations are pre-effect refusals or observations on a retained copy.
+async function independentMeasurement(t, h, batch, io, scope) {
+	const {
+		provideFirstNetworkMeasurement,
+		confirmFirstNetworkHandoff,
+		initialProbeInputs,
+	} = await import("../deploy/ack/preview-initial-network.ts");
+	const { f } = batch;
+	const {
+		executorSha,
+		reviewId,
+		measurement: { reservedAt },
+	} = scope;
+	const key = { executorSha, reviewId, reservedAt };
+	const runId = "nw" + executorSha.slice(0, 10);
+	const dir = join(
+		h.root,
+		".local/state/agent-infra/private/p3-6045-first-network",
+	);
+	const parent = join(h.root, ".local/state/dev-agents/agent-infra");
+	const shared = join(parent, "p3-6045-first-network");
+	for (const path of [dir, parent])
+		fs.mkdirSync(path, { recursive: true, mode: 0o700 });
+	const old = () =>
+		fs
+			.readdirSync(h.fence)
+			.sort()
+			.map((name) => [name, fs.readFileSync(join(h.fence, name))]);
+	const historical = old();
+	const prior = new Map();
+	const held = h.state.retained;
+	const fixed = {
+		...key,
+		installationSha256: scope.installationSha256,
+		bindingSha256: scope.bindingSha256,
+		validFrom: scope.start,
+		expiresAt: scope.expiresAt,
+		workflows: [],
+		cancellations: [],
+		unresolved: [],
+	};
+	const release = join(shared, "complete");
+	const counters = {
+		current: 0,
+		originals: 0,
+		answer: 0,
+		kube: 0,
+		deletes: 0,
+		samples: 0,
+	};
+	const readings = () => [
+		f.identities,
+		f.reads.length,
+		f.guards,
+		...Object.values(counters),
+	];
+	const rows = [];
+	const rounds = new Map();
+	const read = (round, method) => {
+		assert(Object.isFrozen(round));
+		assert.deepEqual(Object.keys(round), ["end", "until"]);
+		assert(Number.isSafeInteger(round.until) && round.until > Date.now());
+		assert(
+			round.end > performance.now() && round.end <= performance.now() + 55_000,
+		);
+		const sequence = rounds.get(round) ?? [];
+		sequence.push(method);
+		rounds.set(round, sequence);
+	};
+	const measure = async (step, callback) => {
+		const start = readings();
+		const before = rounds.size;
+		const began = performance.now();
+		let value;
+		try {
+			value = await callback();
+		} catch (error) {
+			t.diagnostic(
+				"independent step " +
+					step +
+					" stopped at " +
+					JSON.stringify(readings().map((n, i) => n - start[i])),
+			);
+			throw error;
+		}
+		const delta = readings().map((n, i) => n - start[i]);
+		rows.push([step, ...delta, Math.round(performance.now() - began)]);
+		const decisions = [...rounds.values()].slice(before);
+		const noReview = ["cleanup", "confirm"].includes(step);
+		const samples = delta[8];
+		const count =
+			step === "cleanup"
+				? 0
+				: step === "confirm"
+					? 2
+					: step === "render" || step.startsWith("retire-")
+						? 5
+						: 4 + 2 * samples;
+		assert.equal(delta[3], count, step);
+		assert.equal(decisions.length, count, step);
+		if (!noReview) {
+			assert.deepEqual(decisions[0], ["current", "originals"]);
+			const first = step === "render" ? 2 : 1;
+			const answers = [...prior.keys()].filter((name) => name !== "cleanup");
+			if (step === "handoff") answers.push("cleanup");
+			assert.deepEqual(decisions[first], [...answers, "current"]);
+			for (const [i, calls] of decisions.entries())
+				if (i && i !== first) assert.deepEqual(calls, ["current"]);
+		} else if (step === "confirm") {
+			const answers = [...prior.keys()].filter((name) => name !== "cleanup");
+			assert.deepEqual(decisions, [
+				["current"],
+				[...answers, "cleanup", "current"],
+			]);
+		}
+		assert.equal(delta[0], noReview ? 0 : 1);
+		assert.equal(delta[1], noReview ? 0 : 3);
+		assert.equal(delta[4], noReview ? 0 : 1);
+		if (noReview) assert.equal(delta[2], 0);
+		else assert.deepEqual(f.reads.slice(-3), probeRoutes(f));
+		return value;
+	};
+	t.after(() =>
+		t.diagnostic(
+			"independent rows: step, account, repo, probe-current, current, originals, answer, kube-reads, deletes, exec, ms " +
+				JSON.stringify(rows),
+		),
+	);
+	process.env.ACK_P3_EXECUTOR_SHA = executorSha;
+	const world = cluster();
+	// This is a separate generation of objects. Preserve the candidate nodes.
+	for (let n = 0; n < 40; n++)
+		world.apply({
+			kind: "NetworkPolicy",
+			metadata: { name: "historical", labels: {} },
+		});
+	world.objects.clear();
+	world.nodes.push(
+		virtualNode("virtual-kubelet-cn-hangzhou-k", 3),
+		virtualNode("virtual-kubelet-cn-hangzhou-l", 4),
+	);
+	const api = liveCluster(h.next, world, "51381248649/1");
+	const tools = {
+		kubectl(args, body) {
+			if (args[0] === "delete") counters.deletes++;
+			else {
+				assert.equal(args[0], "get");
+				counters.kube++;
+			}
+			return api.kubectl(args, body);
+		},
+		async exec(request) {
+			const sample = ++counters.samples;
+			const value = await world.exec(request);
+			// nonWorker on the first node: 2 blocked, error, then 3 blocked.
+			return sample === 4 ? JSON.stringify({ outcome: "error" }) : value;
+		},
+		sleep: async (ms) => {
+			assert.equal(ms, 5000);
+			t.mock.timers.tick(ms);
+		},
+		readChart: () => join(process.cwd(), "deploy/ack/chart"),
+	};
+	const launch = (command, ...args) =>
+		probe([command, "--dir", dir, ...args], tools);
+	const turn = async (step, command, ...args) => {
+		assert(!prior.has(step));
+		const result = await measure(step, () => launch(command, ...args));
+		prior.set(step, {
+			...key,
+			runId,
+			step,
+			exitCode: 0,
+			signal: null,
+			result: structuredClone(result),
+		});
+		return result;
+	};
+	let alterAnswer;
+	let alterSource;
+	let alterCurrent;
+	const detach = provideFirstNetworkMeasurement({
+		originals(request, round) {
+			read(round, "originals");
+			assert.deepEqual(request, key);
+			counters.originals++;
+			const result = {
+				source: JSON.stringify(io.source, null, 2) + "\n",
+				material: JSON.stringify(io.material) + "\n",
+				inboxFile: held.inboxFile,
+				pullRevision: held.pullRevision,
+			};
+			alterSource?.(result);
+			return result;
+		},
+		current(request, round) {
+			read(round, "current");
+			assert.deepEqual(request, key);
+			counters.current++;
+			const response = structuredClone(fixed);
+			alterCurrent?.(response, round);
+			return response;
+		},
+		answer(request, round) {
+			read(round, request.step);
+			assert.deepEqual(request, { ...key, runId, step: request.step });
+			counters.answer++;
+			const response = structuredClone(prior.get(request.step));
+			alterAnswer?.(response);
+			return response;
+		},
+	});
+	t.after(detach);
+	const atProbe = f.now - 120_000 - 16_000 - 19 * 5_000;
+	const boundary = scope.applyDeadline - (870 + 80) * minute;
+	for (const action of ["probe", "retire-deny", "retire-recovery"]) {
+		t.mock.timers.setTime(boundary - 1);
+		const admitted = currentP3Scope(executorSha, action);
+		assert.equal(admitted.action, action);
+		const clock = reviewedP3Window(admitted);
+		t.mock.timers.setTime(boundary);
+		assert.throws(clock.check, invalid);
+		assert.throws(() => currentP3Scope(executorSha, action), invalid);
+	}
+	t.mock.timers.setTime(atProbe);
+	assert.throws(() => currentP3Scope(executorSha, "acquire"), invalid);
+	const render = () => launch("render", "--run-id", runId);
+	for (const field of ["workflows", "cancellations", "unresolved"]) {
+		fixed[field].push("unknown");
+		await assert.rejects(render);
+		fixed[field].pop();
+	}
+	for (const change of [
+		(v) => (v.source = v.source.slice(0, -2)),
+		(v) => (v.material = v.material.slice(0, -2)),
+		(v) => (v.pullRevision += "x"),
+		(v) => (v.inboxFile = h.files.draft),
+		(v) => {
+			const s = JSON.parse(v.source);
+			s.metadata.resourceVersion = "99";
+			v.source = JSON.stringify(s);
+		},
+	]) {
+		alterSource = change;
+		await assert.rejects(render);
+	}
+	alterSource = undefined;
+	await assert.rejects(() => launch("render", "--run-id", "test2026"));
+	assert(!fs.existsSync(shared));
+	assert.deepEqual(fs.readdirSync(dir), []);
+	// Freshness is checked after the callback, including equality. No
+	// history, source, grant or running holder enables a second claim.
+	const monotonic = performance.now.bind(performance);
+	let late;
+	const clock = t.mock.method(performance, "now", () => late ?? monotonic());
+	try {
+		const approved = currentP3Scope(executorSha, "probe");
+		f.guard = () => {
+			late = monotonic() + 20_000;
+			return "8".repeat(64);
+		};
+		assert.throws(() => reviewedP3Window(approved), invalid);
+		delete f.guard;
+		late = undefined;
+		f.left = (route) => {
+			if (route === "branches/main") late = monotonic() + 20_000;
+			return 4999;
+		};
+		assert.throws(() => currentP3Scope(executorSha, "probe"), invalid);
+		assert.notEqual(late, undefined);
+		delete f.left;
+		late = undefined;
+		// Both calls name the same synthetic group. The FULL execution head
+		// must nevertheless change, even for a constant-byte fixture.
+		const otherHead =
+			executorSha.slice(0, -1) + (executorSha.endsWith("a") ? "b" : "a");
+		assert.notEqual(otherHead, executorSha);
+		assert.equal("nw" + otherHead.slice(0, 10), runId);
+		for (const [label, change] of [
+			[
+				"monotonic deadline",
+				(v, r) => {
+					late = r.end;
+				},
+			],
+			["wall deadline", (v, r) => t.mock.timers.setTime(r.until)],
+			[
+				"different full head",
+				(v) => {
+					v.executorSha = otherHead;
+				},
+			],
+			[
+				"missing unresolved",
+				(v) => {
+					delete v.unresolved;
+				},
+			],
+			[
+				"extra run",
+				(v) => {
+					v.workflows.push("new run on the last page");
+				},
+			],
+		]) {
+			const before = { ...counters };
+			let seen = 0;
+			let applied = false;
+			alterCurrent = (response, round) => {
+				if (++seen !== 2) return;
+				change(response, round);
+				applied = true;
+			};
+			await assert.rejects(render, /PREVIEW_INITIAL_NETWORK_INVALID/, label);
+			assert.equal(seen, 2, label);
+			assert(applied, label);
+			late = undefined;
+			t.mock.timers.setTime(atProbe);
+			assert.equal(counters.originals - before.originals, 1, label);
+			assert.equal(counters.answer, before.answer, label);
+			assert.equal(counters.samples, before.samples, label);
+			assert.equal(counters.deletes, before.deletes, label);
+			assert(!fs.existsSync(shared), label);
+			assert.deepEqual(fs.readdirSync(dir), [], label);
+			assert.deepEqual(old(), historical, label);
+		}
+	} finally {
+		clock.mock.restore();
+		alterCurrent = undefined;
+	}
+	const rendered = await turn("render", "render", "--run-id", runId);
+	assert.equal(rendered.nodes.length, 4);
+	assert.equal(rendered.files, 20);
+	assert.deepEqual(fs.readdirSync(shared), ["group"]);
+	const plan = JSON.parse(fs.readFileSync(join(dir, "run.json")));
+	assert.equal(plan.reviewId, scope.reviewId);
+	assert.equal(plan.initialNetwork.executorSha, executorSha);
+	assert.notEqual(plan.runId, "test2026");
+	const empty = join(h.root, "other-run");
+	fs.mkdirSync(empty, { mode: 0o700 });
+	await assert.rejects(() =>
+		probe(["render", "--dir", empty, "--run-id", runId], tools),
+	);
+	assert.deepEqual(fs.readdirSync(empty), []);
+	// Challenge the same pre/post sample checks without a cluster, a
+	// second operation, or opening a journal slot for a false result.
+	for (const mode of [
+		"wait",
+		"after",
+		"lost",
+		"expired",
+		"settle-wait",
+		"settle-return",
+	]) {
+		const inputs = initialProbeInputs(
+			process.env,
+			tools.kubectl,
+			tools.readChart,
+			"probe",
+			{ dir, command: "probe", node: 0, step: "allow" },
+		);
+		await inputs.measurement.verifySource();
+		let calls = 0;
+		let waits = 0;
+		const before = counters.current;
+		await assert.rejects(() =>
+			settleProbeV1({
+				expect: "connected",
+				beforeSample: inputs.window.check,
+				acceptSample: inputs.window.accepted,
+				sample: async () => {
+					calls++;
+					if (mode === "lost") throw Error("lost original");
+					if (mode === "after") fixed.cancellations.push("withdrawn");
+					if (mode === "expired") t.mock.timers.setTime(boundary);
+					if (mode === "settle-return") t.mock.timers.tick(120_000);
+					return mode === "wait" || mode === "settle-wait"
+						? "timeout"
+						: "connected";
+				},
+				sleep: async (ms) => {
+					assert.equal(ms, 5000);
+					waits++;
+					if (mode === "settle-wait") t.mock.timers.tick(120_000);
+					else fixed.unresolved.push("last page changed");
+				},
+			}),
+		);
+		assert.equal(calls, 1);
+		assert.equal(waits, mode.endsWith("wait") ? 1 : 0);
+		assert.equal(
+			counters.current - before,
+			mode === "wait" ? 3 : mode === "after" || mode === "settle-wait" ? 2 : 1,
+		);
+		t.mock.timers.setTime(atProbe);
+		fixed.cancellations.length = 0;
+		fixed.unresolved.length = 0;
+		assert(!fs.existsSync(join(dir, "steps", "1.start")));
+	}
+	const first = () => launch("probe", "--node", "0", "--step", "allow");
+	for (const [label, change] of [
+		[
+			"exit",
+			(v) => {
+				v.exitCode = 1;
+			},
+		],
+		[
+			"signal",
+			(v) => {
+				v.signal = "SIGTERM";
+			},
+		],
+		[
+			"historical head",
+			(v) => {
+				v.executorSha = scope.measurement.executorSha;
+			},
+		],
+		[
+			"historical run",
+			(v) => {
+				v.runId = "test2026";
+			},
+		],
+		[
+			"reservation",
+			(v) => {
+				v.reservedAt++;
+			},
+		],
+		[
+			"output",
+			(v) => {
+				v.result.files--;
+			},
+		],
+		[
+			"lost",
+			(v) => {
+				delete v.result;
+			},
+		],
+	]) {
+		const before = { ...counters };
+		let original;
+		alterAnswer = (response) => {
+			change(response);
+			original = response;
+		};
+		await assert.rejects(first, /PREVIEW_INITIAL_NETWORK_INVALID/, label);
+		assert.equal(counters.answer - before.answer, 1, label);
+		assert.equal(original.step, "render", label);
+		assert.notDeepEqual(original, prior.get("render"), label);
+		assert.equal(counters.samples, before.samples, label);
+		assert.equal(counters.deletes, before.deletes, label);
+		assert(!fs.existsSync(join(dir, "steps", "1.start")), label);
+	}
+	alterAnswer = undefined;
+	assert.equal(counters.samples, 0);
+	assert(!fs.existsSync(join(dir, "steps", "1.start")));
+	for (const { index, names } of plan.nodes) {
+		const apply = (file) =>
+			world.apply(
+				parse(
+					fs.readFileSync(
+						join(dir, "manifests/n" + index, file + ".yaml"),
+						"utf8",
+					),
+				),
+			);
+		const sample = (step) => {
+			t.mock.timers.tick(1000);
+			return turn(
+				"probe-" + index + "-" + step,
+				"probe",
+				"--node",
+				String(index),
+				"--step",
+				step,
+			);
+		};
+		const retire = (step) =>
+			turn(
+				"retire-" + step + "-" + index,
+				"retire-policy",
+				"--node",
+				String(index),
+				"--step",
+				step,
+			);
+		for (const file of [
+			"target.deployment",
+			"source-worker.pod",
+			"source-other.pod",
+			"policy-original",
+		])
+			apply(file);
+		initialStatus(world, names, h.next.namespace);
+		await sample("allow");
+		await sample("nonWorker");
+		const a = await retire("deny");
+		apply("policy-deny");
+		await sample("deny");
+		const b = await retire("recovery");
+		apply("policy-original");
+		await sample("recovery");
+		const measured = JSON.parse(
+			fs.readFileSync(join(dir, "results/n" + index + ".json")),
+		);
+		if (index === 0)
+			assert.deepEqual(
+				measured.steps.nonWorker.samples.map((item) => item.outcome),
+				["timeout", "timeout", "error", "timeout", "timeout", "timeout"],
+			);
+		assert.equal(
+			new Set([a.uid, b.uid, measured.steps.recovery.policyUid]).size,
+			3,
+		);
+		assert(a.resourceVersion && b.resourceVersion);
+	}
+	assert.equal(counters.samples, 35);
+	const assembly = await turn("assemble", "assemble", "--valid-hours", "24");
+	assert.equal(assembly.gate, "passed");
+	assert.equal(counters.deletes, 8);
+	const raw = fs.readFileSync(join(dir, "evidence.json"));
+	assert.equal(Date.parse(JSON.parse(raw).observedAt), f.now - 120_000);
+	assert.equal(assembly.evidenceSha256, packageSha256(raw));
+	assert.deepEqual(
+		raw,
+		Buffer.from(JSON.stringify(JSON.parse(raw), null, 2) + "\n"),
+	);
+	const output = join(h.inbox, "forbidden.json");
+	await assert.rejects(() =>
+		launch(
+			"seal",
+			"--out",
+			output,
+			"--evidence-sha256",
+			assembly.evidenceSha256,
+		),
+	);
+	assert(!fs.existsSync(output));
+	// Cleanup is governed by its own authority and runs outside the new
+	// work admission path. A subsequent empty observation cannot replace it.
+	fixed.unresolved.push("new action prohibited");
+	const cleaned = await turn("cleanup", "cleanup");
+	fixed.unresolved.pop();
+	assert.equal(cleaned.deleted.length, 16);
+	assert.equal(new Set(cleaned.deleted.map((record) => record.uid)).size, 16);
+	assert(
+		cleaned.deleted.every((r) => r.resourceVersion && r.status === "absent"),
+	);
+	assert.equal(world.objects.size, 0);
+	assert.equal(counters.deletes, 24);
+	assert(!fs.existsSync(release));
+	const beforeCleanupAnswer = counters.answer;
+	alterAnswer = (v) => {
+		if (v.step === "cleanup") v.result.deleted.pop();
+	};
+	await assert.rejects(
+		() => launch("handoff"),
+		/PREVIEW_INITIAL_NETWORK_INVALID/,
+	);
+	assert.equal(counters.answer - beforeCleanupAnswer, 27);
+	assert(!fs.existsSync(release));
+	alterAnswer = undefined;
+	await assert.rejects(() => launch("handoff", "--out", output));
+	assert(!fs.existsSync(join(dir, "steps", "26.start")));
+	assert.deepEqual(await turn("handoff", "handoff"), {
+		status: "handed-off",
+		runId,
+	});
+	assert(!fs.existsSync(release));
+	const handed = await measure("confirm", () => confirmFirstNetworkHandoff());
+	assert.deepEqual(handed, raw);
+	assert.deepEqual(fs.readdirSync(shared).sort(), ["complete", "group"]);
+	assert.equal(prior.size, 28);
+	assert.equal(rows.length, 29);
+	assert.equal(
+		rows.reduce((n, row) => n + row[1] + row[2], 0),
+		108,
+	);
+	assert.equal(
+		rows.reduce((n, row) => n + row[4], 0),
+		119 + 2 * counters.samples,
+	);
+	assert.equal(
+		rows.reduce((n, row) => n + row[5], 0),
+		27,
+	);
+	assert.equal(
+		rows.reduce((n, row) => n + row[6], 0),
+		380,
+	);
+	assert.throws(confirmFirstNetworkHandoff);
+	assert.deepEqual(old(), historical);
+	io.verify();
+	t.mock.timers.setTime(f.now);
+	return handed;
+}
+
+// Extend the original, synthetic four-node measurement. The old package,
+// both registration records and the material source remain byte-for-byte.
+async function simulateAttachment(
+	h,
+	batch,
+	io,
+	scope,
+	binding,
+	complete,
+	rawMeasurement,
+) {
+	const { f, local } = batch;
+	const source = structuredClone(io.source);
+	const material = structuredClone(io.material);
+	const { verifyNetworkPolicyEvidenceTime } = await import(
+		"../deploy/ack/networkpolicy-evidence.ts"
+	);
+	const { inspectInstallationEvidence } = await import(
+		"../deploy/ack/preview-initial-evidence.ts"
+	);
+	const historical = JSON.parse(
+		Buffer.from(complete.files[".secrets/p3/evidence.json"], "base64"),
+	);
+	const { reservedAt } = scope.measurement;
+	const elapsed = 4 * 4 * 1000;
+	const observedAt = Date.parse(historical.observedAt);
+	assert.equal(observedAt, reservedAt - minute + elapsed);
+	assert(observedAt < reservedAt);
+	assert.equal(
+		verifyNetworkPolicyEvidenceTime(historical, reservedAt).observedAt,
+		observedAt,
+	);
+	// The old fixture started at the reservation. Its last sample was
+	// 16 seconds too late. Keep that case as an explicit refusal.
+	const future = {
+		...historical,
+		observedAt: new Date(reservedAt + elapsed).toISOString(),
+		expiresAt: new Date(
+			Date.parse(historical.expiresAt) + minute,
+		).toISOString(),
+	};
+	assert.throws(() => verifyNetworkPolicyEvidenceTime(future, reservedAt), {
+		code: "EVIDENCE_INVALID",
+	});
+	const value = rawMeasurement
+		? JSON.parse(rawMeasurement)
+		: structuredClone(historical);
+	if (rawMeasurement) {
+		assert.equal(value.namespace.initialNetwork.executorSha, f.executorSha);
+		assert.equal(Date.parse(value.observedAt), f.now - 120000);
+	} else {
+		value.namespace.initialNetwork.executorSha = f.executorSha;
+		value.observedAt = new Date(f.now - 120000).toISOString();
+		value.expiresAt = new Date(f.now - 120000 + 86400000).toISOString();
+	}
+	const { uid, resourceVersion: rv0 } = source.metadata;
+	const rv1 = String(Number(rv0) + 1);
+	const options = {
+		uid,
+		rv0,
+		rv1,
+		configuration: binding,
+		bytes: rawMeasurement ?? Buffer.from(JSON.stringify(value, null, 2) + "\n"),
+	};
+	const sealed = sealedTestInput(f, scope, options);
+	const before = { ...sealed.input, source: { uid, resourceVersion: rv0 } };
+	assert.deepEqual(
+		isolatedScope.firstNetworkBeforeUpdate(scope, before),
+		options.bytes,
+	);
+	const inspected = inspectInstallationEvidence(complete, scope, before);
+	assert.equal(inspected.observedAt, value.observedAt);
+	assert.equal(inspected.namespace.initialNetwork.executorSha, f.executorSha);
+	const held = h.state.retained;
+	const original = {
+		pullRevision: held.pullRevision,
+		inboxFile: held.inboxFile,
+		delivery: fs.readFileSync(held.inboxFile),
+	};
+	const read = (step) =>
+		JSON.parse(fs.readFileSync(join(h.fence, step + ".done")));
+	const history = {
+		seal: read(26),
+		configured: read(27),
+		supply: read(28),
+		materials: read(29),
+	};
+	const error = /PREVIEW_P3_PROTECTED_SOURCE_UNVERIFIED/u;
+	const stage = (records = history) =>
+		firstNetworkSource(
+			JSON.stringify(source),
+			JSON.stringify(material),
+			records,
+			original,
+			scope,
+		);
+	for (const change of [
+		(v) => (v.seal.sealed = "0".repeat(64)),
+		(v) => (v.configured.resourceVersion = rv1),
+		(v) => (v.supply.delivery = "0".repeat(64)),
+		(v) => (v.materials.resourceVersion = rv0),
+	]) {
+		const bad = structuredClone(history);
+		change(bad);
+		await assert.rejects(stage(bad), error);
+	}
+	const envelope = Buffer.from(sealed.input.encoded, "base64");
+	const plan = await stage();
+	const operation = plan(envelope);
+	const answer = JSON.parse(operation.request);
+	assert.deepEqual(answer.metadata, source.metadata);
+	assert.deepEqual(answer.data, {
+		...source.data,
+		[firstNetworkKey]: sealed.input.encoded,
+	});
+	answer.metadata.resourceVersion = rv1;
+	const raw = JSON.stringify(answer);
+	const retained = JSON.stringify(material);
+	assert.throws(() => plan(envelope), error);
+	const current = operation.received(raw, raw, retained);
+	assert.throws(() => operation.received(raw, raw, retained), error);
+	current(raw, retained);
+	assert.throws(() => current(raw.slice(0, -1), retained), error);
+	assert.throws(
+		() =>
+			current(
+				raw,
+				JSON.stringify({
+					...material,
+					metadata: { ...material.metadata, resourceVersion: "991" },
+				}),
+			),
+		error,
+	);
+	const different = JSON.stringify({
+		...answer,
+		metadata: { ...answer.metadata, resourceVersion: "992" },
+	});
+	assert.throws(() => current(different, retained), error);
+	for (const [reply, readback, m] of [
+		["", raw, retained],
+		[raw, raw.slice(0, -1), retained],
+		[raw, different, retained],
+		[raw, raw, ""],
+	]) {
+		const trial = (await stage())(envelope);
+		assert.throws(() => trial.received(reply, readback, m), error);
+		assert.throws(() => trial.received(raw, raw, retained), error); // never retry a lost source answer
+	}
+	fs.writeFileSync(local.sourceFile, raw);
+	const target = JSON.parse(fs.readFileSync(local.secretFile));
+	target.apiVersion = "v1";
+	target.kind = "Secret";
+	target.data.kept = Buffer.from("preserved").toString("base64");
+	fs.writeFileSync(local.secretFile, JSON.stringify(target));
+	f.networkWrite = {
+		count: 0,
+		reads: [],
+		target,
+		value,
+		seal: sealed.input.encoded,
+		rv0,
+		rv1,
+		uid,
+	};
+	return networkReceipt(f, scope, undefined, false, sealed).baseline;
+}
+
+function simulateProtectedWrite(f, local, args, options) {
+	const state = f.networkWrite;
+	assert.equal(options.maxBuffer, 12 * 1024 * 1024);
+	assert.equal(args.at(-1), "json");
+	const request = JSON.parse(
+		fs.readFileSync(args[args.indexOf("--patch-file") + 1]),
+	);
+	const target = JSON.parse(fs.readFileSync(local.secretFile));
+	const { uid, resourceVersion } = target.metadata;
+	assert.deepEqual(request.metadata, { uid, resourceVersion });
+	assert.deepEqual(Object.keys(request.data).sort(), [
+		"binding.json",
+		"inputs.gz",
+		firstNetworkKey,
+	]);
+	assert.equal(request.data[firstNetworkKey], state.seal);
+	const binding = JSON.parse(
+		Buffer.from(request.data["binding.json"], "base64"),
+	);
+	assert.deepEqual(binding.sourceIdentity, {
+		uid: state.uid,
+		resourceVersion: state.rv1,
+	});
+	assert.equal(binding.networkEvidenceId, 990);
+	assert.equal(
+		binding.firstReceipt.split("\n")[0],
+		"P3-First-Submit-Receipt-v2",
+	);
+	assert.equal(++state.count, 1);
+	Object.assign(target.data, request.data);
+	target.metadata.resourceVersion = String(Number(resourceVersion) + 1);
+	const reply = JSON.stringify(target);
+	fs.writeFileSync(local.secretFile, reply);
+	if (state.lose) throw Error("lost");
+	return Buffer.from(reply);
+}
+
+// The transport for the real enforcement CLI can answer only the synthetic
+// cluster's named reads. No kubeconfig, live CLI or network is used.
+function syntheticGateReads() {
+	const original = child.execFileSync;
+	const { now, objects, nodes, namespace } = JSON.parse(
+		fs.readFileSync(process.env.P3_OBSERVATIONS),
+	);
+	Date.now = () => now;
+	child.execFileSync = (bin, args, options) => {
+		if (
+			bin === process.execPath &&
+			["--permission", "--check"].includes(args[0])
+		)
+			return original(bin, args, options);
+		if (bin === "helm") {
+			assert.equal(args[0], "template");
+			assert.equal(args[2], process.env.P3_SYNTHETIC_CHART);
+			return original(bin, args, options);
+		}
+		assert.equal(bin, "kubectl");
+		assert.deepEqual(args.slice(0, 4), [
+			"--request-timeout=20s",
+			"--namespace",
+			namespace,
+			"get",
+		]);
+		const [, , , , kind, name] = args;
+		if (kind === "nodes") return JSON.stringify({ items: nodes });
+		if (
+			[
+				"statefulsets,deployments,jobs",
+				"pods,deployments,replicasets",
+				"pods,statefulsets",
+			].includes(kind)
+		)
+			return '{"items":[]}';
+		const obj = objects[kind + "/" + name];
+		if (obj) return JSON.stringify(obj);
+		assert(args.includes("--ignore-not-found"), kind);
+		return "";
+	};
+	syncBuiltinESMExports();
+}
+
+async function renewedHelmGates(t, batch, complete, laneRoot, received) {
+	const { applyPreviewHelm } = await import(
+		"../deploy/ack/preview-helm-write.ts"
+	);
+	const { renderPreviewChart } = await import("../deploy/ack/preview-chart.ts");
+	const { runPreviewNetworkPolicy } = await import(
+		"../deploy/ack/preview-networkpolicy.ts"
+	);
+	const { networkPolicyEnvironment, writeRelease } = await import(
+		"../deploy/ack/preview-deploy.ts"
+	);
+	const { candidateReleaseManifests } = await import(
+		"./support/preview-candidate-archive.mjs"
+	);
+	const { f, local, x } = batch;
+	const work = fs.mkdtempSync(join(local.dir, "render-"));
+	const world = cluster();
+	world.nodes.push(
+		virtualNode("virtual-kubelet-cn-hangzhou-k", 3),
+		virtualNode("virtual-kubelet-cn-hangzhou-l", 4),
+	);
+	const { objects, kubectl, meta } = liveCluster(
+		complete,
+		world,
+		"51381248649/1",
+	);
+	meta.labels["agent-infra.agora.io/preview-status"] = "ready";
+	meta.finalizers = [];
+	const { namespace, namespaceUid } = complete;
+	const window = received.initialWindow;
+	const env = {
+		...batch.env,
+		...networkPolicyEnvironment(laneRoot, "p3", window),
+		GITHUB_WORKSPACE: f.graph.source,
+		AGENT_INFRA_RELEASE_FILE: join(work, "release.json"),
+		AGENT_INFRA_CHART_DIR: join(process.cwd(), "deploy/ack/chart"),
+		AGENT_INFRA_KUBECONFIG: join(work, "fixture"),
+	};
+	const source = JSON.parse(fs.readFileSync(x.output)).source;
+	assert.equal(source.sha, f.record.sourceSha);
+	const images = JSON.parse(
+		Buffer.from(complete.files["environments/p3/lane.json"], "base64"),
+	).images;
+	const manifests = candidateReleaseManifests(source.sha, {
+		codex: undefined,
+		claude: undefined,
+		opencode: undefined,
+		pi: undefined,
+	});
+	writeRelease(
+		env.AGENT_INFRA_RELEASE_FILE,
+		Buffer.from(JSON.stringify({ source, manifests })).toString("base64"),
+		x.inputs.branch,
+		source.sha,
+		images,
+		"p3",
+	);
+	fs.writeFileSync(env.AGENT_INFRA_KUBECONFIG, "{}", {
+		mode: 0o600,
+		flag: "wx",
+	});
+	const evidence = join(laneRoot, ".secrets/p3/p3-first-network-v1.json");
+	const raw = fs.readFileSync(evidence);
+	assert.deepEqual(JSON.parse(raw), f.networkWrite.value);
+	const observations = join(work, "observations.json");
+	objects["namespace/kube-system"] = {
+		metadata: { name: "kube-system", uid: f.clusterUid },
+	};
+	fs.writeFileSync(
+		observations,
+		JSON.stringify({ objects, nodes: world.nodes, namespace, now: Date.now() }),
+	);
+	const init = [
+		'import assert from "node:assert/strict";import child from "node:child_process";',
+		'import fs from "node:fs";import {syncBuiltinESMExports} from "node:module";',
+		"(" + syntheticGateReads.toString() + ")()",
+	].join("\n");
+	const checks = [];
+	const renders = [];
+	const passed = [];
+	const stop = new Error("both gates checked before mutation");
+	f.gate = (execute, [script, ...flags], options) => {
+		const actual = join(
+			process.cwd(),
+			"deploy/ack/networkpolicy-enforcement.mjs",
+		);
+		assert.deepEqual(fs.readFileSync(script), fs.readFileSync(actual));
+		assert.equal(options.env.ACK_NETWORKPOLICY_EVIDENCE_FILE, evidence);
+		assert.deepEqual(fs.readFileSync(evidence), raw);
+		assert.equal(options.env.ACK_RENDERED_MANIFEST_FILE, renders.at(-1).path);
+		assert.deepEqual(flags, checks.length % 2 === 0 ? ["--acs-rollout"] : []);
+		try {
+			const out = execute(
+				process.execPath,
+				[
+					"--import",
+					"data:text/javascript," + encodeURIComponent(init),
+					actual,
+					...flags,
+				],
+				{
+					...options,
+					env: {
+						...options.env,
+						P3_OBSERVATIONS: observations,
+						P3_SYNTHETIC_CHART: env.AGENT_INFRA_CHART_DIR,
+						PATH: process.env.PATH,
+						TMPDIR: work,
+					},
+				},
+			);
+			const result = JSON.parse(out.trim().split("\n").at(-1));
+			if (!flags.length) assert.deepEqual(result.requiredComputes, ["eci"]);
+			checks.push(result.status);
+			return out;
+		} catch (error) {
+			t.diagnostic(
+				"network gate " +
+					checks.length +
+					" " +
+					(error.stderr ?? error.message).toString().slice(0, 280),
+			);
+			throw error;
+		}
+	};
+	const input = {
+		env,
+		work,
+		namespaceUid,
+		log: join(work, "gates.log"),
+		slot: { id: "p3", laneRoot, kubeconfig: env.AGENT_INFRA_KUBECONFIG },
+		approved: { ingressClassName: "fixture-nginx", skillHubEnabled: false },
+		initialWindow: window,
+		initialConfigurationSha256: received.configuration,
+		kube(args) {
+			if (args[0] === "version")
+				return '{"serverVersion":{"gitVersion":"v1.36.0"}}';
+			if (args[0] === "get") {
+				if (args[1] === "secret" && args.includes("--ignore-not-found"))
+					return "";
+				if (args[1] === "ingress") return '{"items":[]}';
+				if (args[1] === "validatingadmissionpolicy") return "";
+				if (args[1] === "namespace")
+					return args[2] === "kube-system" ? f.clusterUid : kubectl(args);
+			}
+			assert.deepEqual(args.slice(0, 2), ["--namespace", namespace]);
+			return kubectl(args.slice(2));
+		},
+		helm(args) {
+			if (args[0] === "list") return "";
+			assert(["lint", "template"].includes(args[0]));
+			return child.execFileSync("helm", args, {
+				encoding: "utf8",
+				stdio: "pipe",
+			});
+		},
+		useMaterialWindow(current) {
+			assert.equal(current.reviewId, window.reviewId);
+			assert.equal(current.deadline, window.deadline);
+			passed.push(renders.at(-1).pending);
+			t.diagnostic(
+				(passed.at(-1) ? "pending" : "final") +
+					" initial and generic Helm gates passed",
+			);
+			if (passed.length === 2) throw stop;
+		},
+	};
+	await assert.rejects(
+		applyPreviewHelm(input, {
+			verifyPreviewPlatformAccess: () => true,
+			previewClusterInventory: () => ({ objects: [] }),
+			previewSingleAgentRelease: () => undefined,
+			bootstrapPreviewRegistryPull: () => {},
+			verifyRenderedPreviewRegistry: () => {},
+			verifyPreviewPullImages: () => {},
+			async renderPreviewChart(args) {
+				const candidate = await renderPreviewChart(args);
+				assert.equal(
+					candidate.manifest,
+					fs.readFileSync(candidate.manifestPath, "utf8"),
+				);
+				renders.push({
+					pending: args.options.pending,
+					path: candidate.manifestPath,
+				});
+				return candidate;
+			},
+			runPreviewNetworkPolicy(args) {
+				assert.equal(args.externalAgentAdmission, true);
+				runPreviewNetworkPolicy(args);
+			},
+			measurePreviewTemplatePreflight(args) {
+				assert.equal(args.initialRelay.reviewId, window.reviewId);
+				fs.writeFileSync(
+					join(
+						laneRoot,
+						".secrets/p3/config/worker/execution-capacity-profiles.json",
+					),
+					"{}",
+					{ mode: 0o600 },
+				);
+			},
+		}),
+		(e) => {
+			if (e !== stop) throw e;
+			return true;
+		},
+	);
+	assert.deepEqual(passed, [true, false]);
+	assert.deepEqual(checks, ["skipped", "passed", "skipped", "passed"]);
+	assert.deepEqual(fs.readFileSync(evidence), raw);
+	assert.notEqual(renders[0].path, renders[1].path);
+	const policy = await import("../deploy/ack/networkpolicy-enforcement.mjs");
+	for (const { path, pending } of renders) {
+		const renderedManifest = fs.readFileSync(path, "utf8");
+		const platformSessionAdmission = policy.readPlatformSessionAdmissionV1(
+			renderedManifest,
+			namespace,
+			kubectl,
+		);
+		const agent = policy.readPlatformAgentAdmissionV1(
+			renderedManifest,
+			namespace,
+			kubectl,
+			"p3",
+		);
+		const rendered = policy.renderedWorkloadPlacementV1(
+			renderedManifest,
+			namespace,
+			platformSessionAdmission,
+		);
+		const observed = policy.collectNetworkPolicyObservedV1(
+			namespace,
+			kubectl,
+			rendered,
+		);
+		const derived = await policy.deriveNetworkPolicyDeploymentConfigV1({
+			renderedManifest,
+			namespace,
+			platformSessionAdmission,
+		});
+		const actual = {
+			renderedManifest,
+			platformSessionAdmission,
+			platformAgentAdmissionSha256: agent.installationSha256,
+			evidence: JSON.parse(raw),
+			observed,
+			deploymentConfig: derived.config,
+			workerConfigurationSha256: derived.workerConfigurationSha256,
+		};
+		const verify = (input) => policy.validateNetworkPolicyEnforcementV1(input);
+		assert.equal(verify(actual).status, "passed");
+		assert.equal(actual.evidence.nodes.length, 4);
+		const probes = actual.evidence.probes;
+		assert.equal(probes.length, 4);
+		assert.equal(new Set(probes.map((p) => p.destination.nodeName)).size, 4);
+		for (const [drift, code] of [
+			[
+				(v) => (v.platformAgentAdmissionSha256 = "0".repeat(64)),
+				"AGENT_ADMISSION_UNPROVEN",
+			],
+			[
+				(v) => (v.observed.namespace.uid = f.clusterUid),
+				"EVIDENCE_SCOPE_MISMATCH",
+			],
+			[
+				(v) =>
+					(v.observed.nodes.find(
+						(n) => n.metadata.name === v.evidence.nodes[3].name,
+					).metadata.uid = namespaceUid),
+				"CANDIDATE_NODE_DRIFT",
+			],
+			[
+				(v) =>
+					(v.evidence.probes[0].policy.instantiatedSha256 = "0".repeat(64)),
+				"PROBE_POLICY_MISMATCH",
+			],
+			// A destination alone contradicts its retained runtime. To exercise
+			// coverage, move both names together and preserve every distinct UID.
+			[
+				(v) =>
+					(v.evidence.probes[0].destination.nodeName = "other-virtual-node"),
+				"EVIDENCE_INVALID",
+			],
+			[
+				(v) => {
+					const [probe, other] = v.evidence.probes;
+					probe.destination.nodeName = probe.runtime.target.nodeName =
+						other.destination.nodeName;
+				},
+				"CANDIDATE_NODE_UNPROBED",
+			],
+			[
+				(v) =>
+					(v.observed.nodes.find(
+						(n) => n.metadata.name === v.evidence.nodes[0].name,
+					).spec.taints = []),
+				"CANDIDATE_NODE_UNPROVEN",
+			],
+			[
+				(v) =>
+					(v.evidence.probes[0].policy.podLabels.target[
+						"agent-infra.agora.io/agent"
+					] = "forbidden"),
+				"PROBE_LABELS_FORBIDDEN",
+			],
+		]) {
+			const bad = structuredClone(actual);
+			drift(bad);
+			assert.throws(() => verify(bad), { code });
+		}
+		// A Service selects the real Worker plus an otherwise allowed probe.
+		// Keep the Worker and probe labels identical in the control.
+		const worker = rendered.documents.find(
+			(doc) =>
+				doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker",
+		);
+		worker.spec.template.metadata.labels["np/service"] = "worker";
+		const shared = structuredClone(actual);
+		shared.evidence.probes[0].policy.podLabels.target["np/service"] = "worker";
+		shared.renderedManifest = rendered.documents
+			.map((doc) => JSON.stringify(doc))
+			.join("\n---\n");
+		assert.equal(verify(shared).status, "passed");
+		shared.renderedManifest +=
+			"\n---\n" +
+			JSON.stringify({
+				apiVersion: "v1",
+				kind: "Service",
+				metadata: { name: "fixture-overlap", namespace },
+				spec: { selector: { "np/service": "worker" }, ports: [{ port: 80 }] },
+			});
+		assert.throws(() => verify(shared), { code: "PROBE_LABELS_FORBIDDEN" });
+		t.diagnostic(
+			(pending ? "pending" : "final") +
+				" candidate drift, complete node coverage and overlapping Service checks passed",
+		);
+	}
+}
+
+function independentReceiptReads(
+	batch,
+	lane,
+	configuration,
+	receiptIdentity,
+	renewed,
+) {
+	const { x, env, f, local } = batch;
+	const evidence = renewed ? "p3-first-network-v1.json" : "evidence.json";
+	const native = Object.fromEntries(
+		[
+			"GITHUB_RUN_ID",
+			"GITHUB_RUN_ATTEMPT",
+			"GITHUB_ACTOR_ID",
+			"GITHUB_EVENT_NAME",
+			"GITHUB_REPOSITORY",
+			"GITHUB_REF",
+			"GITHUB_REF_PROTECTED",
+			"GITHUB_SHA",
+			"GITHUB_WORKFLOW_REF",
+			"GITHUB_EVENT_PATH",
+			"PREVIEW_PRIVATE_SHA",
+			"PREVIEW_CONFIGURATION_VERSION",
+		].map((name) => [name, env[name]]),
+	);
+	const options = {
+		execution: x.env.GITHUB_SHA,
+		namespaceUid: f.namespaceUid,
+		installationId: f.installationId,
+		clusterUid: f.clusterUid,
+		materialVersion: f.record.materialVersion,
+		configurationVersion: f.record.configurationVersion,
+	};
+	for (const action of ["pending", "model", "final"]) {
+		const work = fs.mkdtempSync(join(local.dir, "review-"));
+		const payload = {
+			pin: receiptPublicPin(),
+			network: networkTestPin(),
+			options,
+			configuration,
+			root: lane,
+			work,
+			action,
+			reject: true,
+			env: {
+				...native,
+				AGENT_INFRA_P3_RECEIPT_IDENTITY: receiptIdentity,
+				AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: join(
+					lane,
+					".secrets/p3",
+					evidence,
+				),
+			},
+		};
+		const result = child.spawnSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				'import fs from "node:fs";import {receiptChild} from "./tests/support/p3-reviewed-scope.mjs"; console.log(await receiptChild(JSON.parse(fs.readFileSync(0,"utf8"))));',
+			],
+			{
+				input: JSON.stringify(payload),
+				env: {
+					PATH: process.env.PATH,
+					GIT_ALLOW_PROTOCOL: "",
+					TMPDIR: local.dir,
+				},
+				encoding: "utf8",
+				timeout: 30000,
+			},
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(result.stdout, action + "\n");
+	}
 }
 
 function publisherBatch(t, lost, scope = reviewedP3Fixture) {
@@ -1017,7 +2353,13 @@ function publisherBatch(t, lost, scope = reviewedP3Fixture) {
 	function selectReview(review) {
 		commands.clear();
 		Object.assign(f, review);
-		checkout = probeCheckout(t, f, "complete", execute);
+		if (f.submission) {
+			const graph = historyFixture(fs.realpathSync(local.dir), f, {
+				standalone: true,
+			});
+			checkout = graph.run;
+			if (f.withGate) f.graph = graph;
+		} else checkout = probeCheckout(t, f, "complete", execute);
 	}
 	return { x, f, local, env, previous, selectReview };
 }
@@ -1931,6 +3273,1448 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 });
 
 const prepareRoom = 5 * 30_000 + 1;
+
+test("first delivery retains the measured grant and reserves only eight strict successors", () => {
+	const f = firstSubmissionFixture();
+	const { reservedAt, measuredMerge, blob } = f.submission;
+	const read = (action, time) =>
+		readReviewedP3Scope(f.get, f.executorSha, action, time);
+	const reserved = readReviewedP3Scope(
+		f.get,
+		measuredMerge,
+		"reserve",
+		reservedAt,
+	);
+	const grant = read("deploy", f.now);
+	assert.equal(grant.measurement.executorSha, measuredMerge);
+	assert.equal(grant.measurement.reviewId, reserved.reviewId);
+	assert.equal(grant.measurement.blob, reserved.blob);
+	assert.equal(grant.measurement.reservedAt, reservedAt);
+	assert.equal(grant.blob, blob);
+	assert.notEqual(grant.reviewId, reserved.reviewId);
+	assert.equal(grant.start, f.mergedAt);
+	assert.equal(grant.applyDeadline, at(43, 55));
+	assert.equal(grant.expiresAt - grant.deadline - grant.closeoutMs, 53100000);
+	assert.equal(grant.closeoutMs, 3600000);
+	assert.throws(() => read("deploy", f.mergedAt - 1), invalid);
+	for (const stage of [
+		"acquire",
+		"probe",
+		"retire-deny",
+		"retire-recovery",
+		"seal",
+		"configuration",
+		"materials",
+		"reserve",
+	])
+		assert.throws(() => read(stage, f.now), invalid);
+	for (const [stage, stop] of [
+		["deploy", at(29, 25)],
+		["precheck", at(29, 30)],
+		["prepare", at(29, 40)],
+		["publish", at(39, 40)],
+		["apply", at(42, 10)],
+		["pending", at(42, 20)],
+		["model", at(42, 35)],
+		["final", at(43, 55)],
+	]) {
+		assert.equal(read(stage, stop - 1).reviewId, grant.reviewId);
+		assert.throws(() => read(stage, stop), invalid, stage);
+	}
+});
+
+// A synthetic intersection only. A later issuer or an earlier real
+// stop must not acquire time from the 24-hour upper bound.
+test("first delivery uses eight intact steps for a later intersection, without spending a probe or a prepared candidate twice", async () => {
+	const current = await isolatedSubmission((grant) => {
+		grant.issuedAt = at(28, 0);
+		grant.validFrom = at(28, 1);
+		grant.stopNewAt = at(48, 58);
+		grant.expiresAt = at(51, 58);
+	});
+	const f = firstSubmissionFixture({ now: at(30, 0), mergedAt: at(29, 10) });
+	const read = (stage, time) =>
+		current.readReviewedP3Scope(f.get, f.executorSha, stage, time);
+	const granted = read("deploy", f.now);
+	assert.equal(granted.applyDeadline, at(48, 58));
+	assert.equal(
+		granted.expiresAt - granted.deadline - granted.closeoutMs,
+		53100000,
+	);
+	for (const [stage, stop] of [
+		["deploy", at(34, 28)],
+		["precheck", at(34, 33)],
+		["prepare", at(34, 43)],
+		["publish", at(44, 43)],
+		["apply", at(47, 13)],
+		["pending", at(47, 23)],
+		["model", at(47, 38)],
+		["final", at(48, 58)],
+	]) {
+		assert.equal(read(stage, stop - 1).reviewId, granted.reviewId);
+		assert.throws(() => read(stage, stop), invalid);
+	}
+	assert.throws(() => read("deploy", at(28, 1)), invalid);
+});
+
+test("first delivery accepts only the independently pinned exact dual-purpose statement", async () => {
+	const f = firstSubmissionFixture();
+	const read = (module, time = f.now, action = "deploy") =>
+		module.readReviewedP3Scope(f.get, f.executorSha, action, time);
+	for (const change of [
+		(v) => (v.purpose += "-other"),
+		(v) => (v.repository += "-other"),
+		(v) => v.pr++,
+		(v) => (v.measurement = f.reviewedHead),
+		(v) => v.reservedAt++,
+		(v) => v.evidence++,
+		(v) => (v.application = f.executorSha),
+		(v) => v.prepared.run++,
+		(v) => v.prepared.attempt++,
+		(v) => v.deliveryStep++,
+		(v) => (v.originalIssuedAt = v.reservedAt + 1),
+		(v) => (v.sameUnusedAllocation = false),
+		(v) => v.templates.reverse(),
+		(v) => v.templates[0].count++,
+		(v) => (v.templates[0].count = "1"),
+		(v) => v.templates.pop(),
+		(v) => (v.issuedAt = f.mergedAt + 1),
+		(v) => (v.issuedAt = v.validFrom + 1),
+		(v) => (v.issuedAt = String(v.issuedAt)),
+		(v) => (v.validFrom = v.issuedAt - 1),
+		(v) => (v.stopNewAt = v.expiresAt),
+		(v) => (v.expiresAt = v.validFrom + 86400001),
+		(v) => v.closeoutMs--,
+		(v) => (v.additional = 1),
+		(v) => {
+			const purpose = v.purpose;
+			delete v.purpose;
+			v.purpose = purpose;
+		},
+	]) {
+		const module = await isolatedSubmission(change);
+		assert.throws(() => read(module), invalid, String(change));
+	}
+	for (const alter of [
+		(p) => (p.spki = ""),
+		(p) => (p.spki += "\n"),
+		(p) => (p.signature = ""),
+		(p) => (p.signature = Buffer.alloc(64).toString("base64")),
+		(p) => (p.signature += "="),
+		(p) => (p.body += "\n"),
+		(p) => (p.body = p.body.replace("true", "false")),
+		(p) => (p.body = p.body.replace("codex", "other")),
+		(p) => (p.base = f.submission.measuredMerge),
+		(p) => (p.base = ""),
+	]) {
+		const module = await isolatedSubmission(undefined, alter);
+		assert.throws(() => read(module), invalid, String(alter));
+	}
+	const later = await isolatedSubmission((v) => (v.validFrom = f.now));
+	assert.throws(() => read(later, f.now - 1), invalid);
+	assert.equal(read(later).start, f.now);
+	assert.equal(read(later).measurement.mergedAt, f.mergedAt);
+	const gap = await isolatedSubmission((v) => (v.validFrom = at(41, 10) + 1));
+	assert.equal(read(isolatedScope, at(42, 0), "pending").action, "pending");
+	assert.throws(() => read(gap, at(42, 0), "pending"), invalid);
+	const old = await isolatedSubmission((v) => {
+		v.expiresAt = at(44, 10);
+		v.stopNewAt = at(41, 10);
+	});
+	for (const [action, stop] of [
+		["deploy", at(26, 40)],
+		["precheck", at(26, 45)],
+		["prepare", at(26, 55)],
+	]) {
+		assert.equal(read(old, stop - 1, action).action, action);
+		assert.throws(() => read(old, stop, action), invalid);
+	}
+	const earlier = await isolatedSubmission((v) => (v.stopNewAt -= minute));
+	assert.throws(() => read(earlier, at(29, 24)), invalid);
+});
+
+test("first delivery requires the exact public change, ordered parents and unique successful Gate", () => {
+	const caller = "scripts/dev-agents/p3-caller.mjs";
+	const consumer = "tests/support/p3-reviewed-consumer.mjs";
+	const named = (files, path) => {
+		const matches = files.filter((file) => file.filename === path);
+		assert.equal(matches.length, 1, path);
+		return matches[0];
+	};
+	const corruptBlob = (file) => {
+		file.sha = file.sha.slice(0, -1) + (file.sha.endsWith("0") ? "1" : "0");
+	};
+	for (const change of [
+		(_, f) => f.responses.get("commits/" + f.reviewedHead).parents.reverse(),
+		(_, f) => f.responses.get("commits/" + f.reviewedHead).parents.pop(),
+		(_, f) =>
+			f.responses
+				.get("commits/" + f.reviewedHead)
+				.parents.push({ sha: "1".repeat(40) }),
+		(_, f) =>
+			(f.responses.get("commits/" + f.reviewedHead).parents[1].sha =
+				f.submission.measuredMerge),
+		(_, f) =>
+			(f.responses.get("commits/" + f.reviewedHead).commit.tree.sha =
+				"a".repeat(40)),
+		(_, f) => (f.responses.get(probeRoutes(f)[0])[0].number = 6186),
+		({ files }) => corruptBlob(named(files, caller)),
+		({ files }) => corruptBlob(named(files, consumer)),
+		({ files }) => files.splice(files.indexOf(named(files, caller)), 1),
+		({ files }) =>
+			files.push({ ...named(files, caller), filename: "tests/extra.mjs" }),
+		({ files }) => (named(files, caller).status = "added"),
+		({ files }) =>
+			(named(files, caller).previous_filename = "scripts/other.mjs"),
+		({ files }, f) => corruptBlob(named(files, f.submission.file)),
+		({ parents }) => (parents[0].sha = "9".repeat(40)),
+		({ parents }) => parents.push({ sha: "2".repeat(40) }),
+		(_, f) =>
+			f.responses
+				.get(
+					"commits?sha=" +
+						f.executorSha +
+						"&path=" +
+						f.submission.file +
+						"&per_page=2",
+				)[0]
+				.parents.push({ sha: "2".repeat(40) }),
+		(_, f) =>
+			(f.responses.get(
+				"commits?sha=" +
+					f.executorSha +
+					"&path=" +
+					measurementFile +
+					"&per_page=2",
+			)[0].commit.tree.sha = "2".repeat(40)),
+		({ commit }) => (commit.tree.sha = "9".repeat(40)),
+		(_, f) =>
+			f.responses
+				.get(
+					"commits?sha=" +
+						f.executorSha +
+						"&path=" +
+						f.submission.file +
+						"&per_page=2",
+				)
+				.push({}),
+		(_, f) =>
+			(f.responses.get(
+				"commits?sha=" +
+					f.executorSha +
+					"&path=" +
+					measurementFile +
+					"&per_page=2",
+			)[0].sha = f.executorSha),
+		(_, f) =>
+			(f.responses.get(
+				"contents/" + f.submission.file + "?ref=" + f.reviewedHead,
+			).content = "YQ=="),
+		(_, f) => (f.responses.get(probeRoutes(f)[1]).total_count = 2),
+		(_, f) =>
+			(f.responses.get(probeRoutes(f)[1]).check_runs[0].conclusion = "failure"),
+		(_, f) => (f.responses.get(probeRoutes(f)[0])[0].base.sha = "8".repeat(40)),
+	]) {
+		const f = firstSubmissionFixture();
+		const original = structuredClone(f.responses);
+		change(f.responses.get("commits/" + f.executorSha), f);
+		assert.notDeepEqual(f.responses, original, String(change));
+		assert.throws(
+			() => readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now),
+			invalid,
+			String(change),
+		);
+	}
+});
+
+test("first network: the read, acknowledged update and full GET have independent JSON and decoded limits", () => {
+	const full = 12 * 1024 ** 2;
+	const limit = 1024 ** 2;
+	const b64 = (n) => Buffer.alloc(n, 65).toString("base64");
+	const answer = (size, maxBuffer) =>
+		child.execFileSync(
+			process.execPath,
+			[
+				"-e",
+				"process.stdout.write(JSON.stringify({apiVersion:'v1',kind:'Secret',data:{'evidence.json':Buffer.alloc(Number(process.argv[1])).toString('base64')}}))",
+				String(size),
+			],
+			{
+				encoding: "utf8",
+				...(maxBuffer && { maxBuffer }),
+				stdio: ["ignore", "pipe", "pipe"],
+			},
+		);
+	assert.equal(Buffer.byteLength(answer(778240)), 1037719);
+	assert.throws(() => answer(786432), { code: "ENOBUFS" });
+	assert.equal(Buffer.byteLength(answer(786432, full)), 1048639);
+	assert.equal(Buffer.byteLength(answer(limit, full)), 1398167);
+	const error = /PREVIEW_P3_PROTECTED_SOURCE_UNVERIFIED/u;
+	const fixture = (name) => ({
+		apiVersion: "v1",
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			namespace: "agent-infra-preview-control",
+			name,
+			uid: "isolated",
+			resourceVersion: "27",
+			annotations: { text: '汉字\n"' },
+		},
+		data: { keep: b64(1) },
+	});
+	for (const name of ["p3-input-source", "p3-deploy-input"]) {
+		const target = name === "p3-deploy-input";
+		const prior = fixture(name);
+		if (target)
+			Object.assign(prior.data, {
+				"binding.json": b64(600000),
+				"inputs.gz": b64(1000),
+			});
+		const additions = {
+			...(target && { "binding.json": b64(20000), "inputs.gz": b64(640000) }),
+			[firstNetworkKey]: b64(limit - 1 - (target ? 660000 : 0)),
+		};
+		const text = JSON.stringify(prior);
+		const start = firstNetworkSnapshot(text, name);
+		const op = firstNetworkUpdate(start, additions);
+		const request = JSON.parse(op.request);
+		assert.equal(request.metadata.uid, "isolated");
+		assert.equal(request.metadata.resourceVersion, "27");
+		assert.deepEqual(
+			request.data,
+			target ? additions : { ...prior.data, ...additions },
+		);
+		const live = {
+			...prior,
+			metadata: { ...prior.metadata, resourceVersion: "28" },
+			data: { ...prior.data, ...additions },
+		};
+		const raw = JSON.stringify(live);
+		assert.deepEqual(op.received(raw, raw), live);
+		const padded = (s, n) => s + " ".repeat(n - Buffer.byteLength(s));
+		assert.deepEqual(op.received(padded(raw, full), padded(raw, full)), live);
+		assert.throws(
+			() => firstNetworkSnapshot(padded(text, full + 1), name),
+			error,
+		);
+		for (const wrong of [
+			"",
+			raw.slice(0, -1),
+			padded(raw, full + 1),
+			text,
+			...[
+				(x) => (x.metadata.uid = "other"),
+				(x) => (x.metadata.resourceVersion = "27"),
+				(x) => (x.metadata.resourceVersion = "29"),
+				(x) => (x.metadata.namespace = "other"),
+				(x) => (x.metadata.deletionTimestamp = "now"),
+				(x) => (x.metadata.annotations.text = "different"),
+				(x) => (x.data.keep = b64(2)),
+				(x) => (x.data.keep = "AQ"),
+				(x) => (x.data.keep = "QQ=== "),
+				(x) => (x.data.keep = "Qg=="),
+				(x) => delete x.data[firstNetworkKey],
+				(x) => (x.data[firstNetworkKey] = b64(1)),
+				(x) => (x.data.more = ""),
+			].map((change) => {
+				const x = structuredClone(live);
+				change(x);
+				return JSON.stringify(x);
+			}),
+		]) {
+			assert.throws(() => op.received(wrong, raw), error);
+			assert.throws(() => op.received(raw, wrong), error);
+		}
+		assert.throws(() => firstNetworkUpdate(live, additions), error);
+		assert.throws(
+			() => firstNetworkUpdate({ ...prior, immutable: true }, additions),
+			error,
+		);
+		assert.throws(
+			() =>
+				firstNetworkUpdate(
+					{ ...prior, data: { ...prior.data, keep: b64(2) } },
+					additions,
+				),
+			error,
+		);
+		assert.throws(
+			() => firstNetworkUpdate(prior, { ...additions, extra: "" }),
+			error,
+		);
+		const largeMeta = structuredClone(prior);
+		largeMeta.metadata.annotations.text = "\n".repeat(full / 2);
+		assert.throws(() => firstNetworkUpdate(largeMeta, additions), error);
+	}
+});
+
+test("first network: source and target count the entire binary seal before signing off either transfer", (t) => {
+	const { f, scope } = receiptCase(t, "prepare");
+	const overhead = sealedTestInput(f, scope).header.length + 68;
+	const limit = 1024 ** 2;
+	const error = /PREVIEW_P3_PROTECTED_SOURCE_UNVERIFIED/u;
+	for (const n of [
+		778240,
+		786432,
+		limit - 3,
+		limit - 2,
+		limit - 1,
+		limit,
+		limit + 1,
+	]) {
+		const sealed = sealedTestInput(f, scope, {
+			bytes: Buffer.alloc(n - overhead, 65),
+		});
+		const { source, encoded } = sealed.input;
+		assert.equal(Buffer.from(encoded, "base64").length, n);
+		assert.equal(encoded.length, 4 * Math.ceil(n / 3));
+		const { locked } = networkReceipt(f, scope, undefined, false, sealed);
+		const open = () =>
+			isolatedScope.firstNetworkAfterUpdate(
+				scope,
+				sealed.input,
+				locked.networkEvidence,
+				f.now,
+			);
+		if (n > limit) assert.throws(open, invalid);
+		else assert.deepEqual(open().bytes, sealed.bytes);
+		for (const name of ["p3-input-source", "p3-deploy-input"]) {
+			const target = name === "p3-deploy-input";
+			const metadata = {
+				namespace: "agent-infra-preview-control",
+				name,
+				uid: source.uid,
+				resourceVersion: "27",
+			};
+			const before = {
+				apiVersion: "v1",
+				kind: "Secret",
+				type: "Opaque",
+				metadata,
+				data: { keep: "YQ==" },
+			};
+			const additions = {
+				[firstNetworkKey]: encoded,
+				...(target && { "binding.json": "Yg==", "inputs.gz": "Yw==" }),
+			};
+			const prepare = () =>
+				firstNetworkUpdate(
+					firstNetworkSnapshot(JSON.stringify(before), name),
+					additions,
+				);
+			if (n + (target ? 3 : 1) > limit) {
+				assert.throws(prepare, error);
+				continue;
+			}
+			const op = prepare();
+			const reply = {
+				...before,
+				metadata: { ...metadata, resourceVersion: "28" },
+				data: { ...before.data, ...additions },
+			};
+			const raw = JSON.stringify(reply);
+			assert.equal(
+				op.received(raw, JSON.stringify(reply, null, 4)).data[firstNetworkKey],
+				encoded,
+			);
+			assert.throws(() => op.received(raw.slice(0, -1), raw), error);
+			assert.throws(() => op.received(raw, raw.slice(0, -1)), error);
+		}
+	}
+});
+
+test("first network: source RV, sealed evidence and independent installation signatures cannot be substituted", (t) => {
+	const { f, scope } = receiptCase(t, "prepare");
+	const { firstNetworkBeforeUpdate: before, firstNetworkAfterUpdate: after } =
+		isolatedScope;
+	const sealed = sealedTestInput(f, scope);
+	const { input, header, bytes } = sealed;
+	const rv0 = { uid: input.source.uid, resourceVersion: "27" };
+	const initial = { ...input, source: rv0 };
+	const original = networkReceipt(f, scope, undefined, false, sealed);
+	const raw = original.locked.networkEvidence;
+	assert.equal(
+		Buffer.from(input.encoded, "base64").length,
+		4 + header.length + bytes.length + 64,
+	);
+	assert.deepEqual(before(scope, initial), bytes);
+	const at = (item = input, statement = raw, time = f.now) =>
+		after(scope, item, statement, time);
+	assert.deepEqual(at().original, rv0);
+	assert.deepEqual(at().bytes, bytes);
+	const { previousNetworkSource } = isolatedScope;
+	const history = (
+		proof = original,
+		run = proof.baseline.record.run,
+		source = input,
+	) =>
+		previousNetworkSource(
+			scope,
+			proof.baseline.record.actorId,
+			run,
+			f.now,
+			proof.baseline.raw,
+			proof.locked,
+			source,
+		);
+	assert.deepEqual(history(), rv0);
+	assert.throws(
+		() => history(original, original.baseline.record.run + 1),
+		invalid,
+	);
+	assert.throws(
+		() =>
+			history(original, original.baseline.record.run, {
+				...input,
+				source: rv0,
+			}),
+		invalid,
+	);
+	assert.throws(
+		() =>
+			history({
+				...original,
+				locked: { ...original.locked, networkEvidenceId: 991 },
+			}),
+		invalid,
+	);
+	assert.throws(() => before(scope, input), invalid);
+	assert.throws(() => at(initial), invalid);
+	assert.throws(() => at(input, raw, original.record.until), invalid);
+	assert.throws(() => at(input, raw, original.record.checkedAt - 1), invalid);
+	assert.throws(() => at(input, original.run.body), invalid);
+	assert.throws(
+		() => at(input, networkReceipt(f, scope).locked.networkEvidence),
+		invalid,
+	);
+	for (const key of ["uid", "resourceVersion"])
+		assert.throws(
+			() =>
+				at({
+					...input,
+					source: { ...input.source, [key]: input.source[key] + "1" },
+				}),
+			invalid,
+		);
+	for (const key of Object.keys(input.configuration))
+		assert.throws(
+			() =>
+				at({
+					...input,
+					configuration: { ...input.configuration, [key]: "other" },
+				}),
+			invalid,
+		);
+	for (const changeHeader of [
+		(x) => (x.purpose = "6045-p3-first-submit-source-version-v1"),
+		(x) => (x.measurement = x.executor),
+		(x) => (x.executor = x.measurement),
+		(x) => x.reservedAt++,
+		(x) => (x.packageSha256 = "c".repeat(64)),
+		(x) => (x.uid = f.namespaceUid),
+		(x) => (x.installationId = f.namespaceUid),
+		(x) => (x.materialVersion = x.configurationVersion),
+		(x) => (x.nonce = "short"),
+		(x) => (x.attested = true),
+	]) {
+		const tampered = sealedTestInput(f, scope, {
+			nonce: sealed.nonce,
+			changeHeader,
+		});
+		assert.throws(() => at(tampered.input), invalid);
+	}
+	for (const options of [
+		{ signature: sealed.signature },
+		{ foreign: true },
+		{ changeVersion: (x) => (x.uid = f.namespaceUid) },
+		{ changeVersion: (x) => (x.resourceVersion = "29") },
+		{ changeVersion: (x) => (x.record = { ...x.record, checkedAt: f.now }) },
+		{ changeVersion: (x) => (x.purpose = "6045-p3-first-submit-seal-v1") },
+	])
+		assert.throws(
+			() =>
+				at(
+					input,
+					networkReceipt(f, scope, undefined, false, sealed, options).locked
+						.networkEvidence,
+				),
+			invalid,
+		);
+	assert.throws(
+		() =>
+			at(
+				sealedTestInput(f, scope, { nonce: sealed.nonce, foreign: true }).input,
+			),
+		invalid,
+	);
+	assert.throws(
+		() =>
+			at(
+				sealedTestInput(f, scope, { nonce: sealed.nonce, duplicateNonce: true })
+					.input,
+			),
+		invalid,
+	);
+	assert.throws(
+		() =>
+			at(
+				sealedTestInput(f, scope, {
+					nonce: sealed.nonce,
+					bytes: Buffer.alloc(0),
+				}).input,
+			),
+		invalid,
+	);
+	const envelope = Buffer.from(input.encoded, "base64");
+	for (const offset of [
+		0,
+		3,
+		5,
+		4 + header.length,
+		envelope.length - 65,
+		envelope.length - 1,
+	]) {
+		const copy = Buffer.from(envelope);
+		copy[offset] ^= 1;
+		assert.throws(
+			() => at({ ...input, encoded: copy.toString("base64") }),
+			invalid,
+		);
+	}
+	for (const changed of [
+		input.encoded + "=",
+		envelope.subarray(1).toString("base64"),
+		bytes.toString("base64"),
+		Buffer.concat([envelope, Buffer.alloc(1)]).toString("base64"),
+		envelope.subarray(0, -1).toString("base64"),
+	])
+		assert.throws(() => at({ ...input, encoded: changed }), invalid);
+	assert(
+		!raw.includes(sealed.nonce) &&
+			!raw.includes(input.source.uid) &&
+			!raw.includes(input.encoded),
+	);
+});
+
+function receiptCase(t, action) {
+	const x = p3Release(t);
+	const env = x.env;
+	const f = firstSubmissionFixture({ execution: env.GITHUB_SHA });
+	const reference = readReviewedP3Scope(f.get, f.executorSha, action, f.now);
+	const signed = networkReceipt(f, reference);
+	const proof = signed.baseline;
+	env.GITHUB_RUN_ID = String(proof.record.run);
+	env.GITHUB_ACTOR_ID = String(proof.record.actorId);
+	let history;
+	if (action !== "prepare") {
+		const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-original-")));
+		t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+		history = historyFixture(dir, f);
+		f.supplier = supplyApplyHistory;
+	}
+	protectedTree(t, f, undefined, undefined, history?.run);
+	const scope = history ? initialScope(f.executorSha, action) : reference;
+	return { x, f, scope, env, proof, signed };
+}
+
+test("first receipt Freeze requires the original second line, actual identity, ordered time, sole current run and complete unedited pages", (t) => {
+	const { f, scope, env, proof, signed } = receiptCase(t, "prepare");
+	const { issue, record: attestation } = signed;
+	const { row, raw, record, route, list, original, replies } = proof;
+	const open = () =>
+		reviewedPrepareClock(
+			f.executorSha,
+			scope.configurationVersion,
+			scope.reviewId,
+			attestation.expiresAt,
+		);
+	const clock = open();
+	const parent = (read = (key) => replies.get(key)) =>
+		clock.parent(env, read, () => 60_000);
+	const firstPage = (rows) => f.responses.set(route + 1, [issue, ...rows]);
+	const reject = (rows) => {
+		firstPage(rows);
+		assert.throws(() => parent(), invalid);
+	};
+	parent();
+	const checkAt = Math.floor(record.checkedAt / 1000) * 1000;
+	for (const rows of [
+		[],
+		[row(1001, raw, checkAt)],
+		[row(1001, raw, checkAt - 1000)],
+		[row(1001, raw, f.now + 1000)],
+		[row(1001, raw + "\n")],
+		[row(1001, raw.replace(/\n/g, "\r\n"))],
+		[row(1001, " " + raw)],
+		[row(1001, raw.replace("6045-p3", "6046-p3"))],
+		[row(1001, raw.slice(0, -1))],
+		[row(), row(1002)],
+		[row(1002), row(1001, "unrelated")],
+		[
+			{
+				...row(),
+				updated_at: new Date(f.now).toISOString().replace(".000Z", "Z"),
+			},
+		],
+		[{ ...row(), issue_url: row().issue_url.replace("6045", "6182") }],
+		[{ ...row(), id: 1002 }],
+		[row(1002)], // identical repost cannot replace the selected original
+	])
+		reject(rows);
+	for (const [field, value] of Object.entries(record)) {
+		const altered = releaseReceipt(f, scope, (r) => {
+			Object.assign(r, record);
+			r[field] = typeof value === "string" ? value + "x" : value + 1;
+		});
+		firstPage([altered.row()]);
+		const fresh = open();
+		// A second, still valid checkedAt would only be caught by the pinned original.
+		if (field === "checkedAt") reject([row(1001, altered.raw)]);
+		else
+			assert.throws(
+				() =>
+					fresh.parent(
+						env,
+						(k) => replies.get(k),
+						() => 60_000,
+					),
+				invalid,
+				field,
+			);
+	}
+	for (const change of [
+		(r) => {
+			r.until = f.now;
+		},
+		(r) => {
+			r.checkedAt = f.now + 1;
+		},
+		(r) => {
+			r.checkedAt = scope.start - 1;
+		},
+		(r) => {
+			r.until = String(r.until);
+		},
+		(r) => {
+			r.extra = 1;
+		},
+		(r) => {
+			delete r.branch;
+		},
+	]) {
+		const altered = releaseReceipt(f, scope, (r) =>
+			change(Object.assign(r, record)),
+		);
+		firstPage([altered.row()]);
+		assert.throws(
+			() =>
+				open().parent(
+					env,
+					(k) => replies.get(k),
+					() => 60_000,
+				),
+			invalid,
+		);
+	}
+	const padded = releaseReceipt(
+		f,
+		scope,
+		(r) => Object.assign(r, record),
+		(v) => JSON.stringify(v) + " ",
+	);
+	firstPage([padded.row()]);
+	assert.throws(
+		() =>
+			open().parent(
+				env,
+				(k) => replies.get(k),
+				() => 60_000,
+			),
+		invalid,
+	);
+	// Even authentic v1 cannot be used here, alone or paired with a new proof.
+	const old = releaseReceipt(f, scope);
+	for (const items of [[old.row()], [issue, old.row()], [row()]]) {
+		f.responses.set(route + 1, items);
+		assert.throws(
+			() =>
+				open().parent(
+					env,
+					(k) => replies.get(k),
+					() => 60_000,
+				),
+			invalid,
+		);
+	}
+	const full = [
+		...Array.from({ length: 19 }, (_, n) => row(10 + n, "other")),
+		issue,
+	];
+	f.responses.set(route + 1, full);
+	assert.throws(() => parent(), invalid); // missing page after a full result
+	f.responses.set(route + 2, [row()]);
+	parent();
+	f.responses.set(route + 2, [row(), row(1002)]);
+	assert.throws(() => parent(), invalid);
+	f.responses.delete(route + 2);
+	firstPage([row()]);
+	f.pageLinks = () => '<next>; rel="next"';
+	assert.throws(() => parent(), invalid);
+	delete f.pageLinks;
+	for (const key of [
+		"GITHUB_ACTOR_ID",
+		"GITHUB_RUN_ID",
+		"GITHUB_RUN_ATTEMPT",
+		"GITHUB_SHA",
+		"GITHUB_REF_PROTECTED",
+		"GITHUB_WORKFLOW_REF",
+	]) {
+		const saved = env[key];
+		env[key] += "0";
+		assert.throws(() => parent(), invalid, key);
+		env[key] = saved;
+	}
+	for (const patch of [
+		{ total_count: 2 },
+		{ total_count: 0 },
+		{ workflow_runs: [] },
+		{ workflow_runs: [original, { ...original, id: original.id + 1 }] },
+		...[
+			{ run_attempt: 2 },
+			{ head_sha: "f".repeat(40) },
+			{ status: "cancelled" },
+			{ conclusion: "failure" },
+			{ id: 5 },
+			{ actor: { id: 9 } },
+			{ triggering_actor: { id: 9 } },
+			{ event: "push" },
+			{ head_branch: "other" },
+			{ workflow_id: 56 },
+			{ head_repository: { full_name: "other" } },
+			{ path: "other" },
+		].map((fields) => ({ workflow_runs: [{ ...original, ...fields }] })),
+	])
+		assert.throws(
+			() =>
+				parent((key) =>
+					key === proof.path ? { ...list, ...patch } : replies.get(key),
+				),
+			invalid,
+		);
+	assert.throws(
+		() =>
+			parent(() => {
+				throw Error("lost");
+			}),
+		invalid,
+	);
+	assert.throws(
+		() =>
+			clock.parent(
+				env,
+				(k) => replies.get(k),
+				() => 0,
+			),
+		invalid,
+	);
+	assert.notEqual(f.executorSha, "f".repeat(40));
+	f.responses.get("branches/main").commit.sha = "f".repeat(40);
+	assert.throws(() => parent(), invalid);
+});
+
+test("first receipt new network proof binds both independent keys, native ID, exact text and review; neither signature supplies V1", (t) => {
+	const { f, scope, env, signed } = receiptCase(t, "prepare");
+	const { verifyFirstNetwork, checkFirstNetworkRecord } = isolatedScope;
+	const make = (change, other) => networkReceipt(f, scope, change, other);
+	const { locked, baseline, issue, run, record } = signed;
+	assert.equal(Buffer.byteLength(locked.networkEvidence), 1115);
+	assert.equal(Buffer.byteLength(JSON.stringify(record)), 999);
+	const page = (rows) => f.responses.set(baseline.route + 1, rows);
+	const direct = "issues/comments/" + locked.networkEvidenceId;
+	const check = () =>
+		checkFirstNetworkRecord(scope, locked, f.get, () => f.now);
+	const atFreeze = () =>
+		reviewedPrepareClock(
+			f.executorSha,
+			scope.configurationVersion,
+			scope.reviewId,
+			scope.applyDeadline,
+		).parent(
+			env,
+			(k) => baseline.replies.get(k),
+			() => 60000,
+		);
+	page([issue]);
+	assert.equal(check().until, scope.applyDeadline);
+	assert.throws(() => atFreeze(), invalid);
+	for (const rows of [
+		[],
+		[run],
+		[issue, issue],
+		[issue, run],
+		[issue, baseline.row(991, issue.body)],
+		[baseline.row(991, issue.body)],
+		[{ ...issue, issue_url: issue.issue_url + "1" }],
+		[{ ...issue, body: issue.body + " " }],
+		[{ ...issue, updated_at: run.created_at }],
+		Array.from({ length: 20 }, (_, i) => baseline.row(1 + i, "other")),
+	]) {
+		page(rows);
+		assert.throws(check);
+	}
+	page([issue]);
+	f.responses.delete(direct);
+	assert.throws(check);
+	f.responses.set(direct, { ...issue, body: "changed" });
+	assert.throws(check);
+	make();
+	assert.throws(() => atFreeze(), invalid); // wrong projection expiry
+	const matching = reviewedPrepareClock(
+		f.executorSha,
+		scope.configurationVersion,
+		scope.reviewId,
+		record.expiresAt,
+	);
+	matching.parent(
+		env,
+		(k) => baseline.replies.get(k),
+		() => 60000,
+	); // Freeze only consumes the public signatures
+	let lists = 0;
+	assert.throws(
+		() =>
+			matching.parent(
+				env,
+				(k) =>
+					k === baseline.path && ++lists === 2
+						? { ...baseline.list, total_count: 2 }
+						: baseline.replies.get(k),
+				() => 60000,
+			),
+		invalid,
+	);
+	for (const mutate of [
+		(r) => {
+			r.nodes = 3;
+		},
+		(r) => {
+			r.round = 2;
+		},
+		(r) => {
+			r.executor = r.reviewedHead;
+		},
+		(r) => {
+			r.reviewId = "0".repeat(64);
+		},
+		(r) => {
+			r.prepared.attempt = 2;
+		},
+		(r) => {
+			r.until = f.now;
+		},
+		(r) => {
+			r.observedAt = f.mergedAt - 1;
+		},
+		(r) => {
+			r.expiresAt++;
+		},
+		(r) => {
+			r.sameSources = true;
+		},
+		(r) => {
+			r.networkEvidenceId = 990;
+		},
+		...Object.keys(record)
+			.filter((k) => record[k] === true)
+			.map((k) => (r) => {
+				r[k] = false;
+			}),
+	]) {
+		const altered = make(mutate);
+		assert.throws(() =>
+			verifyFirstNetwork(scope, altered.locked.networkEvidence, f.now),
+		);
+	}
+	assert.throws(() =>
+		verifyFirstNetwork(
+			scope,
+			make(undefined, true).locked.networkEvidence,
+			f.now,
+		),
+	);
+	assert.throws(() => verifyFirstNetwork(scope, baseline.raw, f.now));
+});
+
+test("first receipt incompatible role pins and cross-domain signatures fail closed before delivery", async () => {
+	for (const [name, peer] of [
+		["networkSpki", "spki"],
+		["networkSpki", "releaseSpki"],
+		["releaseSpki", "spki"],
+	]) {
+		const changed = await isolatedSubmission(undefined, (pin) => {
+			pin[name] = pin[peer];
+		});
+		const f = firstSubmissionFixture();
+		assert.throws(
+			() => changed.readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now),
+			invalid,
+		);
+	}
+});
+
+test("first receipt precheck waits only for a missing receipt after authenticating the fixed proof and rechecks before output", (t) => {
+	const { f, scope, env, proof, signed } = receiptCase(t, "precheck");
+	const { issue, record, sealed } = signed;
+	const { route, row, raw } = proof;
+	const page = (rows) => f.responses.set(route + 1, rows && [issue, ...rows]);
+	const sleep = t.mock.method(Atomics, "wait", (_memory, index, value, ms) => {
+		assert.equal(index, 0);
+		assert.equal(value, 0);
+		assert.equal(ms, 10_000);
+		page([row()]);
+		return "timed-out";
+	});
+	let scans = 0;
+	const check = (
+		fn = () => {
+			scans++;
+		},
+	) =>
+		isolatedScope.firstSubmissionReceipt(scope, env, record.expiresAt, fn, {
+			...sealed.input,
+			observedAt: record.observedAt,
+		});
+	const old = releaseReceipt(f, scope);
+	assert.throws(
+		() =>
+			isolatedScope.firstSubmissionReceipt(
+				scope,
+				env,
+				record.expiresAt,
+				() => {},
+			),
+		invalid,
+	);
+	page([old.row()]);
+	assert.throws(() => check(), invalid);
+	assert.equal(sleep.mock.callCount(), 0);
+	page([]);
+	assert.equal(check(), raw);
+	assert.equal(scans, 1);
+	assert.equal(sleep.mock.callCount(), 1);
+	for (const rows of [[row(1001, raw + "\n")], [row(), row(1002)], null]) {
+		page(rows);
+		assert.throws(() => check(), invalid);
+	}
+	f.responses.delete(route + 1);
+	assert.throws(() => check(), invalid);
+	page([row()]);
+	assert.throws(() => check(() => page([row(1002)])), invalid);
+	page([row()]);
+	assert.throws(
+		() =>
+			check(() => {
+				throw Error("source changed");
+			}),
+		invalid,
+	);
+	page([row()]);
+	assert.throws(
+		() =>
+			check(() => {
+				f.responses.get("branches/main").protected = false;
+			}),
+		invalid,
+	);
+	page([]);
+	t.mock.method(process, "uptime", () => 510);
+	assert.throws(() => check(), invalid);
+	assert.equal(sleep.mock.callCount(), 1);
+});
+
+test("first receipt precheck cannot wait on a missing seal, changed source, switched ID or conflicting receipt", (t) => {
+	const { f, scope, env, signed } = receiptCase(t, "precheck");
+	const { issue, run, record, sealed, baseline } = signed;
+	const route = baseline.route + 1;
+	const page = (rows) => f.responses.set(route, rows);
+	let observed;
+	const sleep = t.mock.method(Atomics, "wait", () => {
+		page(observed);
+		return "timed-out";
+	});
+	const check = (input = sealed.input, again = () => {}) =>
+		isolatedScope.firstSubmissionReceipt(scope, env, record.expiresAt, again, {
+			observedAt: record.observedAt,
+			...input,
+		});
+	for (const rows of [
+		[],
+		[run],
+		[issue, { ...issue, id: 991 }],
+		null,
+		[issue, { ...run, body: run.body + "\n" }],
+	]) {
+		page(rows);
+		assert.throws(() => check(), invalid);
+	}
+	page([issue]);
+	assert.throws(
+		() =>
+			check({
+				...sealed.input,
+				source: { ...sealed.input.source, resourceVersion: "999" },
+			}),
+		invalid,
+	);
+	assert.throws(
+		() => check({ ...sealed.input, observedAt: record.observedAt + 1 }),
+		invalid,
+	);
+	assert.equal(sleep.mock.callCount(), 0);
+	observed = [{ ...issue, id: 991, url: issue.url.replace("990", "991") }, run];
+	assert.throws(() => check(), invalid);
+	assert.equal(sleep.mock.callCount(), 1);
+	page([issue]);
+	observed = [issue, run];
+	assert.equal(check(), baseline.raw);
+	assert.equal(sleep.mock.callCount(), 2);
+	assert.deepEqual(isolatedScope.currentNetworkRecord(scope), {
+		networkEvidenceId: issue.id,
+		networkEvidence: issue.body,
+	});
+	for (const fault of [
+		() => page([issue]),
+		() => page([run]),
+		() => page([{ ...issue, body: issue.body + " " }, run]),
+		() => {
+			throw Error("revoked");
+		},
+	]) {
+		page(observed);
+		assert.throws(() => check(sealed.input, fault), invalid);
+	}
+	assert.equal(sleep.mock.callCount(), 2);
+});
+
+test("first delivery Prepare advances only the recorded allocation and respects an earlier real limit", (t) => {
+	const f = firstSubmissionFixture();
+	const scope = readReviewedP3Scope(f.get, f.executorSha, "prepare", f.now);
+	protectedTree(t, f);
+	for (const [name, boundary] of [
+		["freeze", at(29, 40)],
+		["dispatch", at(29, 50)],
+		["freezeOutput", at(30, 19)],
+		["resolve", at(30, 25)],
+		["resolveOutput", at(35, 30)],
+	]) {
+		for (const earlier of [0, minute]) {
+			const clock = reviewedPrepareClock(
+				f.executorSha,
+				scope.configurationVersion,
+				scope.reviewId,
+				scope.applyDeadline - earlier,
+			);
+			t.mock.timers.setTime(boundary - earlier - 1);
+			clock[name]();
+			t.mock.timers.setTime(boundary - earlier);
+			assert.throws(() => clock[name](), invalid);
+			t.mock.timers.setTime(f.now);
+		}
+	}
+});
+
+for (const action of ["precheck", "publish", "apply"]) {
+	test(
+		"first delivery checks both reviewed trees without a historical PR ref in " +
+			action,
+		(t) => {
+			const dir = fs.realpathSync(
+				fs.mkdtempSync(join(tmpdir(), "p3-execution-")),
+			);
+			t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+			const f = firstSubmissionFixture();
+			const reference = readReviewedP3Scope(
+				f.get,
+				f.executorSha,
+				action,
+				f.now,
+			);
+			f.reads.length = 0;
+			const history = historyFixture(dir, f);
+			f.supplier = supplyApplyHistory;
+			protectedTree(t, f, undefined, undefined, history.run);
+			const left = action === "apply" ? 47 : 2;
+			// One short (including this first response) must fail before Git
+			// transfers a pack or reads any protected delivery.
+			f.quota = () => "200 core 60 " + (left - 1);
+			assert.throws(() => initialScope(f.executorSha, action), invalid);
+			assert.deepEqual(f.reads, probeRoutes(f).slice(0, 1));
+			assert.equal(history.calls.length, 0);
+			f.reads.length = 0;
+			f.quota = (route) =>
+				"200 core 60 " + (left - probeRoutes(f).indexOf(route));
+			const scope = initialScope(f.executorSha, action);
+			assert.deepEqual(scope, reference);
+			assert.deepEqual(f.reads, probeRoutes(f));
+			assert.equal(
+				history.calls.filter((c) => c.args.includes("fetch")).length,
+				1,
+			);
+			assert(
+				!history.calls.some((c) =>
+					c.args.includes("refs/pull/6181/head:refs/check/head"),
+				),
+			);
+			if (action !== "apply") return;
+			const original = {
+				clusterUid: f.clusterUid,
+				namespaceUid: f.namespaceUid,
+				installationId: f.installationId,
+				configurationVersion: scope.configurationVersion,
+				materialVersion: scope.materialVersion,
+				templateId: "codex",
+				validFrom: at(21, 8),
+				expiresAt: at(41, 10),
+			};
+			const { trialUseUntil } = isolatedScope;
+			const prior = Date.now();
+			t.mock.timers.setTime(original.expiresAt);
+			assert.throws(() => trialUseUntil(undefined, original), invalid);
+			assert.throws(() => trialUseUntil({ ...scope }, original), invalid);
+			assert.equal(trialUseUntil(scope, original), at(43, 55));
+			for (const diff of [
+				{ clusterUid: f.namespaceUid },
+				{ namespaceUid: f.clusterUid },
+				{ installationId: f.namespaceUid },
+				{ configurationVersion: scope.materialVersion },
+				{ materialVersion: scope.configurationVersion },
+				{ templateId: "unexpected" },
+				{ expiresAt: scope.measurement.reservedAt },
+				{ expiresAt: at(41, 10) + 1 },
+				{ validFrom: at(21, 6) },
+				{ validFrom: scope.measurement.reservedAt + 1 },
+			])
+				assert.throws(
+					() => trialUseUntil(scope, { ...original, ...diff }),
+					invalid,
+				);
+			t.mock.timers.setTime(scope.applyDeadline);
+			assert.throws(() => trialUseUntil(scope, original), invalid);
+			t.mock.timers.setTime(prior);
+			supplyExecutorHistory(
+				history.checkout,
+				f.executorSha,
+				f.reviewedHead,
+				scope.deadline,
+			);
+			const next = executorScope(f, "pending");
+			assert.equal(next.reviewId, scope.reviewId);
+			assert.deepEqual(next.measurement, scope.measurement);
+			assert.deepEqual(f.reads, [...probeRoutes(f), ...probeRoutes(f)]);
+			f.submission.bytes[0] ^= 1;
+			assert.throws(() => executorScope(f, "final"), invalid);
+		},
+	);
+}
+
+test("first delivery verifies both complete tree differences and all original histories", (t) => {
+	const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-execution-")));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const f = firstSubmissionFixture();
+	const history = historyFixture(dir, f, { standalone: true });
+	const { base, previousHead, measuredMerge, file } = f.submission;
+	const { reviewedHead, executorSha } = f;
+	// Capture this one immutable Git graph. Change exactly one subsequent
+	// reply per case. The PR, Gate, clock and main readers always run anew.
+	const records = new Map();
+	let change;
+	let changed;
+	protectedTree(t, f, undefined, undefined, (args, options) => {
+		const key = JSON.stringify(args);
+		if (!records.has(key)) records.set(key, history.run(args, options));
+		const result = records.get(key);
+		const replacement = change?.(args, result.toString());
+		if (replacement === undefined) return result;
+		changed = replacement !== result.toString();
+		return Buffer.isBuffer(result) ? Buffer.from(replacement) : replacement;
+	});
+	const check = () => executorScope(f, "pending");
+	assert.equal(check().executorSha, executorSha);
+	const parent = (id, transform) => (args, text) =>
+		args.includes(id + "^@") && args.includes(id + "^{tree}")
+			? transform(text)
+			: undefined;
+	const historyChange = (id, name) => (args, text) =>
+		args.includes("rev-list") && args.includes(id) && args.at(-1) === name
+			? text + measuredMerge + "\n"
+			: undefined;
+	const difference = (from, to, transform) => (args, text) =>
+		args.includes("diff-tree") && args.at(-3) === from && args.at(-2) === to
+			? transform(text)
+			: undefined;
+	for (const fault of [
+		parent(measuredMerge, (v) =>
+			v.replace(f.submission.measuredTree, previousHead),
+		),
+		parent(base, (v) => v.replace(measuredMerge, previousHead)),
+		parent(base, (v) => v.replace(f.submission.baseTree, executorSha)),
+		parent(previousHead, (v) => v.replace(measuredMerge, base)),
+		parent(previousHead, (v) => v + measuredMerge + "\n"),
+		parent(executorSha, (v) => previousHead + "\n" + v),
+		parent(reviewedHead, (v) =>
+			v.replace(base + "\n" + previousHead, previousHead + "\n" + base),
+		),
+		parent(reviewedHead, (v) => v.replace(previousHead + "\n", "")),
+		parent(reviewedHead, (v) => v + previousHead + "\n"),
+		historyChange(executorSha, file),
+		historyChange(previousHead, file),
+		historyChange(base, file),
+		historyChange(reviewedHead, file),
+		(args) =>
+			args.includes("rev-list") &&
+			args.includes(reviewedHead) &&
+			args.at(-1) === file &&
+			!args.includes("--full-history")
+				? reviewedHead + "\n"
+				: undefined,
+		(args) =>
+			args.includes("rev-list") &&
+			args.includes(reviewedHead) &&
+			args.at(-1) === file &&
+			args.includes("--full-history")
+				? previousHead + "\n"
+				: undefined,
+		...[
+			".github/p3-release-6045.json",
+			".github/p3-remaining-6045.json",
+			interruptedFile,
+			measurementFile,
+		].flatMap((name) =>
+			[executorSha, reviewedHead].map((id) => historyChange(id, name)),
+		),
+		difference(base, executorSha, (v) => v.replace("100644", "100755")),
+		difference(base, reviewedHead, (v) => v.replace("100644", "100755")),
+		difference(previousHead, reviewedHead, (v) =>
+			v.replace("SKILL.md", "other.md"),
+		),
+		difference(previousHead, reviewedHead, (v) =>
+			v.replace("preview-p3-scope.ts", "other.ts"),
+		),
+		difference(measuredMerge, base, (v) => v.replace("100644", "100755")),
+	]) {
+		change = fault;
+		changed = false;
+		assert.throws(check, invalid);
+		assert(changed);
+	}
+	change = undefined;
+	assert.equal(check().executorSha, executorSha);
+});
+
+test("first delivery does not borrow the other root's staged blob or restart the history clock", async (t) => {
+	for (const fault of [
+		"wrong stage",
+		"prefix",
+		"anchor",
+		"second root",
+		"total",
+	]) {
+		await t.test(fault, (t) => {
+			const dir = fs.realpathSync(
+				fs.mkdtempSync(join(tmpdir(), "p3-execution-")),
+			);
+			t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+			const f = firstSubmissionFixture();
+			const history = historyFixture(dir, f);
+			f.supplier = supplyApplyHistory;
+			let elapsed = 0;
+			let changed = false;
+			t.mock.method(performance, "now", () => elapsed);
+			protectedTree(t, f, undefined, undefined, (args, options) => {
+				const output = history.run(args, options);
+				if (
+					(fault === "wrong stage" ||
+						(fault === "second root" && args[2] === history.checkout)) &&
+					args.includes("ls-files")
+				) {
+					changed = true;
+					return output.replace(" 0\t", " 1\t");
+				}
+				if (
+					fault === "prefix" &&
+					args.includes("cat-file") &&
+					args.includes("blob") &&
+					output.length === 1494
+				) {
+					changed = true;
+					return "X" + output.slice(1);
+				}
+				if (
+					fault === "anchor" &&
+					args.includes("ls-tree") &&
+					args.includes(".gitattributes")
+				) {
+					changed = true;
+					return output.replace("100644", "100755");
+				}
+				return output;
+			});
+			if (fault === "second root" || fault === "total") {
+				const scoped = initialScope(f.executorSha, "apply");
+				if (fault === "total") elapsed = 20000;
+				assert.throws(
+					() =>
+						supplyExecutorHistory(
+							history.checkout,
+							f.executorSha,
+							f.reviewedHead,
+							scoped.deadline,
+						),
+					invalid,
+				);
+				assert.throws(
+					() =>
+						supplyExecutorHistory(
+							history.checkout,
+							f.executorSha,
+							f.reviewedHead,
+							scoped.deadline,
+						),
+					invalid,
+				);
+			} else assert.throws(() => initialScope(f.executorSha, "apply"), invalid);
+			assert(changed || elapsed === 20000);
+			assert.equal(
+				history.calls.filter((call) => call.args.includes("fetch")).length,
+				1,
+			);
+			assert(
+				!history.calls.some(
+					(call) =>
+						call.path === history.checkout && call.args.includes("index-pack"),
+				),
+			);
+		});
+	}
+});
+
+test("first delivery: archive supplier cannot start another budget at the 20 second boundary", (t) => {
+	const f = firstSubmissionFixture();
+	let elapsed = 0;
+	t.mock.method(performance, "now", () => elapsed);
+	f.supplier = (merge, head, pr, end, software) => {
+		assert.deepEqual(
+			[merge, head, pr, end, software],
+			[f.executorSha, f.reviewedHead, 6185, 20000, true],
+		);
+		elapsed = end;
+	};
+	protectedTree(t, f);
+	assert.throws(() => initialScope(f.executorSha, "apply"), invalid);
+	assert.equal(elapsed, 20000);
+	assert.deepEqual(f.reads, probeRoutes(f).slice(0, 1));
+});
 
 test("remaining schedule retains unallocated probe work after both policy switches", async (t) => {
 	const { f, local, env, previous } = publisherBatch(
@@ -3168,6 +5952,10 @@ test("6178 same create, two stopped groups and one full measurement through both
 	});
 	t.after(disconnect);
 	for (const fault of [
+		"first delivery after both original writes",
+		"independent measurement after both original writes",
+		"fresh four-node evidence after both original writes",
+		"target answer lost after both original writes",
 		"unchanged",
 		"new dates",
 		"configuration lost",
@@ -3178,10 +5966,26 @@ test("6178 same create, two stopped groups and one full measurement through both
 		"material reply lost",
 	]) {
 		await t.test(fault, async (t) => {
+			const firstDelivery = fault.endsWith("after both original writes");
+			const independent =
+				fault === "independent measurement after both original writes";
+			const renewed = firstDelivery && !fault.startsWith("first delivery");
+			// Only renewal fixtures need an earlier historical
+			// measurement. Keep the reservation and all reviewed times fixed.
+			const earlierMeasurement = (options) => {
+				const original = reservedMeasurement(options);
+				return { ...original, now: original.now - minute };
+			};
 			const batch = publisherBatch(
 				t,
 				undefined,
-				fault === "unchanged" ? overlapFixture : takeoverFixture,
+				firstDelivery
+					? renewed
+						? earlierMeasurement
+						: reservedMeasurement
+					: fault === "unchanged"
+						? overlapFixture
+						: takeoverFixture,
 			);
 			const { f, env, x, local } = batch;
 			const h = history(t, batch, fault);
@@ -3456,6 +6260,68 @@ test("6178 same create, two stopped groups and one full measurement through both
 				/PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE/,
 			);
 			io.verify();
+			let execution = scope;
+			if (firstDelivery) {
+				const submitted = firstSubmissionFixture({
+					execution: x.env.GITHUB_SHA,
+					namespaceUid: f.namespaceUid,
+					installationId: f.installationId,
+					clusterUid: f.clusterUid,
+					materialVersion: f.record.materialVersion,
+					configurationVersion: f.record.configurationVersion,
+				});
+				assert.deepEqual(submitted.bytes, f.bytes);
+				submitted.withGate =
+					renewed && !independent && !fault.startsWith("target answer lost");
+				batch.selectReview(submitted);
+				t.mock.timers.setTime(f.now);
+				env.GITHUB_SHA = f.executorSha;
+				execution = readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
+				if (independent) {
+					const raw = await independentMeasurement(t, h, batch, io, execution);
+					await simulateAttachment(
+						h,
+						batch,
+						io,
+						execution,
+						binding,
+						complete,
+						raw,
+					);
+					assert.equal(f.networkWrite.count, 0);
+					return;
+				}
+				const receipt = renewed
+					? await simulateAttachment(h, batch, io, execution, binding, complete)
+					: releaseReceipt(f, execution);
+				env.GITHUB_ACTOR_ID = x.env.GITHUB_ACTOR_ID = String(
+					receipt.record.actorId,
+				);
+				for (const [route, response] of receipt.replies)
+					x.replies.set(route, response);
+				assert.equal(execution.measurement.reviewId, scope.reviewId);
+				assert.notEqual(execution.reviewId, scope.reviewId);
+				assert.throws(
+					() => currentP3Scope(f.executorSha, "materials"),
+					invalid,
+				);
+				assert.throws(
+					() => currentP3Scope(f.executorSha, "configuration"),
+					invalid,
+				);
+			}
+			if (firstDelivery && !renewed) {
+				// The historical package, registry and a correctly signed v1 are
+				// retained. None can replace the current evidence in this PR.
+				assert.throws(
+					() => checkBrowserSiteBeforeImages(env),
+					/PREVIEW_INITIAL_NETWORK_INVALID/,
+				);
+				assert.equal(x.dispatches.length, 0);
+				assert.equal(x.mirrorDispatches.length, 0);
+				io.verify();
+				return;
+			}
 			env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
 			x.env.PREVIEW_SITE_PRECHECK = env.PREVIEW_SITE_PRECHECK;
 			x.env.GITHUB_RUN_ID = env.GITHUB_RUN_ID;
@@ -3471,8 +6337,30 @@ test("6178 same create, two stopped groups and one full measurement through both
 			await x.execute();
 			assert.equal(x.dispatches.length, 1);
 			assert.equal(x.mirrorDispatches.length, 0);
+			if (renewed) {
+				f.networkWrite.lose = fault.startsWith("target answer lost");
+				const save = JSON.parse(fs.readFileSync(local.sourceFile));
+				const wrong = structuredClone(save);
+				wrong.metadata.resourceVersion = "999";
+				fs.writeFileSync(local.sourceFile, JSON.stringify(wrong));
+				assert.throws(() => publishInputs(env));
+				assert.equal(f.networkWrite.count, 0);
+				fs.writeFileSync(local.sourceFile, JSON.stringify(save));
+				if (f.networkWrite.lose) {
+					assert.throws(() => publishInputs(env), /UNCONFIRMED|UNKNOWN/u);
+					assert.equal(f.networkWrite.count, 1);
+					assert.throws(() => publishInputs(env));
+					assert.equal(f.networkWrite.count, 1);
+					return;
+				}
+			}
 			assert.equal(publishInputs(env).registryBinding.p3Stage, "install");
 			const deployment = JSON.parse(fs.readFileSync(local.secretFile));
+			if (renewed) {
+				assert.equal(f.networkWrite.count, 1);
+				assert.equal(deployment.data[firstNetworkKey], f.networkWrite.seal);
+				f.networkWrite.reads.length = 0;
+			}
 			assert(!JSON.stringify(deployment).includes(h.files.encoded));
 			assert(!JSON.stringify(deployment).includes("initialInputsSha256"));
 			const work = join(local.dir, "apply");
@@ -3488,9 +6376,27 @@ test("6178 same create, two stopped groups and one full measurement through both
 					received = v;
 				},
 			);
-			assert.equal(received.initialWindow.reviewId, scope.reviewId);
+			assert.equal(received.initialWindow.reviewId, execution.reviewId);
 			assert.equal(received.configuration, binding.packageSha256);
+			if (renewed) {
+				assert.deepEqual(f.networkWrite.reads, ["p3-deploy-input"]);
+				assert.deepEqual(
+					JSON.parse(
+						fs.readFileSync(join(lane, ".secrets/p3/p3-first-network-v1.json")),
+					),
+					f.networkWrite.value,
+				);
+			}
+			if (firstDelivery)
+				independentReceiptReads(
+					batch,
+					lane,
+					received.configuration,
+					env.AGENT_INFRA_P3_RECEIPT_IDENTITY,
+					renewed,
+				);
 			await writer(h, batch, io, lane, received.initialWindow);
+			if (renewed) await renewedHelmGates(t, batch, complete, lane, received);
 			io.verify();
 		});
 	}

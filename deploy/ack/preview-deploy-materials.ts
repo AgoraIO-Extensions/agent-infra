@@ -12,7 +12,7 @@ import { agentAdmissionResources } from "./preview-agent-admission.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { p3Application, p3Branch } from "./preview-p3-sequence.ts";
 import { parsePreviewInputDescriptor } from "./preview-input-guards.ts";
-import { currentP3Scope, hasReviewedMeasurement, probeGitEnvironment, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
+import { currentP3Scope, hasReviewedMeasurement, probeGitEnvironment, reviewedP3Window, trialUseUntil, type P3Scope } from "./preview-p3-scope.ts";
 import { p3ProbePath } from "./networkpolicy-evidence.ts";
 import { checkInitialPackage, initialEvidenceFile, initialProbeSource } from "./preview-initial-evidence.ts";
 import { checkMeasurementInterval, trialReference, trialDigest, trialScope } from "./preview-initial-trial.ts";
@@ -324,14 +324,16 @@ export async function matchesInstalledP3MaterialBinding(pkg: PreviewConfiguratio
 // One projection, before the dispatch parser is installed. Only compare
 // the already checked issuer response; no credential or receiver escapes.
 const projectedTrials = new WeakMap<object, Pick<ReturnType<typeof checkTrialSource>, "scope" | "sha256">>();
-export function checkProjectedTrial(window: object, sha256: string, settings: any) {
+export function checkProjectedTrial(window: object, sha256: string, settings: any, reviewed?: P3Scope) {
 	const projected = projectedTrials.get(window);
 	const unavailable = "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE";
 	assert(projected?.sha256 === sha256 && settings?.schemaVersion === 1, unavailable);
-	const now = Date.now();
-	for (const { issued } of projected.scope) {
-		assert(matchesTrialSelection(issued, settings) && issued.validFrom <= now && now < issued.expiresAt, unavailable);
-	}
+	try {
+		for (const { issued } of projected.scope) {
+			assert(matchesTrialSelection(issued, settings), unavailable);
+			trialUseUntil(reviewed, issued);
+		}
+	} catch { throw new Error(unavailable); }
 }
 
 export function readInitialTrialMaterial(directory: string, expected?: string): TrialMaterial {

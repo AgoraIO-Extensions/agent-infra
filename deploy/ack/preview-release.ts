@@ -486,6 +486,7 @@ async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, bin
 	let id = selected?.id;
 	// The dispatch uses a branch ref. A slow selection may have outlived
 	// the reviewed executor. Re-read main before taking the one-shot intent.
+	initialWindow?.parent(env, route => actions.api(route), remaining);
 	if (initialWindow) assert(mainHead(actions) === binding.mainSha, p3SequenceError);
 	// Reserve before POST. A timeout or an invalid response must never cause a second dispatch.
 	initialWindow?.dispatch();
@@ -802,12 +803,14 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 export async function preparePreviewRelease(output: string, env: NodeJS.ProcessEnv, actions?: Actions, wait: Wait = waitForChild, now = monotonicNow) {
 	const remaining = remainingTime(previewPrepareMinutes.freezeWork, now);
 	const request = parentRequest(output, env);
+	const reader = actions ?? github(env, remaining);
+	request.initialWindow?.freeze();
+	request.initialWindow?.parent(env, route => reader.api(route), remaining);
 	request.initialWindow?.freeze();
 	await planSource("plan", { ...env, GITHUB_OUTPUT: undefined });
 	const source = jsonObject(readFileSync(join(env.RUNNER_TEMP!, "preview-source.json"), "utf8"), "PREVIEW_SOURCE_INVALID");
 	assert(matchesSource(source, request.binding.slot, request.binding.mainSha, request.binding.sourceSha, request.binding.browserDeclarationSha256), "PREVIEW_SOURCE_INVALID");
 	assert(remaining() > 0, "PREVIEW_CHILD_TIMEOUT");
-	const reader = actions ?? github(env, remaining);
 	const { samplingRelease, binding } = request;
 	let id: number;
 	let origin: PrepareOrigin | ReturnType<typeof reusedP3Source> | undefined;
@@ -868,6 +871,9 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 	const buildStarted = now();
 	let remaining = () => buildStarted + previewPrepareMinutes.buildWait * 60_000 - now();
 	const actions = injectedActions ?? github(env, () => remaining());
+	const parent = () => request.initialWindow?.parent(env, route => actions.api(route), remaining);
+	parent();
+	checkResolve?.();
 	const checkFrozenSource = () => {
 		// The workflow resolves after uploading Freeze's artifact. A combined
 		// call has the producer's original value in hand.
@@ -1024,7 +1030,11 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		if (!dispatchedAt && runs.some((run) => trusted(run, mirror) && Date.parse(run.created_at) >= finished &&
 			run.status !== "completed" && run.conclusion == null)) return;
 		if (polls >= 2) {
-			dispatchedAt ??= dispatchMirror(actions, env, binding, prepare, manualMirror);
+			if (!dispatchedAt) {
+				parent();
+				checkResolve?.();
+				dispatchedAt = dispatchMirror(actions, env, binding, prepare, manualMirror);
+			}
 			return findReceipt(runsSince(manualMirror, Math.floor(Date.parse(dispatchedAt) / 1000) * 1000), manualMirror);
 		}
 	}, wait, remaining);
@@ -1034,6 +1044,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		assert(trusted(current, build) && current.id === id && current.run_attempt === prepare.run_attempt &&
 			current.head_sha === prepare.head_sha && completed(current), "PREVIEW_PREPARE_UNTRUSTED");
 	}
+	parent();
 	if (fresh) request.initialWindow?.freeze();
 	else request.initialWindow?.resolveOutput();
 	writeJson(output, result.release);
