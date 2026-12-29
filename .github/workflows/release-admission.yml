@@ -9,12 +9,15 @@ on:
       release:
         required: true
         type: string
+      first_daily:
+        type: string
+        default: ''
 permissions: {}
 jobs:
   candidate:
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: ${{ inputs.first_daily != '' && 30 || 240 }}
     permissions:
       actions: write
       contents: read
@@ -30,11 +33,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_RELEASE: ${{ inputs.release }}
           RELEASE_TARGET: ${{ inputs.target }}
+          FIRST_DAILY: ${{ inputs.first_daily }}
         run: node deploy/release/release-candidate.mjs
       - name: Upload Release Candidate
+        id: uploaded
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: release-candidate-${{ inputs.target }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-candidate.json
           if-no-files-found: error
+      - name: Confirm first p3 Daily ${{ inputs.first_daily }}
+        if: success() && inputs.first_daily != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RELEASE: ${{ inputs.release }}
+          RELEASE_TARGET: ${{ inputs.target }}
+          FIRST_DAILY: ${{ inputs.first_daily }}
+          UPLOADED_CANDIDATE_ID: ${{ steps.uploaded.outputs.artifact-id }}
+          UPLOADED_CANDIDATE_DIGEST: ${{ steps.uploaded.outputs.artifact-digest }}
+        run: node deploy/release/release-candidate.mjs confirm

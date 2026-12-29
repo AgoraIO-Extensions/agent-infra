@@ -138,6 +138,7 @@ jobs:
       actions: write
     outputs:
       release: ${{ steps.images.outputs.release }}
+      first_daily: ${{ steps.images.outputs.first_daily }}
       site_precheck: ${{ needs.precheck_browser_site.outputs.site_precheck }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -208,6 +209,7 @@ jobs:
     with:
       target: ${{ inputs.slot || 'p1' }}
       release: ${{ needs.prepare.outputs.release }}
+      first_daily: ${{ needs.prepare.outputs.first_daily }}
     permissions:
       actions: write
       contents: read

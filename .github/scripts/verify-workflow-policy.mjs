@@ -706,7 +706,7 @@ function validatePreviewDeployment(errors, preview, writer) {
   })) errors.push("Preview namespace preparation requires admitted source on trusted main before protected writes");
   if (!isDeepStrictEqual(jobs?.prepare, {
     needs: "precheck_browser_site", if: deployGuard, "runs-on": "ubuntu-24.04", "timeout-minutes": previewPrepareMinutes.job,
-    permissions: {contents: "read", actions: "write"}, outputs: {release: "${{ steps.images.outputs.release }}", site_precheck: "${{ needs.precheck_browser_site.outputs.site_precheck }}"},
+    permissions: {contents: "read", actions: "write"}, outputs: {release: "${{ steps.images.outputs.release }}", first_daily: "${{ steps.images.outputs.first_daily }}", site_precheck: "${{ needs.precheck_browser_site.outputs.site_precheck }}"},
     steps: [
       {"timeout-minutes": previewPrepareMinutes.checkout, uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", with: {ref: "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": false}},
       {"timeout-minutes": previewPrepareMinutes.node, uses: "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", with: {"node-version": 24, "package-manager-cache": false}},
@@ -1131,6 +1131,19 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
   const summary = ci?.jobs?.["pr-gate"];
   const daily = workflows["daily-gate.yml"];
   const candidate = workflows["release-admission.yml"]?.jobs?.candidate;
+  const admissionEnv = {GH_TOKEN: "${{ github.token }}", CANDIDATE_RELEASE: "${{ inputs.release }}", RELEASE_TARGET: "${{ inputs.target }}", FIRST_DAILY: "${{ inputs.first_daily }}"};
+  if (!isDeepStrictEqual(workflows["release-admission.yml"]?.on?.workflow_call?.inputs?.first_daily, {type: "string", default: ""}) ||
+      candidate?.["timeout-minutes"] !== "${{ inputs.first_daily != '' && 30 || 240 }}" ||
+      !isDeepStrictEqual(candidate?.steps, [
+        {uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", with: {ref: "${{ github.sha }}", "persist-credentials": false}},
+        {name: "Admit release from its verified manifests", env: admissionEnv, run: "node deploy/release/release-candidate.mjs"},
+        {name: "Upload Release Candidate", id: "uploaded", if: "${{ always() }}", uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+          with: {name: "release-candidate-${{ inputs.target }}-${{ github.run_attempt }}", path: "${{ runner.temp }}/release-candidate.json", "if-no-files-found": "error"}},
+        {name: "Confirm first p3 Daily ${{ inputs.first_daily }}", if: "success() && inputs.first_daily != ''",
+          env: {...admissionEnv, UPLOADED_CANDIDATE_ID: "${{ steps.uploaded.outputs.artifact-id }}",
+            UPLOADED_CANDIDATE_DIGEST: "${{ steps.uploaded.outputs.artifact-digest }}"},
+          run: "node deploy/release/release-candidate.mjs confirm"},
+      ])) errors.push("First p3 admission must retain the protected Daily binding, upload and independent readback");
   if (summary?.name !== "PR Gate" || !isDeepStrictEqual(summary?.needs, ["ci", "workload-kind", "changes", "ci-exemption", "secret-scan"]) ||
       ci?.jobs?.["secret-scan"]?.uses !== "./.github/workflows/secret-scan.yml" ||
       !sameObject(summary?.permissions, {contents: "read", issues: "read", "pull-requests": "read"}) ||
@@ -1151,7 +1164,8 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
   for (const [name, origin, target] of [["deploy-production.yml", "plan", "production"], ["deploy-preview.yml", "prepare", "${{ inputs.slot || 'p1' }}"]]) {
     const gate = workflows[name]?.jobs?.candidate;
     if (gate?.uses !== "./.github/workflows/release-admission.yml" || gate?.needs !== origin ||
-        gate?.with?.target !== target || gate?.with?.release !== "${{ needs." + origin + ".outputs.release }}")
+        !isDeepStrictEqual(gate?.with, {target, release: "${{ needs." + origin + ".outputs.release }}",
+          ...(origin === "prepare" && {first_daily: "${{ needs.prepare.outputs.first_daily }}"})}))
       errors.push(name + ": release writes require admission for the resolved release");
   }
   const autoMerge = workflows["auto-merge.yml"];

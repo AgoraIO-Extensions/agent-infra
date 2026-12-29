@@ -326,11 +326,18 @@ export const measurementFile = ".github/p3-next-measurement-6045.json";
 
 // The optional addition belongs to this reviewed checkout, not the tree
 // running the tests. Keep all other filesystem calls on their real paths.
-export function mockMeasurementCheckout(t, bytes, interrupted) {
+export function mockMeasurementCheckout(
+	t,
+	bytes,
+	interrupted,
+	first = () => undefined,
+) {
 	const extra = new URL("../../" + measurementFile, import.meta.url);
 	const prior = new URL("../../" + interruptedFile, import.meta.url);
+	const permit = new URL("../../" + firstFile, import.meta.url);
 	const stat = fs.lstatSync;
 	const lookup = (file, ...args) => {
+		if (file?.href === permit.href) return first();
 		if (file?.href !== extra.href && file?.href !== prior.href)
 			return stat(file, ...args);
 		assert.deepEqual(args, [{ throwIfNoEntry: false }]);
@@ -538,6 +545,24 @@ const base = "1b".repeat(20);
 const baseTree = "a734eda16d9489914a57a94720492e44ecd5c607";
 const previousHead = "f8faba8817b8a786b042ef6d239ffa88b93bcdc2";
 const previousTree = "08fc1b4175ca441d8c33912c9e91cfe250381f8c";
+const preserved = "22cd3f0bf459be14906a99c3fe905e7e7ecf7230";
+const preservedTree = "fb4cb374d0216820ce3fe9ac6abbbd04ce58b0be";
+const candidateOnly = [
+	".github/scripts/verify-workflow-policy.mjs",
+	".github/workflows/deploy-preview.yml",
+	".github/workflows/release-admission.yml",
+	"deploy/release/release-candidate.mjs",
+];
+const corrections = [
+	...candidateOnly,
+	"deploy/ack/preview-p3-scope.ts",
+	"deploy/ack/preview-release.ts",
+	"scripts/dev-agents/p3-release.mjs",
+	"tests/dev-agents-p3-release.test.mjs",
+	"tests/preview-p3-scope.test.mjs",
+	"tests/support/p3-executor-history.mjs",
+	"tests/support/p3-reviewed-scope.mjs",
+];
 const publishingKey = generateKeyPairSync("ed25519");
 const installationKey = generateKeyPairSync("ed25519");
 const oldFiles = new Map([
@@ -622,6 +647,7 @@ export async function isolatedSubmission(
 
 const firstFile = ".github/p3-first-submit-6045.json";
 const firstChanges = [
+	...candidateOnly,
 	"deploy/ack/networkpolicy-probe.mjs",
 	"deploy/ack/preview-configuration-package.ts",
 	"deploy/ack/preview-deploy-materials.ts",
@@ -908,6 +934,119 @@ export function sealedTestInput(f, scope, overrides = {}) {
 	};
 }
 
+// Simulated GitHub responses for one already finished Daily, the original
+// pre-merge grant, and a protected deployment's first attempt. The real
+// workflow checks each of them independently on either side of the upload.
+function candidateEvidence(f, receipt, p) {
+	const run = 52479549989;
+	const source = receipt.record.application;
+	const root = "actions/runs/" + run;
+	const name = "daily-gate-" + source + "-1";
+	const item = {
+		id: 9201,
+		name,
+		digest: "sha256:" + "3".repeat(64),
+		expired: false,
+		workflow_run: { id: run, head_sha: f.submission.base, head_branch: "main" },
+		size_in_bytes: 500,
+		created_at: iso(f.mergedAt - 20000),
+		expires_at: iso(f.now + 3600000),
+	};
+	const daily = {
+		...receipt.original,
+		id: run,
+		workflow_id: 68,
+		head_sha: f.submission.base,
+		status: "completed",
+		conclusion: "success",
+		path: ".github/workflows/daily-gate.yml",
+		display_title: "main | daily-gate | " + source,
+		created_at: iso(f.mergedAt - 30000),
+		updated_at: iso(f.mergedAt - 10000),
+		url: "https://api.github.com/repos/" + repo + "/" + root,
+	};
+	const artifactPath = root + "/artifacts?name=" + name + "&per_page=2";
+	const page = { total_count: 1, artifacts: [item] };
+	const decision = {
+		...receipt.row(
+			p,
+			"Daily-Artifact: " +
+				run +
+				"/1 " +
+				item.id +
+				" " +
+				item.digest +
+				"\nP3-First-Submit: PASS " +
+				f.reviewedHead,
+			f.mergedAt - 3000,
+		),
+		issue_url: "https://api.github.com/repos/" + repo + "/issues/6185",
+		html_url: "https://github.com/" + repo + "/pull/6185#issuecomment-" + p,
+		user: { id: 9312526, type: "User", login: "LichKing-2234" },
+	};
+	const job = (id, name, at, steps) => {
+		const status = {
+			status: "completed",
+			conclusion: "success",
+			started_at: iso(at),
+			completed_at: iso(at + 1000),
+		};
+		return {
+			id,
+			name,
+			...status,
+			head_sha: f.executorSha,
+			run_id: receipt.record.run,
+			run_attempt: 1,
+			steps: steps.map((step, i) => ({
+				...status,
+				name: step,
+				number: i + 1,
+				completed_at: iso(at),
+			})),
+		};
+	};
+	const jobs = {
+		total_count: 2,
+		jobs: [
+			job(88, "prepare", f.now - 2000, [
+				"Freeze parent source",
+				"Upload parent source receipt",
+				"Resolve preview images",
+				"Upload resolved preview release",
+			]),
+			job(89, "candidate / candidate", f.now - 1000, [
+				"Admit release from its verified manifests",
+				"Upload Release Candidate",
+				"Confirm first p3 Daily " + item.id + " " + item.digest,
+			]),
+		],
+	};
+	const jobsPath =
+		"actions/runs/" + receipt.record.run + "/attempts/1/jobs?per_page=100";
+	const licensePath = "issues/6185/comments?per_page=100&page=";
+	f.responses.set(licensePath + 1, [decision]);
+	for (const [key, value] of [
+		[root, daily],
+		[artifactPath, page],
+		[jobsPath, jobs],
+	]) {
+		receipt.replies.set(key, value);
+		f.responses.set(key, value);
+	}
+	return {
+		daily,
+		root,
+		page,
+		artifactPath,
+		item,
+		decision,
+		licensePath,
+		jobs,
+		jobsPath,
+	};
+}
+
 export function networkReceipt(
 	f,
 	scope,
@@ -926,6 +1065,7 @@ export function networkReceipt(
 		executor: f.executorSha,
 		reviewedHead: f.reviewedHead,
 		reviewId: scope.reviewId,
+		p: custom.permit ?? 1000000102,
 		application: "510c6e9f731700ef4689ea7ead376f42ce6974b6",
 		prepared: { run: 51381248649, attempt: 1 },
 		round: 1,
@@ -975,7 +1115,10 @@ export function networkReceipt(
 			wrongSigner ? publishingKey.privateKey : installationKey.privateKey,
 		).toString("base64"),
 	].join("\n");
-	const locked = { networkEvidenceId: 990, networkEvidence };
+	const locked = {
+		networkEvidenceId: custom.networkId ?? 990,
+		networkEvidence,
+	};
 	// An admission fixture has no POST response yet. Its public page must
 	// contain only the installation record, never a speculative run.
 	const baseline = custom.beforeSubmit
@@ -992,7 +1135,8 @@ export function networkReceipt(
 	const run = custom.beforeSubmit ? undefined : baseline.row();
 	f.responses.set(baseline.route + 1, run ? [issue, run] : [issue]);
 	f.responses.set("issues/comments/" + locked.networkEvidenceId, issue);
-	return { record, locked, baseline, issue, run, sealed };
+	const candidate = run && candidateEvidence(f, baseline, record.p);
+	return { record, locked, baseline, issue, run, sealed, candidate };
 }
 
 export function firstSubmissionFixture(options = {}) {
@@ -1020,7 +1164,9 @@ export function firstSubmissionFixture(options = {}) {
 	const pull = original.get(
 		"commits/" + measuredMerge + "/pulls?per_page=2",
 	)[0];
-	pull.base.sha = base;
+	// The PR can retain the historical comparison even after main advanced.
+	// Neither value selects the actual parent in the independent Git graph.
+	pull.base.sha = options.compareToParent ? base : measuredMerge;
 	pull.number = 6185;
 	pull.head.sha = reviewedHead;
 	pull.merge_commit_sha = executorSha;
@@ -1028,10 +1174,19 @@ export function firstSubmissionFixture(options = {}) {
 	responses.set("commits/" + executorSha + "/pulls?per_page=2", [pull]);
 	const checks = "/check-runs?check_name=PR%20Gate&filter=all&per_page=2";
 	const gate = original.get("commits/" + measuredHead + checks);
+	const api = "https://api.github.com/repos/" + repo;
 	Object.assign(gate.check_runs[0], {
 		id: 322,
 		head_sha: reviewedHead,
 		completed_at: iso(mergedAt - 1000),
+		pull_requests: [
+			{
+				number: 6185,
+				url: api + "/pulls/6185",
+				head: { sha: reviewedHead, repo: { url: api } },
+				base: { ref: "main", sha: pull.base.sha, repo: { url: api } },
+			},
+		],
 	});
 	responses.set("commits/" + reviewedHead + checks, gate);
 	const bytes = Buffer.from(
@@ -1072,8 +1227,10 @@ export function firstSubmissionFixture(options = {}) {
 	responses.set("commits/" + reviewedHead, {
 		...structuredClone(addition),
 		sha: reviewedHead,
-		parents: [{ sha: base }, { sha: previousHead }],
-		files: [],
+		parents: [{ sha: preserved }],
+		files: structuredClone(
+			files.filter((f) => corrections.includes(f.filename)),
+		),
 	});
 	responses.set("contents/" + firstFile + "?ref=" + reviewedHead, {
 		type: "file",
@@ -1100,6 +1257,10 @@ export function firstSubmissionFixture(options = {}) {
 			baseTree,
 			previousHead,
 			previousTree,
+			preserved,
+			preservedTree,
+			corrections,
+			candidateOnly,
 			oldFiles,
 			measuredMerge,
 			measuredTree,

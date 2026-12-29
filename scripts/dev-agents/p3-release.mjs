@@ -2359,7 +2359,8 @@ function firstSubmissionEvidence({ live }, scope, binding) {
 	);
 	const proof = verifyFirstNetwork(scope, networkEvidence, live.now());
 	assert(
-		proof.checkedAt < checkedAt &&
+		proof.p === grant.permitCommentId &&
+			proof.checkedAt < checkedAt &&
 			until <= proof.until &&
 			Buffer.byteLength(event.data.text) <= 1996,
 	);

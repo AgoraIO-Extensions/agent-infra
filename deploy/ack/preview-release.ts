@@ -258,7 +258,7 @@ function protectedExecutor(output: string, env: NodeJS.ProcessEnv) {
 	return { parentRunId, parentAttempt, mainSha };
 }
 
-function parentRequest(output: string, env: NodeJS.ProcessEnv) {
+function parentRequest(output: string, env: NodeJS.ProcessEnv, phase: "freeze" | "resolve") {
 	const { parentRunId, parentAttempt, mainSha } = protectedExecutor(output, env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
 	assert(inputs?.command === "deploy" || inputs?.command === "sample-browser-source", "PREVIEW_COMMAND_INVALID");
@@ -280,6 +280,7 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 	}
 	let sequence;
 	let initialWindow;
+	let checkpointPresent;
 	if (p3SequenceRequest(inputs, env.GITHUB_RUN_ATTEMPT)) {
 		const projection = p3SiteProjection(env.PREVIEW_SITE_PRECHECK);
 		const [run, attempt, site, ...transition] = projection.site.split("/");
@@ -288,10 +289,13 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 		if (projection.until === undefined) assert(Date.now() < p3Deadline, p3SequenceError);
 		else {
 			assert(sequence.stage === "install" && Date.now() < projection.until, p3SequenceError);
-			initialWindow = reviewedPrepareClock(mainSha, projection.version, projection.reviewId!, projection.until);
+			if (phase === "freeze") checkpointPresent = existsSync(prepareCheckpoint(env, { parentRunId, parentAttempt }));
+			initialWindow = reviewedPrepareClock(mainSha, projection.version, projection.reviewId!, projection.until, env,
+				checkpointPresent ? "restore" : phase);
+			if (!initialWindow.firstDelivery) checkpointPresent = undefined;
 		}
 	}
-	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, samplingRelease, sequence, initialWindow,
+	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, samplingRelease, sequence, initialWindow, checkpointPresent,
 		binding: { slot, ...(sequence && { p3Stage: sequence.stage, previousRun: sequence.previous, registry: sequence.registry, ...(sequence.ordinaryDigest ? { ordinaryDiffDigest: sequence.ordinaryDigest } : {}) }), ...(browserDeclarationSha256 ? { browserDeclarationSha256 } : {}), previewSlot: slot, mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
 }
 type ParentRequest = ReturnType<typeof parentRequest>;
@@ -441,7 +445,7 @@ type PrepareOrigin = { prepareOrigin: "dispatched" | "reused"; prepareAttempt: n
 type PrepareChoice = { id: number; origin?: PrepareOrigin };
 const unconfirmed = "PREVIEW_DISPATCH_UNCONFIRMED";
 
-function prepareCheckpoint(env: NodeJS.ProcessEnv, binding: ParentRequest["binding"]) {
+function prepareCheckpoint(env: NodeJS.ProcessEnv, binding: { parentRunId: number; parentAttempt: number }) {
 	return join(env.RUNNER_TEMP!, `preview-prepare-${binding.parentRunId}-${binding.parentAttempt}.json`);
 }
 
@@ -474,9 +478,11 @@ function prepareOrigin(actions: Actions, build: Workflow, saved: ReturnType<type
 	return { prepareOrigin: saved.dispatched ? "dispatched" : "reused", prepareAttempt: attempt.run_attempt, prepareHeadSha: attempt.head_sha };
 }
 
-async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, binding, browserDeclaration, initialWindow }: ParentRequest, wait: Wait, remaining: () => number): Promise<PrepareChoice> {
+async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, binding, browserDeclaration, initialWindow, checkpointPresent }: ParentRequest, wait: Wait, remaining: () => number): Promise<PrepareChoice> {
 	const checkpoint = prepareCheckpoint(env, binding);
-	if (existsSync(checkpoint)) {
+	const restoring = existsSync(checkpoint);
+	if (checkpointPresent !== undefined) assert(restoring === checkpointPresent, unconfirmed);
+	if (restoring) {
 		const saved = savedPrepare(checkpoint, binding);
 		if (!saved.dispatched && !saved.reused) return { id: saved.id };
 		return { id: saved.id, origin: prepareOrigin(actions, prepareWorkflow(actions, binding.slot), saved) };
@@ -802,11 +808,13 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 
 export async function preparePreviewRelease(output: string, env: NodeJS.ProcessEnv, actions?: Actions, wait: Wait = waitForChild, now = monotonicNow) {
 	const remaining = remainingTime(previewPrepareMinutes.freezeWork, now);
-	const request = parentRequest(output, env);
+	const request = parentRequest(output, env, "freeze");
 	const reader = actions ?? github(env, remaining);
 	request.initialWindow?.freeze();
 	request.initialWindow?.parent(env, route => reader.api(route), remaining);
+	const admission = request.initialWindow?.candidate(route => reader.api(route), remaining);
 	request.initialWindow?.freeze();
+	if (admission) assert(request.checkpointPresent === existsSync(prepareCheckpoint(env, request.binding)), unconfirmed);
 	await planSource("plan", { ...env, GITHUB_OUTPUT: undefined });
 	const source = jsonObject(readFileSync(join(env.RUNNER_TEMP!, "preview-source.json"), "utf8"), "PREVIEW_SOURCE_INVALID");
 	assert(matchesSource(source, request.binding.slot, request.binding.mainSha, request.binding.sourceSha, request.binding.browserDeclarationSha256), "PREVIEW_SOURCE_INVALID");
@@ -834,7 +842,8 @@ export async function preparePreviewRelease(output: string, env: NodeJS.ProcessE
 		({ id, origin } = await prepareId(reader, env, request, wait, remaining));
 	}
 	assert(remaining() > 0, "PREVIEW_CHILD_TIMEOUT");
-	const parent = { ...binding, branchTipSha: source.branchTipSha, prepareRunId: id, ...origin };
+	const parent = { ...binding, branchTipSha: source.branchTipSha, prepareRunId: id, ...origin,
+		...(admission && { firstCandidate: admission }) };
 	const frozen = request.sequence && existsSync(output);
 	if (frozen) {
 		const invalid = install ? unconfirmed : "PREVIEW_PARENT_SOURCE_INVALID";
@@ -857,7 +866,7 @@ export async function preparePreviewRelease(output: string, env: NodeJS.ProcessE
 
 async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedActions: Actions | undefined, wait: Wait, now: () => number,
 	fresh?: Awaited<ReturnType<typeof preparePreviewRelease>>) {
-	const request = parentRequest(output, env);
+	const request = parentRequest(output, env, "resolve");
 	const { binding, samplingRelease, sequence } = request;
 	// Read only the original selection until its exact uploaded bytes and
 	// native attempt have been authenticated below. A combined invocation
@@ -871,7 +880,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 	const buildStarted = now();
 	let remaining = () => buildStarted + previewPrepareMinutes.buildWait * 60_000 - now();
 	const actions = injectedActions ?? github(env, () => remaining());
-	const parent = () => request.initialWindow?.parent(env, route => actions.api(route), remaining);
+	const parent = (atOutput = false) => request.initialWindow?.parent(env, route => actions.api(route), remaining, atOutput);
 	parent();
 	checkResolve?.();
 	const checkFrozenSource = () => {
@@ -893,7 +902,13 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 			mirrorRun: prior.mirrorRun, mirrorAttempt: prior.mirrorAttempt, status: "passed" }));
 		return;
 	}
-	const { prepareOrigin: origin, prepareAttempt, prepareHeadSha, prepareRunId: id, branchTipSha, ...identity } = selected;
+	const { prepareOrigin: origin, prepareAttempt, prepareHeadSha, prepareRunId: id, branchTipSha, firstCandidate, ...identity } = selected;
+	const checkCandidate = () => {
+		const expected = request.initialWindow?.candidate(route => actions.api(route), remaining);
+		assert(Object.hasOwn(selected,"firstCandidate") === !!expected && isDeepStrictEqual(firstCandidate,expected),p3SequenceError);
+		return expected;
+	};
+	checkCandidate();
 	const extended = origin !== undefined || prepareAttempt !== undefined || prepareHeadSha !== undefined;
 	assert(isDeepStrictEqual(identity, binding) && typeof branchTipSha === "string" && sha40.test(branchTipSha) &&
 		positive(id) && (!extended || (install && (origin === "dispatched" || origin === "reused") &&
@@ -1044,10 +1059,16 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		assert(trusted(current, build) && current.id === id && current.run_attempt === prepare.run_attempt &&
 			current.head_sha === prepare.head_sha && completed(current), "PREVIEW_PREPARE_UNTRUSTED");
 	}
-	parent();
+	parent(true);
+	const verified = firstCandidate ? checkCandidate() : undefined;
 	if (fresh) request.initialWindow?.freeze();
 	else request.initialWindow?.resolveOutput();
+	if (verified) assert(env.GITHUB_OUTPUT, p3SequenceError);
 	writeJson(output, result.release);
+	if (verified) {
+		const { artifact, digest } = verified.daily;
+		writeFileSync(env.GITHUB_OUTPUT!, `first_daily=${artifact} ${digest}\n`, { flag: "a" });
+	}
 	console.info(JSON.stringify({ prepareRun: id, attempt: prepare.run_attempt, mirrorRun: result.mirrorRun, mirrorAttempt: result.mirrorAttempt, status: "passed" }));
 }
 

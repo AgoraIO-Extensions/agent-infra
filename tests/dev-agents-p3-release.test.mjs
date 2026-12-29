@@ -3338,9 +3338,9 @@ function handoffNetwork({ f, review, scope, anchorFile }, completed, sealed) {
 		executor: review.executorSha,
 		reviewedHead: review.reviewedHead,
 		softwareCommentId: 101,
-		permitCommentId: 102,
+		permitCommentId: network.record.p,
 		checkedAt: review.now - 1000,
-		until: at(29, 25),
+		until: at(32, 55),
 		release: {
 			exitCode: 1,
 			code: "P3_REQUEST_UNVERIFIED",
@@ -3393,7 +3393,7 @@ function handoffNetwork({ f, review, scope, anchorFile }, completed, sealed) {
 	const comments = [];
 	for (const [id, role] of [
 		[101, "Software"],
-		[102, "First-Submit"],
+		[grant.permitCommentId, "First-Submit"],
 	]) {
 		const stamp = new Date(review.mergedAt - 3000)
 			.toISOString()
@@ -3504,6 +3504,83 @@ test("independent measurement interlock requires the same completed installation
 	f.noNew();
 });
 
+test("first receipt: signed permit ID and the complete native 1996-byte boundary precede any POST", async (t) => {
+	const original = await stoppedOriginals(t);
+	const f = handoffNetwork(original, true);
+	const { grant, comments, review, network } = f;
+	const use = (a, b, c, size, change) => {
+		const next = networkReceipt(
+			review,
+			original.scope,
+			change,
+			false,
+			undefined,
+			{
+				beforeSubmit: true,
+				permit: b,
+				networkId: c,
+			},
+		);
+		for (const [i, id] of [a, b].entries()) {
+			review.responses.set("issues/comments/" + id, {
+				...comments[i],
+				id,
+				html_url:
+					"https://github.com/" + repo + "/pull/6185#issuecomment-" + id,
+			});
+		}
+		Object.assign(
+			grant,
+			{ softwareCommentId: a, permitCommentId: b },
+			next.locked,
+		);
+		if (size) {
+			assert.equal(JSON.parse(grant.networkEvidence.split("\n")[1]).p, b);
+			assert.equal(Buffer.byteLength(JSON.stringify(grant)), size);
+		}
+		return next;
+	};
+	const refused = async () => {
+		denied(await f.reserve());
+		await assert.rejects(f.submit());
+		f.noNew();
+	};
+	const a = 1000000101;
+	const b = 1000000102;
+	const c = 1000000990;
+	use(a, b, c, undefined, (v) => {
+		delete v.p;
+	});
+	await refused();
+	use(a, b, c, undefined, (v) => {
+		v.p++;
+	});
+	await refused();
+	use(a, b * 10, c, 1997);
+	await refused();
+	use(1000000000000101, 1000000000000102, 1000000000000990, 2019);
+	await refused();
+	const correct = use(a, b, c, 1995);
+	assert.equal(correct.issue.body.length, 1130);
+	assert.equal(await f.reserve(), null);
+	f.noNew();
+	// Both signatures and the comment text are intact, but the holder
+	// handed off a different native comment with the same body.
+	grant.permitCommentId = b + 1;
+	review.responses.set("issues/comments/" + (b + 1), {
+		...comments[1],
+		id: b + 1,
+		html_url:
+			"https://github.com/" + repo + "/pull/6185#issuecomment-" + (b + 1),
+	});
+	await refused();
+	use(a * 10, b, c, 1996);
+	assert.equal(network.baseline.route + 1, correct.baseline.route + 1);
+	assert.equal(await f.reserve(), null);
+	assert.equal((await f.submit()).submission, "received");
+	assert.equal(f.state.posts.length, 1);
+});
+
 test("first receipt: each native handoff binds the same two fields and the current original before the sole submission", async (t) => {
 	const f = await stoppedInstall(t);
 	const {
@@ -3517,18 +3594,18 @@ test("first receipt: each native handoff binds the same two fields and the curre
 			JSON.stringify({
 				...grant,
 				softwareCommentId: id,
-				permitCommentId: id,
+				permitCommentId: grant.permitCommentId,
 				...locked,
 				networkEvidenceId: id,
 				networkEvidence: body,
 			}),
 		);
 	assert.equal(grantBytes(1000000000, ""), 781);
-	assert.equal(Buffer.byteLength(locked.networkEvidence), 1115);
+	assert.equal(Buffer.byteLength(locked.networkEvidence), 1130);
 	assert.equal(locked.networkEvidence.split("\n").length, 3);
-	assert.equal(JSON.stringify(locked.networkEvidence).length - 2 - 1115, 82);
-	assert.equal(grantBytes(1000000000), 1978);
-	assert.equal(grantBytes(Number.MAX_SAFE_INTEGER), 1996);
+	assert.equal(JSON.stringify(locked.networkEvidence).length - 2 - 1130, 84);
+	assert.equal(grantBytes(1000000000), 1995);
+	assert.equal(grantBytes(Number.MAX_SAFE_INTEGER), 2007);
 	for (const change of [
 		{},
 		{ networkEvidenceId: 990 },
@@ -3755,7 +3832,7 @@ test("first delivery: changed facts after independent admission prevent even the
 			},
 		],
 		["earlier actual end", (f) => (f.facts.now = f.grant.until)],
-		["exact submit limit", (f) => (f.facts.now = at(29, 25))],
+		["exact submit limit", (f) => (f.facts.now = at(32, 55))],
 	]) {
 		await t.test(name, async (t) => {
 			const f = await stoppedInstall(t);
@@ -3868,7 +3945,7 @@ test("first delivery: a failed record or a lost answer permits reconciliation on
 				f.state.noReceipt = true;
 				assert.equal((await f.submit()).submission, "unconfirmed");
 			} else {
-				if (fault === "deadline after flush") f.grant.until = at(29, 25) + 1;
+				if (fault === "deadline after flush") f.grant.until = at(32, 55) + 1;
 				const method = fault === "write" ? "writeFileSync" : "fsyncSync";
 				const perform = fs[method];
 				const injected = t.mock.method(fs, method, (fd, ...args) => {
@@ -3880,7 +3957,7 @@ test("first delivery: a failed record or a lost answer permits reconciliation on
 						if (fault !== "deadline after flush")
 							throw new Error("simulated local failure");
 						perform(fd, ...args);
-						f.facts.now = at(29, 25);
+						f.facts.now = at(32, 55);
 						return;
 					}
 					return perform(fd, ...args);

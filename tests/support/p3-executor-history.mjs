@@ -107,6 +107,8 @@ function createHistory(dir, f, archive) {
 	let measured;
 	let previousHead;
 	let previousTree;
+	let preserved;
+	let preservedTree;
 	let baseTree;
 	if (f.submission) {
 		measured = commit("measured");
@@ -114,6 +116,7 @@ function createHistory(dir, f, archive) {
 		const permit = join(source, f.submission.file);
 		const earlier = f.submission.changes.filter(
 			(file) =>
+				!f.submission.candidateOnly.includes(file) &&
 				!file.endsWith("preview-deploy-materials.ts") &&
 				!file.endsWith("networkpolicy-probe.mjs") &&
 				!file.endsWith("preview-initial-network.ts") &&
@@ -142,12 +145,29 @@ function createHistory(dir, f, archive) {
 		fs.unlinkSync(join(source, changes.at(-1)));
 		base = commit("isolated switch");
 		baseTree = git(source, "rev-parse", "HEAD^{tree}");
-		for (const file of f.submission.changes)
+		for (const file of f.submission.changes.filter(
+			(name) => !f.submission.candidateOnly.includes(name),
+		))
 			fs.writeFileSync(
 				join(source, file),
 				f.submission.oldFiles.has(file) ? "old head" : "after",
 			);
 		fs.writeFileSync(permit, f.submission.bytes);
+		git(source, "add", "-A");
+		preservedTree = git(source, "write-tree");
+		preserved = git(
+			source,
+			"commit-tree",
+			preservedTree,
+			"-p",
+			base,
+			"-p",
+			previousHead,
+			"-m",
+			"original two-parent submission",
+		);
+		for (const file of f.submission.corrections)
+			fs.writeFileSync(join(source, file), "corrected " + file);
 	}
 	let merge = commit("merge");
 	const tree = git(source, "rev-parse", "HEAD^{tree}");
@@ -170,8 +190,7 @@ function createHistory(dir, f, archive) {
 		"commit-tree",
 		tree,
 		"-p",
-		base,
-		...(f.submission ? ["-p", previousHead] : []),
+		preserved ?? base,
 		"-m",
 		"reviewed",
 	);
@@ -219,6 +238,8 @@ function createHistory(dir, f, archive) {
 		attrsNew,
 		previousHead,
 		previousTree,
+		preserved,
+		preservedTree,
 		baseTree,
 		base,
 		measuredBase,
@@ -271,6 +292,8 @@ export function historyFixture(
 							[f.submission.baseTree, ids.baseTree],
 							[f.submission.previousHead, ids.previousHead],
 							[f.submission.previousTree, ids.previousTree],
+							[f.submission.preserved, ids.preserved],
+							[f.submission.preservedTree, ids.preservedTree],
 							["c4a3c33d63be897c7eb71693836d147836574cdd", ids.attrsOld],
 							["35a9f2d5db8cf8af235d9ec8a16c77bf53e4210c", ids.attrsNew],
 							[f.submission.measuredMerge, ids.measured],
@@ -292,8 +315,9 @@ export function historyFixture(
 				inverse ? out.replaceAll(real, fixture) : out.replaceAll(fixture, real),
 			str,
 		);
-	f.responses.get(`commits/${f.executorSha}/pulls?per_page=2`)[0].base.sha =
-		f.submission?.base ?? ids.base;
+	if (!f.submission)
+		f.responses.get(`commits/${f.executorSha}/pulls?per_page=2`)[0].base.sha =
+			ids.base;
 	const location = () =>
 		standalone
 			? source

@@ -859,6 +859,7 @@ function protectedTree(t, f, local, lost, checkout) {
 		t,
 		f.previous && !f.omitNext && f.bytes,
 		f.omitInterrupted ? undefined : f.interrupted?.bytes,
+		() => f.submission && { size: f.submission.bytes.length },
 	);
 	t.mock.method(fs, "readFileSync", (path, ...args) => {
 		if (
@@ -991,22 +992,46 @@ function protectedTree(t, f, local, lost, checkout) {
 		assert(args.at(-1).startsWith(origin));
 		const route = args.at(-1).slice(origin.length);
 		const json = JSON.stringify(f.get(route));
-		if (args.at(-2) === "\n%{http_code}") return json + "\n200";
-		if (args.at(-2) === "\n%{http_code} %header{link}") {
-			assert(route.startsWith("issues/6045/comments?since="));
+		if (args.includes("--header")) {
+			assert.equal(args[args.indexOf("--header") + 1], "@-");
+			assert.equal(options.input, "Authorization: Bearer inert\n");
+			assert(!args.some((value) => value.includes("inert")));
 			assert(
 				options.timeout > 0 &&
 					options.timeout <= 5000 &&
 					options.maxBuffer === 512 * 1024,
 			);
-			return json + "\n200 " + (f.pageLinks?.(route) ?? "");
+			assert(!args.includes("--location") && !args.includes("-L"));
+			assert(
+				/^(?:commits\?|commits\/[a-f0-9]{40}$|contents\/\.github\/p3-)/u.test(
+					route,
+				),
+			);
+			f.contentsReads ??= [];
+			f.contentsReads.push(route);
+			return f.contentsAnswer
+				? f.contentsAnswer(route, json, options)
+				: json + "\n200 core 1000 999|";
 		}
-		assert.equal(
-			args.at(-2),
-			"\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}",
-		);
-		const remaining = 59 - probeRoutes(f).indexOf(route);
-		return json + "\n" + (f.quota?.(route) ?? "200 core 60 " + remaining);
+		assert.equal(options.input, undefined);
+		if (args.at(-2) === "\n%{http_code}") return json + "\n200";
+		const quota =
+			"\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}";
+		const remaining = 59 - Math.max(0, probeRoutes(f).indexOf(route));
+		const status = f.quota?.(route) ?? "200 core 60 " + remaining;
+		if (args.at(-2) === quota + "|%header{link}") {
+			assert(
+				/^(?:issues\/(?:6045|6185)\/comments\?|actions\/runs\/)/u.test(route),
+			);
+			assert(
+				options.timeout > 0 &&
+					options.timeout <= 5000 &&
+					options.maxBuffer === 512 * 1024,
+			);
+			return json + "\n" + status + "|" + (f.pageLinks?.(route) ?? "");
+		}
+		assert.equal(args.at(-2), quota);
+		return json + "\n" + status;
 	});
 	syncBuiltinESMExports();
 	t.after(() => {
@@ -1032,6 +1057,16 @@ async function independentMeasurement(t, h, batch, io, scope) {
 	} = scope;
 	const key = { executorSha, reviewId, reservedAt };
 	const runId = "nw" + executorSha.slice(0, 10);
+	// The same execution with the other internally consistent comparison
+	// cannot take over this group, even if every other field is identical.
+	const { pr, link } = submissionAssociation(f);
+	const comparison = pr.base.sha;
+	pr.base.sha = f.submission.base;
+	link.base.sha = f.submission.base;
+	const switched = readReviewedP3Scope(f.get, executorSha, "deploy", f.now);
+	pr.base.sha = comparison;
+	link.base.sha = comparison;
+	assert.notEqual(switched.reviewId, reviewId);
 	const dir = join(
 		h.root,
 		".local/state/agent-infra/private/p3-6045-first-network",
@@ -1231,7 +1266,7 @@ async function independentMeasurement(t, h, batch, io, scope) {
 	});
 	t.after(detach);
 	const atProbe = f.now - 120_000 - 16_000 - 19 * 5_000;
-	const boundary = scope.applyDeadline - (870 + 80) * minute;
+	const boundary = scope.applyDeadline - (660 + 80) * minute;
 	for (const action of ["probe", "retire-deny", "retire-recovery"]) {
 		t.mock.timers.setTime(boundary - 1);
 		const admitted = currentP3Scope(executorSha, action);
@@ -1307,6 +1342,12 @@ async function independentMeasurement(t, h, batch, io, scope) {
 				"different full head",
 				(v) => {
 					v.executorSha = otherHead;
+				},
+			],
+			[
+				"different comparison at claim",
+				(v) => {
+					v.reviewId = switched.reviewId;
 				},
 			],
 			[
@@ -1434,6 +1475,12 @@ async function independentMeasurement(t, h, batch, io, scope) {
 			"historical head",
 			(v) => {
 				v.executorSha = scope.measurement.executorSha;
+			},
+		],
+		[
+			"different comparison on original answer",
+			(v) => {
+				v.reviewId = switched.reviewId;
 			},
 		],
 		[
@@ -3294,7 +3341,8 @@ test("first delivery retains the measured grant and reserves only eight strict s
 	assert.notEqual(grant.reviewId, reserved.reviewId);
 	assert.equal(grant.start, f.mergedAt);
 	assert.equal(grant.applyDeadline, at(43, 55));
-	assert.equal(grant.expiresAt - grant.deadline - grant.closeoutMs, 53100000);
+	assert.equal(JSON.parse(f.bytes).workMs.prepare, 600 * minute);
+	assert.equal(grant.expiresAt - grant.deadline - grant.closeoutMs, 40500000);
 	assert.equal(grant.closeoutMs, 3600000);
 	assert.throws(() => read("deploy", f.mergedAt - 1), invalid);
 	for (const stage of [
@@ -3309,9 +3357,9 @@ test("first delivery retains the measured grant and reserves only eight strict s
 	])
 		assert.throws(() => read(stage, f.now), invalid);
 	for (const [stage, stop] of [
-		["deploy", at(29, 25)],
-		["precheck", at(29, 30)],
-		["prepare", at(29, 40)],
+		["deploy", at(32, 55)],
+		["precheck", at(33, 0)],
+		["prepare", at(33, 10)],
 		["publish", at(39, 40)],
 		["apply", at(42, 10)],
 		["pending", at(42, 20)],
@@ -3339,12 +3387,12 @@ test("first delivery uses eight intact steps for a later intersection, without s
 	assert.equal(granted.applyDeadline, at(48, 58));
 	assert.equal(
 		granted.expiresAt - granted.deadline - granted.closeoutMs,
-		53100000,
+		40500000,
 	);
 	for (const [stage, stop] of [
-		["deploy", at(34, 28)],
-		["precheck", at(34, 33)],
-		["prepare", at(34, 43)],
+		["deploy", at(37, 58)],
+		["precheck", at(38, 3)],
+		["prepare", at(38, 13)],
 		["publish", at(44, 43)],
 		["apply", at(47, 13)],
 		["pending", at(47, 23)],
@@ -3422,20 +3470,116 @@ test("first delivery accepts only the independently pinned exact dual-purpose st
 		v.stopNewAt = at(41, 10);
 	});
 	for (const [action, stop] of [
-		["deploy", at(26, 40)],
-		["precheck", at(26, 45)],
-		["prepare", at(26, 55)],
+		["deploy", at(30, 10)],
+		["precheck", at(30, 15)],
+		["prepare", at(30, 25)],
 	]) {
 		assert.equal(read(old, stop - 1, action).action, action);
 		assert.throws(() => read(old, stop, action), invalid);
 	}
 	const earlier = await isolatedSubmission((v) => (v.stopNewAt -= minute));
-	assert.throws(() => read(earlier, at(29, 24)), invalid);
+	assert.throws(() => read(earlier, at(32, 54)), invalid);
+});
+
+function submissionAssociation(f) {
+	const [prRoute, gateRoute] = probeRoutes(f);
+	const [pr] = f.responses.get(prRoute);
+	const [gate] = f.responses.get(gateRoute).check_runs;
+	const [link] = gate.pull_requests;
+	return { pr, gate, link };
+}
+
+test("first delivery binds only M/M or B/B to Q, even after the Gate link disappears", () => {
+	const ids = new Set();
+	for (const compareToParent of [false, true]) {
+		const f = firstSubmissionFixture({ compareToParent });
+		const { base, measuredMerge, preserved, file, blob } = f.submission;
+		const { pr, gate, link } = submissionAssociation(f);
+		const comparison = compareToParent ? base : measuredMerge;
+		const other = compareToParent ? measuredMerge : base;
+		const read = () =>
+			readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
+		assert.equal(pr.base.sha, comparison);
+		assert.equal(link.base.sha, comparison);
+		const grant = read();
+		const fields = [
+			"AgoraIO-Extensions/agent-infra",
+			file,
+			"6185",
+			f.reviewedHead,
+			String(gate.id),
+			String(Date.parse(gate.completed_at)),
+			f.executorSha,
+			String(f.mergedAt),
+			blob,
+		];
+		const digest = (data) =>
+			createHash("sha256").update(JSON.stringify(data)).digest("hex");
+		assert.equal(grant.reviewId, digest([...fields, comparison]));
+		assert.notEqual(grant.reviewId, digest(fields));
+		ids.add(grant.reviewId);
+		assert.equal(f.reads.filter((r) => r === "commits/" + preserved).length, 0);
+		assert.equal(
+			f.reads.filter((r) => r === "commits/" + f.reviewedHead).length,
+			1,
+		);
+		assert.equal(
+			f.reads.filter((r) => r === "commits/" + f.executorSha).length,
+			1,
+		);
+		gate.pull_requests = [];
+		assert.equal(read().reviewId, grant.reviewId);
+		pr.base.sha = other;
+		assert.notEqual(read().reviewId, grant.reviewId);
+		pr.base.sha = comparison;
+		gate.pull_requests = [link];
+		for (const [object, field, wrong] of [
+			[pr.base, "sha", other],
+			[link.base, "sha", other],
+			[link.base, "sha", undefined],
+			[link.base, "ref", "other"],
+			[link.base.repo, "url", "https://api.github.com/repos/other/repo"],
+			[link.head.repo, "url", "https://api.github.com/repos/fork/repo"],
+			[link.head, "sha", preserved],
+			[link, "url", link.url + "1"],
+			[link, "number", 6184],
+			[gate, "pull_requests", [link, link]],
+			[gate, "pull_requests", undefined],
+			[gate, "pull_requests", { length: 0 }],
+		]) {
+			const prior = object[field];
+			assert.notDeepEqual(wrong, prior);
+			object[field] = wrong;
+			assert.throws(read, invalid);
+			object[field] = prior;
+		}
+		for (const wrong of [
+			undefined,
+			comparison.slice(0, 8),
+			preserved,
+			f.executorSha,
+		]) {
+			pr.base.sha = wrong;
+			link.base.sha = wrong;
+			assert.throws(read, invalid);
+		}
+		pr.base.sha = comparison;
+		link.base.sha = comparison;
+		assert.equal(read().reviewId, grant.reviewId);
+		// Both native commit replies agreeing on M cannot turn M into B.
+		f.responses.get("commits/" + f.executorSha).parents[0].sha = measuredMerge;
+		f.responses.get(
+			"commits?sha=" + f.executorSha + "&path=" + file + "&per_page=2",
+		)[0].parents[0].sha = measuredMerge;
+		assert.throws(read, invalid);
+	}
+	assert.equal(ids.size, 2);
 });
 
 test("first delivery requires the exact public change, ordered parents and unique successful Gate", () => {
 	const caller = "scripts/dev-agents/p3-caller.mjs";
 	const consumer = "tests/support/p3-reviewed-consumer.mjs";
+	const scopeFile = "deploy/ack/preview-p3-scope.ts";
 	const named = (files, path) => {
 		const matches = files.filter((file) => file.filename === path);
 		assert.equal(matches.length, 1, path);
@@ -3445,15 +3589,43 @@ test("first delivery requires the exact public change, ordered parents and uniqu
 		file.sha = file.sha.slice(0, -1) + (file.sha.endsWith("0") ? "1" : "0");
 	};
 	for (const change of [
-		(_, f) => f.responses.get("commits/" + f.reviewedHead).parents.reverse(),
+		(_, f) =>
+			(f.responses.get("commits/" + f.reviewedHead).parents = [
+				{ sha: f.submission.base },
+				{ sha: f.submission.previousHead },
+			]),
 		(_, f) => f.responses.get("commits/" + f.reviewedHead).parents.pop(),
 		(_, f) =>
 			f.responses
 				.get("commits/" + f.reviewedHead)
 				.parents.push({ sha: "1".repeat(40) }),
 		(_, f) =>
-			(f.responses.get("commits/" + f.reviewedHead).parents[1].sha =
-				f.submission.measuredMerge),
+			(f.responses.get("commits/" + f.reviewedHead).parents[0].sha =
+				f.submission.base),
+		(_, f) => f.responses.get("commits/" + f.reviewedHead).files.pop(),
+		(_, f) =>
+			f.responses.get("commits/" + f.reviewedHead).files.push({
+				...named(f.responses.get("commits/" + f.executorSha).files, caller),
+			}),
+		(_, f) =>
+			corruptBlob(
+				named(f.responses.get("commits/" + f.reviewedHead).files, scopeFile),
+			),
+		(_, f) =>
+			(named(
+				f.responses.get("commits/" + f.reviewedHead).files,
+				scopeFile,
+			).status = "added"),
+		(_, f) =>
+			(named(
+				f.responses.get("commits/" + f.reviewedHead).files,
+				scopeFile,
+			).previous_filename = caller),
+		(_, f) =>
+			(named(
+				f.responses.get("commits/" + f.reviewedHead).files,
+				scopeFile,
+			).filename = caller),
 		(_, f) =>
 			(f.responses.get("commits/" + f.reviewedHead).commit.tree.sha =
 				"a".repeat(40)),
@@ -3829,6 +4001,13 @@ test("first network: source RV, sealed evidence and independent installation sig
 		{ foreign: true },
 		{ changeVersion: (x) => (x.uid = f.namespaceUid) },
 		{ changeVersion: (x) => (x.resourceVersion = "29") },
+		{ changeVersion: (x) => (x.record = { ...x.record, p: x.record.p + 1 }) },
+		{
+			changeVersion: (x) => {
+				x.record = { ...x.record };
+				delete x.record.p;
+			},
+		},
 		{ changeVersion: (x) => (x.record = { ...x.record, checkedAt: f.now }) },
 		{ changeVersion: (x) => (x.purpose = "6045-p3-first-submit-seal-v1") },
 	])
@@ -3897,10 +4076,14 @@ test("first network: source RV, sealed evidence and independent installation sig
 	);
 });
 
-function receiptCase(t, action) {
+function receiptCase(t, action, compareToParent = false) {
 	const x = p3Release(t);
 	const env = x.env;
-	const f = firstSubmissionFixture({ execution: env.GITHUB_SHA });
+	if (action === "prepare") env.GH_TOKEN = "inert";
+	const f = firstSubmissionFixture({
+		execution: env.GITHUB_SHA,
+		compareToParent,
+	});
 	const reference = readReviewedP3Scope(f.get, f.executorSha, action, f.now);
 	const signed = networkReceipt(f, reference);
 	const proof = signed.baseline;
@@ -3918,6 +4101,839 @@ function receiptCase(t, action) {
 	return { x, f, scope, env, proof, signed };
 }
 
+function frozenCandidate({ f, proof, signed, scope, env }) {
+	const clock = reviewedPrepareClock(
+		f.executorSha,
+		scope.configurationVersion,
+		scope.reviewId,
+		signed.record.expiresAt,
+		env,
+	);
+	const get = (key) => proof.replies.get(key);
+	const remaining = () => 60_000;
+	clock.parent(env, get, remaining);
+	return clock.candidate(get, remaining);
+}
+
+// Count only actual anonymous GETs. Each process receives its own original
+// response sequence, not a synthetic quota token passed between steps.
+function publicAnswers(f, allowance, dropAt = Number.POSITIVE_INFINITY) {
+	const seen = [];
+	f.quota = (key) => {
+		seen.push(key);
+		const left = allowance - seen.length - Number(seen.length >= dropAt);
+		return "200 core 60 " + left;
+	};
+	return seen;
+}
+
+test("first Candidate accounts for every unfinished Freeze and Resolve read before planning, dispatch and release", async (t) => {
+	const { x, f, env, scope, signed, proof } = receiptCase(t, "prepare");
+	const { licensePath, decision } = signed.candidate;
+	const { route, row } = proof;
+	for (const [key, value] of proof.replies) x.replies.set(key, value);
+	const [site, , digest] = env.PREVIEW_SITE_PRECHECK.split("~");
+	env.PREVIEW_SITE_PRECHECK = [
+		site
+			.replace("51/1/", parent + "/1/")
+			.replace("install/50/", "install/51381248649/"),
+		scope.configurationVersion,
+		digest,
+		signed.record.expiresAt + "." + scope.reviewId,
+	].join("~");
+	env.GITHUB_OUTPUT = join(env.RUNNER_TEMP, "first-daily-output");
+	const plan = join(env.RUNNER_TEMP, "preview-source.json");
+	const intent = join(env.RUNNER_TEMP, "preview-prepare-" + parent + "-1.json");
+	const noDispatch = () => {
+		assert.equal(x.dispatches.length, 0);
+		assert(!fs.existsSync(x.parentFile) && !fs.existsSync(intent));
+	};
+	// A late drop on any of the first eight answers must stop before planSource.
+	for (let n = 1; n < 12; n++) {
+		const seen = publicAnswers(f, 12, n);
+		await assert.rejects(x.select(), invalid);
+		assert.equal(seen.length, n);
+		if (n <= 8) assert(!fs.existsSync(plan));
+		noDispatch();
+	}
+	const page = (key, rows) => f.responses.set(key, rows);
+	const fullReceipt = [
+		...Array.from({ length: 19 }, (_, i) => row(i + 1, "other")),
+		signed.issue,
+	];
+	const fullPermit = Array.from({ length: 100 }, (_, i) => ({
+		...decision,
+		id: i + 1,
+		body: "other",
+		url: decision.url.replace(String(decision.id), String(i + 1)),
+	}));
+	page(route + 1, fullReceipt);
+	page(route + 2, [signed.run]);
+	page(licensePath + 1, fullPermit);
+	page(licensePath + 2, [decision]);
+	// An earlier reply reduced the estimate to the short-page minimum.
+	// Later, higher headers cannot renew it when a full page is observed.
+	let replies = 0;
+	f.quota = () => "200 core 60 " + (++replies === 2 ? 10 : 59);
+	await assert.rejects(x.select(), invalid);
+	assert.equal(replies, 4);
+	noDispatch();
+	// One more receipt page is needed in both rounds. The permit page
+	// becomes mandatory as soon as the first hundred rows arrive.
+	for (const [allowance, count] of [
+		[13, 4],
+		[14, 9],
+	]) {
+		const seen = publicAnswers(f, allowance);
+		await assert.rejects(x.select(), invalid);
+		assert.equal(seen.length, count);
+		noDispatch();
+	}
+	const freeze = publicAnswers(f, 15);
+	const selected = await x.select();
+	assert.equal(freeze.length, 15);
+	assert.equal(freeze.filter((key) => key === route + 2).length, 2);
+	assert.equal(selected.firstCandidate.permitCommentId, signed.record.p);
+	assert.equal(x.dispatches.length, 1);
+	x.artifacts({ id: Number(parent) }, [
+		["preview-parent-source-1", "preview-parent-source.json", selected],
+	]);
+	page(route + 1, [signed.issue, signed.run]);
+	page(licensePath + 1, [decision]);
+	for (const [allowance, ok] of [
+		[7, false],
+		[8, true],
+	]) {
+		const seen = publicAnswers(f, allowance);
+		if (ok) await x.select();
+		else await assert.rejects(x.select(), invalid);
+		assert.equal(seen.length, ok ? 8 : 1);
+		assert.equal(x.dispatches.length, 1);
+	}
+	const noOutput = () => {
+		assert.equal(x.mirrorDispatches.length, 0);
+		assert(!fs.existsSync(x.output) && !fs.existsSync(env.GITHUB_OUTPUT));
+	};
+	for (let n = 1; n < 13; n++) {
+		const seen = publicAnswers(f, 13, n);
+		await assert.rejects(x.execute(), invalid);
+		assert.equal(seen.length, n);
+		noOutput();
+	}
+	const automatic = x.mirrors.pop();
+	const pending = publicAnswers(f, 13);
+	let polls = 0;
+	await assert.rejects(
+		x.execute(() => {
+			if (++polls === 3) throw Error("automatic mirror still absent");
+		}),
+		/automatic mirror still absent/,
+	);
+	assert.equal(pending.length, 8);
+	noOutput();
+	x.mirrors.push(automatic);
+	page(route + 1, fullReceipt);
+	page(licensePath + 1, fullPermit);
+	const short = publicAnswers(f, 16);
+	await assert.rejects(x.execute(), invalid);
+	assert.equal(short.length, 9);
+	noOutput();
+	const resolve = publicAnswers(f, 17);
+	await x.execute();
+	assert.equal(resolve.length, 17);
+	for (const key of [route + 2, licensePath + 2])
+		assert.equal(resolve.filter((value) => value === key).length, 2);
+	assert.equal(x.mirrorDispatches.length, 0);
+	assert.equal(x.dispatches.length, 1);
+	assert(fs.existsSync(x.output) && fs.existsSync(env.GITHUB_OUTPUT));
+});
+
+test("first Candidate Freeze locks the signed ID, unique original before merge and exact Daily before planning", (t) => {
+	const context = receiptCase(t, "prepare");
+	const { f, signed } = context;
+	const { licensePath, decision, daily, item } = signed.candidate;
+	const page = (i, rows) => f.responses.set(licensePath + i, rows);
+	const select = () => frozenCandidate(context);
+	assert.equal(
+		Date.parse(decision.created_at) - Date.parse(daily.updated_at),
+		7000,
+	);
+	assert.equal(f.mergedAt - Date.parse(decision.created_at), 3000);
+	const first = select();
+	assert.equal(first.permitCommentId, signed.record.p);
+	assert.equal(first.daily.artifact, item.id);
+	assert.equal(first.daily.digest, item.digest);
+	const copy = (id, body = decision.body) => ({
+		...decision,
+		id,
+		body,
+		url: decision.url.replace(String(decision.id), String(id)),
+		html_url: decision.html_url.replace(String(decision.id), String(id)),
+	});
+	const full = Array.from({ length: 99 }, (_, n) => copy(n + 1, "unrelated"));
+	page(1, [...full, decision]);
+	assert.throws(select);
+	page(2, []);
+	assert.deepEqual(select(), first);
+	page(2, [copy(decision.id + 1)]);
+	assert.throws(select);
+	const stamp = (created_at) => ({
+		...decision,
+		created_at,
+		updated_at: created_at,
+	});
+	for (const bad of [
+		[],
+		[copy(decision.id + 1)],
+		[{ ...decision, updated_at: daily.updated_at }],
+		[stamp(item.created_at)],
+		[stamp(daily.updated_at)],
+		[stamp(new Date(f.mergedAt).toISOString().replace(".000Z", "Z"))],
+		[{ ...decision, user: { ...decision.user, id: 10 } }],
+		[{ ...decision, user: { ...decision.user, login: "other" } }],
+		[{ ...decision, issue_url: decision.issue_url.replace("6185", "6182") }],
+		...[
+			decision.body.replace(String(item.id), "0" + item.id),
+			decision.body.replace(String(daily.id), String(daily.id + 1)),
+			decision.body.replace(item.digest, item.digest.toUpperCase()),
+			decision.body.replace(f.reviewedHead, f.executorSha),
+			decision.body.replace("\n", "\nmore\n"),
+			decision.body.split("\n")[1],
+			decision.body + "\n" + decision.body,
+		].map((text) => [copy(decision.id, text)]),
+	]) {
+		page(1, bad);
+		let planned = 0;
+		assert.throws(() => {
+			select();
+			planned++;
+		});
+		assert.equal(planned, 0);
+	}
+	page(1, [decision]);
+	f.pageLinks = (path) =>
+		path === licensePath + 1 ? '<next>; rel="next"' : "";
+	assert.throws(select);
+	delete f.pageLinks;
+	assert.deepEqual(select(), first);
+});
+
+test("first Candidate uses the completed Daily twice, preserves the app Gate, and verifies the actual uploaded result", async (t) => {
+	const { firstP3Candidate, reuseP3Admission } = await import(
+		"../deploy/release/release-candidate.mjs"
+	);
+	const { p3Branch } = await import("../deploy/ack/preview-p3-sequence.ts");
+	const ctx = receiptCase(t, "prepare");
+	const { f, scope, signed, proof, env } = ctx;
+	const { daily, item, jobs, page, root, jobsPath, licensePath, decision } =
+		signed.candidate;
+	const sha = scope.sourceSha;
+	const repo = env.GITHUB_REPOSITORY;
+	const frozen = frozenCandidate(ctx);
+	const release = {
+		source: {
+			repository: repo,
+			sha,
+			previewSlot: "p3",
+			branchSha256: p3Branch,
+			releaseRun: 71,
+			attempt: 1,
+		},
+		manifests: {
+			worker: {
+				commitSha: sha,
+				images: {
+					worker: {
+						repository: "ghcr.io/agoraio-extensions/agent-infra/worker",
+						digest: "sha256:" + "a".repeat(64),
+					},
+				},
+			},
+		},
+	};
+	const original = {
+		slot: "p3",
+		previewSlot: "p3",
+		sourceSha: sha,
+		branchSha256: p3Branch,
+		mainSha: f.executorSha,
+		browserDeclarationSha256: proof.record.browserDeclarationSha256,
+		parentRunId: proof.record.run,
+		parentAttempt: 1,
+		p3Stage: "install",
+		previousRun: 51381248649,
+		prepareRunId: 71,
+		prepareHeadSha: f.executorSha,
+		prepareOrigin: "dispatched",
+		prepareAttempt: 1,
+		firstCandidate: frozen,
+	};
+	const appHead = "7".repeat(40);
+	const pull = {
+		number: 6043,
+		head: { sha: appHead, ref: "app", repo: { id: 7 } },
+		merge_commit_sha: sha,
+		merged_at: daily.created_at,
+		base: { ref: "main", repo: { full_name: repo } },
+	};
+	const ci = {
+		id: 96,
+		run_attempt: 1,
+		head_sha: appHead,
+		head_branch: "app",
+		path: ".github/workflows/ci.yml",
+		event: "pull_request",
+		head_repository: { id: 7 },
+		pull_requests: [{ number: 6043 }],
+		status: "completed",
+		conclusion: "success",
+	};
+	const gate = {
+		name: "PR Gate",
+		head_sha: appHead,
+		id: 97,
+		conclusion: "success",
+	};
+	const child = {
+		...daily,
+		id: 71,
+		head_sha: f.executorSha,
+		display_title: "preview-images | p3",
+		path: ".github/workflows/prepare-preview-images.yml",
+	};
+	const firstPage = { total_count: 1, workflow_runs: [daily] };
+	const routes = new Map([
+		...f.responses,
+		...proof.replies,
+		["actions/runs/71", child],
+		["compare/" + sha + "...main?per_page=1", { status: "ahead" }],
+		["commits/" + sha + "/pulls?per_page=100", [[pull]]],
+		["pulls/6043", pull],
+		[
+			"actions/workflows/ci.yml/runs?event=pull_request&head_sha=" +
+				appHead +
+				"&per_page=100",
+			[{ total_count: 1, workflow_runs: [ci] }],
+		],
+		[
+			"actions/runs/96/jobs?filter=latest&per_page=100",
+			[{ total_count: 1, jobs: [gate] }],
+		],
+		[
+			"actions/workflows/daily-gate.yml",
+			{ path: daily.path, id: daily.workflow_id },
+		],
+		[
+			"actions/workflows/" +
+				daily.workflow_id +
+				"/runs?branch=main&per_page=100",
+			firstPage,
+		],
+	]);
+	const inFlight = jobs.jobs[1];
+	Object.assign(inFlight, {
+		status: "in_progress",
+		conclusion: null,
+		completed_at: null,
+	});
+	const archive = {
+		id: item.id,
+		digest: item.digest,
+		text: JSON.stringify({
+			sourceSha: sha,
+			validatorSha: daily.head_sha,
+			run: String(daily.id),
+			attempt: "1",
+			result: "success",
+		}),
+	};
+	const uploaded = {
+		id: 491,
+		digest: "sha256:" + "e".repeat(64),
+		run: { id: proof.record.run, head_sha: f.executorSha },
+	};
+	Object.assign(env, {
+		RELEASE_TARGET: "p3",
+		FIRST_DAILY: item.id + " " + item.digest,
+		UPLOADED_CANDIDATE_ID: String(uploaded.id),
+		UPLOADED_CANDIDATE_DIGEST: uploaded.digest.slice(7),
+	});
+	const requests = [];
+	const artifacts = [];
+	const reader = {
+		read(id, name, file) {
+			artifacts.push([id, name, file]);
+			assert.equal(id, proof.record.run);
+			if (
+				name === "preview-parent-source-1" &&
+				file === "preview-parent-source.json"
+			)
+				return JSON.stringify(original);
+			assert.deepEqual(
+				[name, file],
+				["preview-release-1", "preview-release.json"],
+			);
+			return JSON.stringify(release);
+		},
+		readVerified(id, name, file) {
+			artifacts.push([id, name, file]);
+			if (file === "daily.json") {
+				assert.deepEqual([id, name], [daily.id, item.name]);
+				return archive;
+			}
+			assert.deepEqual(
+				[id, name, file],
+				[proof.record.run, "release-candidate-p3-1", "release-candidate.json"],
+			);
+			return uploaded;
+		},
+	};
+	let deadline;
+	const admit = (confirm = false) => {
+		deadline = Number.POSITIVE_INFINITY;
+		requests.length = artifacts.length = 0;
+		return firstP3Candidate(
+			release,
+			env,
+			{
+				reader,
+				remaining: () => Math.min(30 * minute, deadline - Date.now()),
+				limit: (v) => {
+					deadline = Math.min(v, deadline);
+				},
+				api: (key, flags = []) => {
+					requests.push(key);
+					assert(!flags.includes("-f") && !key.includes("dispatches"));
+					assert(routes.has(key), key);
+					return structuredClone(routes.get(key));
+				},
+			},
+			confirm,
+		);
+	};
+	assert.throws(() => reuseP3Admission(release, env, reader));
+	const before = f.reads.length;
+	const result = admit();
+	assert.equal(requests[0], jobsPath);
+	assert.equal(deadline, f.now - 1000 + 30 * minute);
+	assert.equal(requests.length + 2 * artifacts.length, 37);
+	assert.equal(f.reads.length - before, 5);
+	assert.deepEqual(result.dailyGate, frozen.daily);
+	assert.equal(result.prGate.pull, 6043);
+	assert.equal(result.prGate.job, 97);
+	uploaded.text = JSON.stringify(result, null, 2);
+	assert.deepEqual(admit(true), result);
+	assert.equal(requests.length + 2 * artifacts.length, 39);
+	for (const confirm of [false, true]) {
+		const short = publicAnswers(f, 4);
+		assert.throws(() => admit(confirm), invalid);
+		assert.equal(short.length, 1);
+		assert.equal(artifacts.length, 0);
+		const exact = publicAnswers(f, 5);
+		assert.deepEqual(admit(confirm), result);
+		assert.equal(exact.length, 5);
+	}
+	delete f.quota;
+	const fault = (object, key, value) => {
+		const saved = object[key];
+		object[key] = value;
+		try {
+			assert.throws(() => admit(true), key);
+			assert(requests.every((name) => !name.includes("/dispatches")));
+		} finally {
+			object[key] = saved;
+		}
+	};
+	for (const [object, key, value] of [
+		[original, "firstCandidate", undefined],
+		[original, "previousRun", 50],
+		[frozen, "permitCommentId", 42],
+		[child, "run_attempt", 2],
+		[child, "head_sha", daily.head_sha],
+		[child, "conclusion", null],
+		[gate, "conclusion", "failure"],
+		[ci, "conclusion", "cancelled"],
+		[env, "FIRST_DAILY", ""],
+		[env, "FIRST_DAILY", "0" + env.FIRST_DAILY],
+		[daily, "run_attempt", 2],
+		[daily, "status", "queued"],
+		[daily, "head_sha", f.executorSha],
+		[daily, "conclusion", "failure"],
+		[firstPage, "total_count", 101],
+		[firstPage, "workflow_runs", [{ ...daily, id: daily.id + 1 }]],
+		[page, "total_count", 2],
+		[item, "expired", true],
+		[item, "digest", uploaded.digest],
+		[item, "id", 111],
+		[archive, "digest", uploaded.digest],
+		[archive, "id", 100],
+		[archive, "text", "{}"],
+		[env, "UPLOADED_CANDIDATE_ID", "0" + uploaded.id],
+		[env, "UPLOADED_CANDIDATE_DIGEST", item.digest],
+		[uploaded, "text", uploaded.text + "\n"],
+		[uploaded, "id", 702],
+		[uploaded.run, "id", 71],
+		[inFlight, "status", "queued"],
+		[inFlight, "run_attempt", 2],
+	])
+		fault(object, key, value);
+	f.responses.set(licensePath + 1, [{ ...decision, id: decision.id + 1 }]);
+	assert.throws(() => admit(true));
+	f.responses.set(licensePath + 1, [decision]);
+	const last = f.now - 1000 + 30 * minute;
+	// The full reads above use the real monotonic clock. Only the exact
+	// millisecond boundary uses two synchronized, deterministic clocks.
+	t.mock.timers.setTime(last - 1);
+	let ticks = 0;
+	const clock = t.mock.method(performance, "now", () => ticks);
+	assert.deepEqual(admit(true), result);
+	const publicBefore = f.reads.length;
+	clock.mock.mockImplementation(() => {
+		ticks += 0.5;
+		return ticks;
+	});
+	assert.throws(() => admit(true));
+	assert.equal(f.reads.length, publicBefore);
+	assert.equal(artifacts.length, 0);
+	clock.mock.restore();
+	t.mock.timers.setTime(last);
+	assert.throws(() => admit());
+	assert.deepEqual(requests, [jobsPath]);
+	assert.equal(artifacts.length, 0);
+	assert(!requests.includes(root));
+});
+
+test("first Candidate Prepare sends only eleven exact contents reads to its own origin in each process", (t) => {
+	const ctx = receiptCase(t, "prepare");
+	const { f, env, scope } = ctx;
+	const check = () => frozenCandidate(ctx);
+	const before = f.reads.length;
+	const expected = check();
+	assert.deepEqual(check(), expected);
+	const queries = f.contentsReads.slice(0, 11);
+	assert.equal(queries.length, 11);
+	assert.equal(new Set(queries).size, 11);
+	assert.equal(
+		queries.filter((k) =>
+			k.startsWith("commits?sha=" + f.executorSha + "&path="),
+		).length,
+		5,
+	);
+	assert.deepEqual(queries.slice(5, 7), [
+		"commits/" + f.reviewedHead,
+		"commits/" + f.executorSha,
+	]);
+	assert.equal(queries.filter((k) => k.startsWith("contents/")).length, 4);
+	assert.deepEqual(f.contentsReads, [...queries, ...queries]);
+	assert.equal(f.reads.length - before, 38);
+	const token = env.GH_TOKEN;
+	delete env.GH_TOKEN;
+	assert.throws(check, invalid);
+	env.GH_TOKEN = token;
+	const reply = (code) => (_, payload) => payload + "\n" + code;
+	for (const bad of [
+		reply("200 core 60 59|"),
+		reply("200 core 1000 9|"),
+		reply("401 core 1000 999|"),
+		reply('200 core 1000 999|<https://elsewhere.invalid>; rel="next"'),
+		reply("302 core 1000 999|"),
+		reply("200 core 1000|"),
+		() => "",
+		() => "{\n200 core 1000 999|",
+		() => {
+			throw Error("deadline");
+		},
+	]) {
+		const old = f.reads.length;
+		f.contentsAnswer = bad;
+		assert.throws(check, invalid);
+		assert.deepEqual(f.reads.slice(old), [queries[0]]);
+	}
+	f.contentsAnswer = (_, payload) => payload + "\n200 core 1000 10|";
+	assert.deepEqual(check(), expected);
+	const original = env.GITHUB_REPOSITORY;
+	env.GITHUB_REPOSITORY += "-other";
+	const at = f.reads.length;
+	assert.throws(check, invalid);
+	assert.equal(f.reads.length, at);
+	env.GITHUB_REPOSITORY = original;
+	const { pr } = submissionAssociation(f);
+	const head = pr.head.sha;
+	pr.head.sha = head + "/../../other";
+	const calls = f.contentsReads.length;
+	assert.throws(check, invalid);
+	assert.deepEqual(f.contentsReads.slice(calls), queries.slice(0, 2));
+	pr.head.sha = head;
+	const start = performance.now();
+	let elapsed = 0;
+	const clock = t.mock.method(performance, "now", () => start + elapsed);
+	f.contentsAnswer = (_, payload) => {
+		elapsed += 4000;
+		return payload + "\n200 core 1000 999|";
+	};
+	assert.throws(check, invalid);
+	assert.equal(elapsed, 20000);
+	clock.mock.restore();
+	assert.equal(scope.measurement.reservedAt, f.submission.reservedAt);
+});
+
+function publicationCase(t) {
+	const context = receiptCase(t, "publish");
+	const { f, scope, signed, env } = context;
+	const { jobsPath, root, artifactPath } = signed.candidate;
+	const window = reviewedP3Window(scope, signed.record.expiresAt);
+	const start = f.reads.length;
+	const record = isolatedScope.firstSubmissionReceipt(
+		scope,
+		env,
+		signed.record.expiresAt,
+		undefined,
+		{ ...signed.sealed.input, observedAt: signed.record.observedAt },
+	);
+	assert.equal(record, signed.baseline.raw);
+	isolatedScope.currentNetworkRecord(scope);
+	assert.deepEqual(f.reads.slice(start), [signed.baseline.route + 1]);
+	const verify = (pages = 1) => {
+		const offset = f.reads.length;
+		window.check();
+		assert.deepEqual(f.reads.slice(offset), [
+			jobsPath,
+			...(pages === 2 ? [jobsPath + "&page=2"] : []),
+			root,
+			artifactPath,
+		]);
+	};
+	return { ...context, ...signed.candidate, verify };
+}
+
+test("first Candidate publication checks original jobs, upload, expanded association and Daily immediately before the patch", (t) => {
+	const { f, verify, jobs, daily, item, page, jobsPath } = publicationCase(t);
+	verify();
+	const [prepare, candidate] = jobs.jobs;
+	const fault = (object, key, value) => {
+		const saved = object[key];
+		object[key] = value;
+		const at = f.reads.length;
+		try {
+			assert.throws(verify, invalid, key);
+			assert.equal(f.reads[at], jobsPath);
+		} finally {
+			object[key] = saved;
+		}
+	};
+	for (const [object, key, value] of [
+		[jobs, "total_count", 3],
+		[jobs, "jobs", [prepare, prepare]],
+		[candidate, "name", "candidate"],
+		[prepare, "run_attempt", 2],
+		[candidate, "run_id", daily.id],
+		[candidate, "head_sha", daily.head_sha],
+		[prepare, "conclusion", "cancelled"],
+		[candidate, "status", "in_progress"],
+		[prepare.steps[1], "conclusion", "failure"],
+		[candidate.steps[1], "conclusion", "failure"],
+		[candidate.steps[2], "name", "Confirm first p3 Daily unexpanded"],
+		[candidate, "steps", [...candidate.steps, candidate.steps[2]]],
+		[candidate.steps[1], "number", 4],
+		[candidate, "started_at", prepare.started_at],
+		[candidate, "completed_at", item.expires_at],
+		[daily, "run_attempt", 2],
+		[daily, "head_sha", f.executorSha],
+		[daily, "conclusion", "failure"],
+		[item, "id", 42],
+		[item, "digest", "sha256:" + "8".repeat(64)],
+		[item, "expired", true],
+		[page, "total_count", 2],
+		[page, "artifacts", [item, item]],
+	])
+		fault(object, key, value);
+	verify();
+	f.pageLinks = () => '<next>; rel="next"';
+	assert.throws(verify, invalid);
+	delete f.pageLinks;
+	f.quota = () => "200 core 60 1";
+	assert.throws(verify, invalid);
+});
+
+test("first Candidate publication counts queue through success, rejects equal deadlines and never renews a lost read", (t) => {
+	const { f, verify, jobs, jobsPath, root } = publicationCase(t);
+	const [prepare, candidate] = jobs.jobs;
+	const extra = Array.from({ length: 99 }, (_, n) => ({
+		...prepare,
+		id: 300 + n,
+		name: "other " + n,
+	}));
+	const next = { total_count: 101, jobs: [candidate] };
+	f.responses.set(jobsPath, { total_count: 101, jobs: [prepare, ...extra] });
+	f.pageLinks = (key) => (key === jobsPath ? '<next>; rel="next"' : "");
+	assert.throws(verify, invalid);
+	f.responses.set(jobsPath + "&page=2", next);
+	verify(2);
+	next.total_count++;
+	assert.throws(verify, invalid);
+	next.total_count--;
+	next.jobs = [{ ...candidate, id: prepare.id }];
+	assert.throws(verify, invalid);
+	delete f.pageLinks;
+	assert.throws(verify, invalid);
+	f.responses.set(jobsPath, jobs);
+	const stamp = (time) => new Date(time).toISOString().replace(".000Z", "Z");
+	const end = Date.parse(prepare.completed_at) + 30 * minute;
+	t.mock.timers.setTime(end + 1000);
+	candidate.completed_at = stamp(end);
+	assert.throws(verify, invalid);
+	candidate.completed_at = stamp(end - 1000);
+	verify();
+	f.responses.delete(root);
+	const index = f.reads.length;
+	assert.throws(verify, invalid);
+	assert.deepEqual(f.reads.slice(index), [jobsPath, root]);
+	t.mock.timers.setTime(at(39, 40));
+	const limit = f.reads.length;
+	assert.throws(verify, invalid);
+	assert.equal(f.reads.length, limit);
+});
+
+for (const exact of [false, true]) {
+	test(
+		"first Candidate publication counts all job pages before either Daily read " +
+			(exact ? "exactly" : "one short"),
+		(t) => {
+			const { f, jobs, jobsPath, verify } = publicationCase(t);
+			const [prepare, candidate] = jobs.jobs;
+			const others = Array.from({ length: 99 }, (_, n) => ({
+				...prepare,
+				id: 800 + n,
+				name: "other " + n,
+			}));
+			f.responses.set(jobsPath, {
+				total_count: 101,
+				jobs: [prepare, ...others],
+			});
+			f.responses.set(jobsPath + "&page=2", {
+				total_count: 101,
+				jobs: [candidate],
+			});
+			f.pageLinks = (key) => (key === jobsPath ? '<next>; rel="next"' : "");
+			const seen = publicAnswers(f, exact ? 4 : 3);
+			if (exact) {
+				verify(2);
+				assert.equal(seen.length, 4);
+			} else {
+				assert.throws(() => verify(2), invalid);
+				assert.deepEqual(seen, [jobsPath]);
+			}
+		},
+	);
+}
+
+test("first Candidate policy binds the only protected projection and the post-upload original", async () => {
+	const { validateWorkflowDocuments } = await import(
+		"../.github/scripts/verify-workflow-policy.mjs"
+	);
+	const base = join(import.meta.dirname, "../.github/workflows");
+	const workflows = Object.fromEntries(
+		fs
+			.readdirSync(base)
+			.filter((name) => /\.ya?ml$/u.test(name))
+			.map((name) => [name, parse(fs.readFileSync(join(base, name), "utf8"))]),
+	);
+	assert.deepEqual(validateWorkflowDocuments(workflows), []);
+	for (const change of [
+		(j) => {
+			delete j.prepare.outputs.first_daily;
+		},
+		(j) => {
+			j.candidate.with.first_daily = "dummy";
+		},
+		(_, c) => {
+			c["timeout-minutes"] = 240;
+		},
+		(_, c) => {
+			delete c.steps[3].env.UPLOADED_CANDIDATE_DIGEST;
+		},
+		(_, c) => {
+			c.steps[3].run = c.steps[1].run;
+		},
+		(_, c) => {
+			c.steps[3].name = "Confirm first p3 Daily";
+		},
+		(_, c) => {
+			c.steps[3].if = "always()";
+		},
+	]) {
+		const copy = structuredClone(workflows);
+		change(
+			copy["deploy-preview.yml"].jobs,
+			copy["release-admission.yml"].jobs.candidate,
+		);
+		assert(validateWorkflowDocuments(copy).length > 0);
+	}
+});
+
+for (const compareToParent of [false, true]) {
+	test(
+		"first receipt locks the comparison through Freeze and handoff from " +
+			(compareToParent ? "B to M" : "M to B"),
+		(t) => {
+			const { f, scope, env, proof, signed } = receiptCase(
+				t,
+				"prepare",
+				compareToParent,
+			);
+			const { pr, gate, link } = submissionAssociation(f);
+			const other = compareToParent
+				? f.submission.measuredMerge
+				: f.submission.base;
+			const open = () =>
+				reviewedPrepareClock(
+					f.executorSha,
+					scope.configurationVersion,
+					scope.reviewId,
+					signed.record.expiresAt,
+					env,
+				);
+			const clock = open();
+			const parent = () =>
+				clock.parent(
+					env,
+					(k) => proof.replies.get(k),
+					() => 60_000,
+				);
+			const previous = (review) =>
+				isolatedScope.previousNetworkSource(
+					review,
+					proof.record.actorId,
+					proof.record.run,
+					f.now,
+					proof.raw,
+					signed.locked,
+					signed.sealed.input,
+				);
+			assert.equal(previous(scope).resourceVersion, "27");
+			parent();
+			link.base.sha = other;
+			assert.throws(parent, invalid);
+			pr.base.sha = other;
+			assert.throws(parent, invalid);
+			assert.throws(open, invalid);
+			gate.pull_requests = [];
+			assert.throws(parent, invalid);
+			const next = readReviewedP3Scope(f.get, f.executorSha, "prepare", f.now);
+			assert.notEqual(next.reviewId, scope.reviewId);
+			assert.deepEqual(next.measurement, scope.measurement);
+			assert.throws(() => previous(next), invalid);
+			assert.throws(() =>
+				isolatedScope.verifyFirstNetwork(
+					next,
+					signed.locked.networkEvidence,
+					f.now,
+				),
+			);
+		},
+	);
+}
+
 test("first receipt Freeze requires the original second line, actual identity, ordered time, sole current run and complete unedited pages", (t) => {
 	const { f, scope, env, proof, signed } = receiptCase(t, "prepare");
 	const { issue, record: attestation } = signed;
@@ -3928,6 +4944,7 @@ test("first receipt Freeze requires the original second line, actual identity, o
 			scope.configurationVersion,
 			scope.reviewId,
 			attestation.expiresAt,
+			env,
 		);
 	const clock = open();
 	const parent = (read = (key) => replies.get(key)) =>
@@ -4094,14 +5111,23 @@ test("first receipt Freeze requires the original second line, actual identity, o
 			{ head_repository: { full_name: "other" } },
 			{ path: "other" },
 		].map((fields) => ({ workflow_runs: [{ ...original, ...fields }] })),
-	])
+	]) {
+		let lists = 0;
 		assert.throws(
 			() =>
-				parent((key) =>
-					key === proof.path ? { ...list, ...patch } : replies.get(key),
+				open().parent(
+					env,
+					(key) => {
+						if (key !== proof.path) return replies.get(key);
+						lists++;
+						return { ...list, ...patch };
+					},
+					() => 60_000,
 				),
 			invalid,
 		);
+		assert.equal(lists, 1);
+	}
 	assert.throws(
 		() =>
 			parent(() => {
@@ -4126,10 +5152,32 @@ test("first receipt Freeze requires the original second line, actual identity, o
 test("first receipt new network proof binds both independent keys, native ID, exact text and review; neither signature supplies V1", (t) => {
 	const { f, scope, env, signed } = receiptCase(t, "prepare");
 	const { verifyFirstNetwork, checkFirstNetworkRecord } = isolatedScope;
-	const make = (change, other) => networkReceipt(f, scope, change, other);
+	const make = (change, other) =>
+		networkReceipt(
+			{ ...f, responses: new Map(f.responses) },
+			scope,
+			change,
+			other,
+		);
 	const { locked, baseline, issue, run, record } = signed;
-	assert.equal(Buffer.byteLength(locked.networkEvidence), 1115);
-	assert.equal(Buffer.byteLength(JSON.stringify(record)), 999);
+	assert.equal(Buffer.byteLength(locked.networkEvidence), 1130);
+	assert.equal(Buffer.byteLength(JSON.stringify(record)), 1014);
+	for (const p of [
+		undefined,
+		null,
+		"1000000102",
+		0,
+		-1,
+		1.5,
+		Number.MAX_SAFE_INTEGER + 1,
+	]) {
+		const other = make((v) => {
+			v.p = p;
+		});
+		assert.throws(() =>
+			verifyFirstNetwork(scope, other.locked.networkEvidence, f.now),
+		);
+	}
 	const page = (rows) => f.responses.set(baseline.route + 1, rows);
 	const direct = "issues/comments/" + locked.networkEvidenceId;
 	const check = () =>
@@ -4140,6 +5188,7 @@ test("first receipt new network proof binds both independent keys, native ID, ex
 			scope.configurationVersion,
 			scope.reviewId,
 			scope.applyDeadline,
+			env,
 		).parent(
 			env,
 			(k) => baseline.replies.get(k),
@@ -4168,13 +5217,15 @@ test("first receipt new network proof binds both independent keys, native ID, ex
 	assert.throws(check);
 	f.responses.set(direct, { ...issue, body: "changed" });
 	assert.throws(check);
-	make();
+	page([issue, run]);
+	f.responses.set(direct, issue);
 	assert.throws(() => atFreeze(), invalid); // wrong projection expiry
 	const matching = reviewedPrepareClock(
 		f.executorSha,
 		scope.configurationVersion,
 		scope.reviewId,
 		record.expiresAt,
+		env,
 	);
 	matching.parent(
 		env,
@@ -4263,6 +5314,51 @@ test("first receipt incompatible role pins and cross-domain signatures fail clos
 	}
 });
 
+for (const kind of ["exact", "short", "no wait"]) {
+	test(
+		"first receipt precheck reserves both scans and all three final reads " +
+			kind,
+		(t) => {
+			const { f, scope, env, proof, signed } = receiptCase(t, "precheck");
+			const { issue, run, record, sealed } = signed;
+			const { route, row } = proof;
+			const waiting = kind === "no wait";
+			const full = [
+				...Array.from({ length: 19 }, (_, i) => row(i + 1, "other")),
+				issue,
+			];
+			f.responses.set(route + 1, waiting ? [issue] : full);
+			f.responses.set(route + 2, [run]);
+			const sleep = t.mock.method(Atomics, "wait", () =>
+				assert.fail("wait before reserving the remaining reads"),
+			);
+			let rechecks = 0;
+			const seen = publicAnswers(f, waiting ? 5 : kind === "exact" ? 7 : 6);
+			const check = () =>
+				isolatedScope.firstSubmissionReceipt(
+					scope,
+					env,
+					record.expiresAt,
+					() => {
+						rechecks++;
+					},
+					{ ...sealed.input, observedAt: record.observedAt },
+				);
+			if (kind === "exact") {
+				assert.equal(check(), proof.raw);
+				assert.equal(rechecks, 1);
+				assert.equal(seen.length, 7);
+				assert.equal(seen.filter((key) => key === route + 2).length, 2);
+			} else {
+				assert.throws(check, invalid);
+				assert.equal(rechecks, 0);
+				assert.deepEqual(seen, [route + 1]);
+			}
+			assert.equal(sleep.mock.callCount(), 0);
+		},
+	);
+}
+
 test("first receipt precheck waits only for a missing receipt after authenticating the fixed proof and rechecks before output", (t) => {
 	const { f, scope, env, proof, signed } = receiptCase(t, "precheck");
 	const { issue, record, sealed } = signed;
@@ -4312,6 +5408,18 @@ test("first receipt precheck waits only for a missing receipt after authenticati
 	page([row()]);
 	assert.throws(() => check(() => page([row(1002)])), invalid);
 	page([row()]);
+	const { pr, link } = submissionAssociation(f);
+	assert.throws(
+		() =>
+			check(() => {
+				pr.base.sha = f.submission.base;
+				link.base.sha = f.submission.base;
+			}),
+		invalid,
+	);
+	pr.base.sha = f.submission.measuredMerge;
+	link.base.sha = f.submission.measuredMerge;
+	assert.equal(check(), raw);
 	assert.throws(
 		() =>
 			check(() => {
@@ -4399,14 +5507,19 @@ test("first receipt precheck cannot wait on a missing seal, changed source, swit
 
 test("first delivery Prepare advances only the recorded allocation and respects an earlier real limit", (t) => {
 	const f = firstSubmissionFixture();
+	const env = {
+		...p3Release(t).env,
+		GITHUB_SHA: f.executorSha,
+		GH_TOKEN: "inert",
+	};
 	const scope = readReviewedP3Scope(f.get, f.executorSha, "prepare", f.now);
 	protectedTree(t, f);
 	for (const [name, boundary] of [
-		["freeze", at(29, 40)],
-		["dispatch", at(29, 50)],
-		["freezeOutput", at(30, 19)],
-		["resolve", at(30, 25)],
-		["resolveOutput", at(35, 30)],
+		["freeze", at(33, 10)],
+		["dispatch", at(33, 20)],
+		["freezeOutput", at(33, 49)],
+		["resolve", at(33, 55)],
+		["resolveOutput", at(39, 0)],
 	]) {
 		for (const earlier of [0, minute]) {
 			const clock = reviewedPrepareClock(
@@ -4414,6 +5527,7 @@ test("first delivery Prepare advances only the recorded allocation and respects 
 				scope.configurationVersion,
 				scope.reviewId,
 				scope.applyDeadline - earlier,
+				env,
 			);
 			t.mock.timers.setTime(boundary - earlier - 1);
 			clock[name]();
@@ -4433,7 +5547,9 @@ for (const action of ["precheck", "publish", "apply"]) {
 				fs.mkdtempSync(join(tmpdir(), "p3-execution-")),
 			);
 			t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-			const f = firstSubmissionFixture();
+			const f = firstSubmissionFixture({
+				compareToParent: action === "publish",
+			});
 			const reference = readReviewedP3Scope(
 				f.get,
 				f.executorSha,
@@ -4444,7 +5560,7 @@ for (const action of ["precheck", "publish", "apply"]) {
 			const history = historyFixture(dir, f);
 			f.supplier = supplyApplyHistory;
 			protectedTree(t, f, undefined, undefined, history.run);
-			const left = action === "apply" ? 47 : 2;
+			const left = action === "apply" ? 47 : action === "precheck" ? 7 : 6;
 			// One short (including this first response) must fail before Git
 			// transfers a pack or reads any protected delivery.
 			f.quota = () => "200 core 60 " + (left - 1);
@@ -4523,7 +5639,8 @@ test("first delivery verifies both complete tree differences and all original hi
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const f = firstSubmissionFixture();
 	const history = historyFixture(dir, f, { standalone: true });
-	const { base, previousHead, measuredMerge, file } = f.submission;
+	const { base, previousHead, measuredMerge, preserved, preservedTree, file } =
+		f.submission;
 	const { reviewedHead, executorSha } = f;
 	// Capture this one immutable Git graph. Change exactly one subsequent
 	// reply per case. The PR, Gate, clock and main readers always run anew.
@@ -4540,7 +5657,21 @@ test("first delivery verifies both complete tree differences and all original hi
 		return Buffer.isBuffer(result) ? Buffer.from(replacement) : replacement;
 	});
 	const check = () => executorScope(f, "pending");
-	assert.equal(check().executorSha, executorSha);
+	const current = check();
+	assert.equal(current.executorSha, executorSha);
+	const { pr, link } = submissionAssociation(f);
+	pr.base.sha = base;
+	assert.throws(check, invalid);
+	link.base.sha = base;
+	const next = check();
+	assert.notEqual(next.reviewId, current.reviewId);
+	assert.equal(
+		next.reviewId,
+		readReviewedP3Scope(f.get, executorSha, "pending", f.now).reviewId,
+	);
+	pr.base.sha = measuredMerge;
+	link.base.sha = measuredMerge;
+	assert.equal(check().reviewId, current.reviewId);
 	const parent = (id, transform) => (args, text) =>
 		args.includes(id + "^@") && args.includes(id + "^{tree}")
 			? transform(text)
@@ -4562,13 +5693,20 @@ test("first delivery verifies both complete tree differences and all original hi
 		parent(previousHead, (v) => v.replace(measuredMerge, base)),
 		parent(previousHead, (v) => v + measuredMerge + "\n"),
 		parent(executorSha, (v) => previousHead + "\n" + v),
-		parent(reviewedHead, (v) =>
+		parent(preserved, (v) =>
 			v.replace(base + "\n" + previousHead, previousHead + "\n" + base),
 		),
-		parent(reviewedHead, (v) => v.replace(previousHead + "\n", "")),
+		parent(preserved, (v) => v.replace(previousHead + "\n", "")),
+		parent(preserved, (v) => v.replace(preservedTree, measuredMerge)),
+		parent(preserved, (v) => v + measuredMerge + "\n"),
+		parent(reviewedHead, (v) => v.replace(preserved, base)),
+		parent(reviewedHead, (v) => v.replace(preserved + "\n", "")),
+		parent(reviewedHead, (v) => preserved + "\n" + v),
+		parent(reviewedHead, (v) => preserved + "\n" + preservedTree + "\n"),
 		parent(reviewedHead, (v) => v + previousHead + "\n"),
 		historyChange(executorSha, file),
 		historyChange(previousHead, file),
+		historyChange(preserved, file),
 		historyChange(base, file),
 		historyChange(reviewedHead, file),
 		(args) =>
@@ -4595,6 +5733,19 @@ test("first delivery verifies both complete tree differences and all original hi
 		),
 		difference(base, executorSha, (v) => v.replace("100644", "100755")),
 		difference(base, reviewedHead, (v) => v.replace("100644", "100755")),
+		difference(preserved, reviewedHead, (v) => v.replace("100644", "100755")),
+		difference(preserved, reviewedHead, (v) =>
+			v.replace("preview-p3-scope.ts", "unexpected.ts"),
+		),
+		difference(preserved, reviewedHead, (v) =>
+			v.replace(/[a-f0-9]{40} M\0/u, "0".repeat(40) + " M\0"),
+		),
+		difference(preserved, reviewedHead, (v) =>
+			v.split("\0").slice(2).join("\0"),
+		),
+		difference(measuredMerge, reviewedHead, (v) =>
+			v.replace("SKILL.md", "other.md"),
+		),
 		difference(previousHead, reviewedHead, (v) =>
 			v.replace("SKILL.md", "other.md"),
 		),
@@ -6325,6 +7476,10 @@ test("6178 same create, two stopped groups and one full measurement through both
 			env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
 			x.env.PREVIEW_SITE_PRECHECK = env.PREVIEW_SITE_PRECHECK;
 			x.env.GITHUB_RUN_ID = env.GITHUB_RUN_ID;
+			if (renewed) {
+				x.env.GH_TOKEN = "inert";
+				x.env.GITHUB_OUTPUT = join(x.env.RUNNER_TEMP, "first-daily-output");
+			}
 			const registry = x.prepareArtifacts.find(
 				(row) => row.name === "preview-registry-target-1",
 			);
@@ -6338,6 +7493,19 @@ test("6178 same create, two stopped groups and one full measurement through both
 			assert.equal(x.dispatches.length, 1);
 			assert.equal(x.mirrorDispatches.length, 0);
 			if (renewed) {
+				assert.equal(f.contentsReads.length, 22);
+				assert.deepEqual(
+					f.contentsReads.slice(0, 11),
+					f.contentsReads.slice(11),
+				);
+				assert.equal(
+					fs.readFileSync(x.env.GITHUB_OUTPUT, "utf8"),
+					"first_daily=" +
+						selected.firstCandidate.daily.artifact +
+						" " +
+						selected.firstCandidate.daily.digest +
+						"\n",
+				);
 				f.networkWrite.lose = fault.startsWith("target answer lost");
 				const save = JSON.parse(fs.readFileSync(local.sourceFile));
 				const wrong = structuredClone(save);
