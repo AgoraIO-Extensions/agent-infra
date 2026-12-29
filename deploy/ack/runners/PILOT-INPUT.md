@@ -91,12 +91,17 @@ pilot_reconcile
   写者比对同号 inventory、原批准与独评，核原 verify 的 plan、selection、approval 三摘要。
   原控制根 github 仅供原只读客户端查询受保护应用 main、祖先关系和实际选版 blob。
   选版原件和创建许可必须同指应用与批准主线。缺选版、批准或同链证据分别停在 selection、approval、source。
+  每个安装动作前后、报告确认和复用前，重读本次应用 HEAD 和选版 blob。即使选版相同，HEAD 变化也停在 selection。
+  发送后发现变化，保留原操作、尝试和审计，恢复受审检出后仅按原号查证。
   已确认版只核原确认和当次实选，跨应用须明确批准同仓主线同版。后续仍按原顺序逐次核发布、镜像、作业、
   临时授权和收权。部署端只取指定版，不访问私有 Git。
 - 同机在固定 control.json 上排他并实测第二次独立打开受阻，否则停在 exclusive。锁内复读双方登记。
   已准备摘要一致时跳过 prepare。仅亲自成功追加意图的本次进程在原窗口等独立见证投射，复查后调用一次 submit。
   submitCalls 统计入口调用，实际 CREATE 以服务端审计为准。等待期间保管方仍须独立条件推进、回读和投射。
   witness-submitted、witness-observed、witness-confirmed 表示相应见证未核齐。超时、目录变更或退出即丧失首发资格。
+- 提交子进程须退出 0 并返回 PILOT_INPUT_AWAITING_AUDIT 才算收到了待审计回执。提交前明确拒绝报 submit-rejected，
+  异常退出或回执不符报 submit-unverified，均停止本次执行。原写端将发出后的拒绝和响应丢失统一报结果未知，
+  此时只核原尝试和独立审计，无法证明成功创建时报 submit-unknown，不能据此推断已创建或未发送。
 - 原意图重入只核原号。attempt-unknown 或 audit 须核原尝试及原审计，缺件不补发。
   即使响应丢失，有原尝试、唯一审计和有效查询许可才可自动续 observe、confirm。具名内容、资源版本或 UID 不符即停。
   创建必须发生在原写窗口内。窗口结束后仍需版本批准有效且未撤回，另核独立的 pilot-status 查询窗口和原许可摘要。

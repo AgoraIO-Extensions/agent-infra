@@ -259,7 +259,13 @@ for (const scenario of [
 				fs.existsSync(join(f.store, `${f.binding.version}.created`)),
 				false,
 			);
-		} else assert.equal(first.code, 1);
+		} else {
+			assert.equal(first.code, 1);
+			assert.equal(
+				first.status,
+				scenario === "after-attempt" ? "submit-unverified" : "submit-rejected",
+			);
+		}
 		const again = await f.run();
 		assert.equal(
 			again.status,
@@ -338,7 +344,7 @@ for (const withdrawn of [false, true]) {
 			create.expires < query.notBefore && query.expires < f.item.expires,
 		);
 		const first = await f.run();
-		assert.equal(first.status, "audit");
+		assert.equal(first.status, "submit-unknown");
 		assert.equal(first.code, 1);
 		assert.equal(first.submitCalls, 1);
 		assert.equal(first.confirmed, 0);
@@ -439,3 +445,92 @@ test("documented Bash distinguishes unrelated main and no proven start", async (
 	assert.equal(result.report.handedOff, false);
 	assert.equal(attempts(empty), 0);
 });
+
+function moveApplication(f, phase) {
+	const git = (...args) => f.git("-C", f.app, ...args);
+	if (phase === "created")
+		git("commit", "--allow-empty", "-qm", "same selection on different HEAD");
+	else f.publish(JSON.stringify({ ...f.selection, sha256: "e".repeat(64) }));
+	const sha = git("rev-parse", "HEAD");
+	git("update-ref", "HEAD", f.sourceSha);
+	const original = read(f.path("app"));
+	f.mount("app", { ...original, move: { phase, sha } });
+	return () => {
+		assert.equal(git("rev-parse", "HEAD"), sha);
+		git("update-ref", "HEAD", f.sourceSha);
+		f.mount("app", original);
+	};
+}
+
+for (const phase of ["precheck", "created", "verify", "contents"]) {
+	test(`application drift at ${phase} stops the current operation`, async (t) => {
+		const f = setup(t);
+		if (phase === "contents") assert.equal((await f.run()).status, "confirmed");
+		const restore = moveApplication(f, phase);
+		const stopped = await f.run();
+		restore();
+		t.diagnostic(
+			JSON.stringify({
+				phase,
+				status: stopped.status,
+				code: stopped.code,
+				trace: f.state.trace,
+			}),
+		);
+		assert.equal(stopped.code, 1);
+		assert.equal(stopped.status, "selection");
+		assert.equal(stopped.confirmed + stopped.reused, 0);
+		const reads = f.state.trace.filter((x) => x === "verify").length;
+		assert.equal(
+			reads,
+			{ precheck: 0, created: 0, verify: 1, contents: 2 }[phase],
+		);
+		assert.equal(attempts(f), Number(phase !== "precheck"));
+		const again = await f.run();
+		assert.equal(again.submitCalls, 0);
+		assert.equal(
+			again.status,
+			phase === "precheck"
+				? "attempt-unknown"
+				: phase === "contents"
+					? "reused"
+					: "confirmed",
+		);
+		assert.equal(attempts(f), Number(phase !== "precheck"));
+	});
+}
+
+for (const [scenario, status, trace] of [
+	["missing-fence", "submit-rejected", []],
+	["race", "submit-unknown", ["precheck", "attempt"]],
+	["invalid-receipt", "submit-unverified", ["precheck", "attempt", "created"]],
+]) {
+	test(`submit outcome ${scenario} does not claim acceptance`, async (t) => {
+		const f = setup(t, { scenario });
+		const stopped = await f.run();
+		t.diagnostic(
+			JSON.stringify({
+				scenario,
+				status: stopped.status,
+				code: stopped.code,
+				trace: f.state.trace,
+			}),
+		);
+		assert.equal(stopped.status, status);
+		assert.equal(stopped.code, 1);
+		assert.equal(stopped.confirmed, 0);
+		assert.equal(stopped.submitCalls, 1);
+		assert.deepEqual(f.state.trace, trace);
+		const next = await f.run();
+		assert.equal(next.submitCalls, 0);
+		assert.equal(
+			next.status,
+			scenario === "missing-fence"
+				? "attempt-unknown"
+				: scenario === "race"
+					? "audit"
+					: "confirmed",
+		);
+		assert.equal(attempts(f), Number(scenario !== "missing-fence"));
+	});
+}

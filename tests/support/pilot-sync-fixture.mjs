@@ -68,12 +68,29 @@ if (process.execArgv.includes(import.meta.filename)) {
 		);
 	const spawn = cp.spawnSync;
 	cp.spawnSync = (bin, args, opts) => {
-		if (bin === process.execPath)
-			return spawn(bin, [...preload, ...args], opts);
+		if (bin === process.execPath) {
+			const child = spawn(bin, [...preload, ...args], opts);
+			if (
+				args[1] === "pilot-submit" &&
+				read(statePath).scenario === "invalid-receipt" &&
+				child.status === 0
+			)
+				child.stdout = "unexpected fixture receipt\n";
+			return child;
+		}
 		assert.ok(["git", "/usr/bin/python3"].includes(bin));
 		return spawn(bin, args, opts);
 	};
 	const exec = cp.execFileSync;
+	// Move a real synthetic Git ref at a transport boundary, leaving the
+	// protected API view and the originally approved commit untouched.
+	function drift(phase) {
+		const move = read(path("app")).move;
+		if (move?.phase === phase)
+			exec("git", ["-C", join(home, "app"), "update-ref", "HEAD", move.sha], {
+				stdio: "pipe",
+			});
+	}
 	cp.execFileSync = (bin, args, opts) => {
 		if (bin === "gh") {
 			const endpoint = args.at(-1).split("agent-infra/").at(-1);
@@ -101,6 +118,7 @@ if (process.execArgv.includes(import.meta.filename)) {
 				endpoint,
 				`contents/deploy/ack/pilot-selection.json?ref=${main}`,
 			);
+			drift("contents");
 			const body = JSON.stringify(selection);
 			return Buffer.from(
 				JSON.stringify({
@@ -159,6 +177,7 @@ if (process.execArgv.includes(import.meta.filename)) {
 								);
 						}
 						put(statePath, state);
+						drift(state.trace.at(-1));
 					}
 					callback(
 						result.status ? { code: result.status } : null,

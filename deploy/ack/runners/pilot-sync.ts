@@ -157,26 +157,35 @@ async function reconcile(root:string, records:string, fd:number) {
 		for (const verify of fixed) verify();
 		checkPilotWindow(item.notBefore,item.expires);
 	};
+	// A pinned directory can still switch HEAD. Re-read the selected blob
+	// against this invocation's original commit after external calls.
+	const checkSelected = () => {
+		try { assert.deepEqual(pilotSelection(app,sha),selection); }
+		catch (error) { report.status="selection"; throw error; }
+		check();
+	};
 	if (entry.state!=="reserved") protectedSelection(app,sha,sha,selection);
 	if (entry.state==="confirmed") {
 		report.status="reuse";
-		check();
 		log.aligned();
+		checkSelected();
 		report.reused++;
 		report.status="reused";
 		return;
 	}
 	let current = log;
-	const run = (action:string,expected:string) => {
-		check();
+	const run = (action:string) => {
 		current.aligned();
+		checkSelected();
 		report.status=action;
 		if (action==="submit") report.submitCalls++;
 		const child = spawnSync(process.execPath,[join(import.meta.dirname,"install.ts"),"pilot-"+action,"--deployment-root",root],
 			{env:{...process.env,PILOT_INPUT_PLAN:source.path},encoding:"utf8",stdio:"pipe"});
-		check();
-		return child.status===0 && child.stdout===expected+"\n";
+		checkSelected();
+		return child;
 	};
+	const received = (child:ReturnType<typeof run>, expected:string) =>
+		child.status===0 && child.stdout===expected+"\n";
 	const witness = async (state:State["state"],until:number) => {
 		report.status="witness-"+state;
 		const sequence = current.events.length+1;
@@ -200,6 +209,7 @@ async function reconcile(root:string, records:string, fd:number) {
 		assert.deepEqual(updated.versions.get(version),event);
 		current=updated;
 	};
+	let submitUnknown = false;
 	const digest = join(directory,version+".sha256");
 	if (entry.state==="reserved") {
 		report.status="inventory";
@@ -231,32 +241,41 @@ async function reconcile(root:string, records:string, fd:number) {
 		validate();
 		pilotRegistration(records,version,operation,()=>readPilotAuthority("witness.json")).requireReserved("verify",
 			{plan:content.planSha256,selection:selectionDigest(release),approval:scopeSha256});
-		if (!lstatSync(digest,{throwIfNoEntry:false})) assert(run("prepare","PILOT_INPUT_PREPARED"));
+		if (!lstatSync(digest,{throwIfNoEntry:false})) assert(received(run("prepare"),"PILOT_INPUT_PREPARED"));
 		report.status="prepared-digest";
 		const prepared = localSource(digest);
 		assert.equal(prepared.text,sha256);
 		fixed.push(prepared.requireUnchanged);
 		validate();
-		assert(run("intent","PILOT_INPUT_AWAITING_WITNESS"));
+		assert(received(run("intent"),"PILOT_INPUT_AWAITING_WITNESS"));
 		await witness("submitted",Math.min(plan.expires,item.expires));
 		validate();
 		// No resumable ticket. Only this straight-line continuation can send.
-		run("submit","PILOT_INPUT_AWAITING_AUDIT");
+		const result = run("submit");
+		if (!received(result,"PILOT_INPUT_AWAITING_AUDIT")) {
+			// The installer deliberately collapses failures at/after requireTip
+			// into UNKNOWN. Only original evidence may resolve that outcome.
+			const failed = result.status===1 && result.stdout==="";
+			report.status = failed && result.stderr==="RUNNER_INSTALL_PILOT_INPUT_INVALID\n"
+				? "submit-rejected" : "submit-unverified";
+			assert(failed && result.stderr==="RUNNER_INSTALL_PILOT_RESULT_UNKNOWN\n");
+			submitUnknown = true;
+		}
 	}
 	if (entry.state!=="observed") {
 		report.status="attempt-unknown";
 		assert.equal(localSource(join(directory,version+".attempt")).text,JSON.stringify({operation,version,intent}));
-		report.status="audit";
+		report.status=submitUnknown ? "submit-unknown" : "audit";
 		witnessedCreation(io,item,intent);
-		assert(run("observe","PILOT_INPUT_AWAITING_WITNESS"));
+		assert(received(run("observe"),"PILOT_INPUT_AWAITING_WITNESS"));
 		await witness("observed",item.expires);
 	}
-	assert(run("confirm","PILOT_INPUT_AWAITING_WITNESS"));
+	assert(received(run("confirm"),"PILOT_INPUT_AWAITING_WITNESS"));
 	await witness("confirmed",item.expires);
 	const final = current.versions.get(version)!;
 	assert(final.state==="confirmed" && final.uid===witnessedCreation(io,item,intent).uid);
-	check();
 	current.aligned();
+	checkSelected();
 	report.confirmed++;
 	report.status="confirmed";
 }
