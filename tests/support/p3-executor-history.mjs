@@ -146,6 +146,9 @@ function createHistory(dir, f, archive) {
 	let validator;
 	let validatorTree;
 	let baseTree;
+	let predecessor;
+	let predecessorTree;
+	let priorReview;
 	if (f.submission) {
 		measured = commit("measured");
 		measuredTree = git(source, "rev-parse", "HEAD^{tree}");
@@ -258,6 +261,21 @@ function createHistory(dir, f, archive) {
 		writeCustody("custody ");
 		for (const file of f.submission.currentFiles)
 			fs.writeFileSync(join(source, file), "current " + file);
+		predecessor = commit("original submission addition");
+		predecessorTree = git(source, "rev-parse", "HEAD^{tree}");
+		priorReview = git(
+			source,
+			"commit-tree",
+			predecessorTree,
+			"-p",
+			base,
+			"-p",
+			revised,
+			"-m",
+			"retired review",
+		);
+		for (const file of f.submission.successorFiles)
+			fs.writeFileSync(join(source, file), "successor " + file);
 	}
 	let merge = commit("merge");
 	const tree = git(source, "rev-parse", "HEAD^{tree}");
@@ -280,15 +298,16 @@ function createHistory(dir, f, archive) {
 		"commit-tree",
 		tree,
 		"-p",
-		base,
-		...(f.submission ? ["-p", revised] : []),
+		predecessor ?? base,
 		"-m",
 		"reviewed",
 	);
 	git(
 		source,
 		"update-ref",
-		f.submission ? "refs/pull/6185/head" : "refs/pull/88/head",
+		f.submission
+			? "refs/pull/" + f.submission.number + "/head"
+			: "refs/pull/88/head",
 		head,
 	);
 	for (const path of archive ? [bootstrap] : [bootstrap, checkout]) {
@@ -343,6 +362,9 @@ function createHistory(dir, f, archive) {
 		validatorTree,
 		baseTree,
 		base,
+		predecessor,
+		predecessorTree,
+		priorReview,
 		measuredBase,
 		measuredTree,
 		measured,
@@ -474,6 +496,9 @@ export function historyFixture(
 							[f.submission.validator, ids.validator],
 							[f.submission.validatorTree, ids.validatorTree],
 							[f.submission.base, ids.base],
+							[f.submission.predecessor, ids.predecessor],
+							[f.submission.predecessorTree, ids.predecessorTree],
+							[f.submission.priorReview, ids.priorReview],
 							[f.submission.baseTree, ids.baseTree],
 							[f.submission.previousHead, ids.previousHead],
 							[f.submission.previousTree, ids.previousTree],
