@@ -30,6 +30,85 @@
 
 格式、来源、占号、作废、见证及离线命令见[固定版离线核验](PILOT-VERSION.md)。
 
+## 原发布方选版前补核
+
+在[原顺序第 2 步](PILOT-EXECUTOR.md#首次和次日的顺序)选版前，由同一受信发布方运行一次。
+未选版也先补核。独立复算、应用评审、批准、准入或审计到齐后再进同一入口。
+原调用者在只读工具检出使用 Node 24、原 Git/SSH 只读环境、原控制客户端和安装客户端。
+原机须能以非 root 写者读取固定控制文件，系统 /usr/bin/python3 支持标准库 fcntl.flock。
+不新增定时器。即时通知、逐笔保护证据和回调绑定尚未核实，若有通知只唤醒本命令，不解析其正文。
+
+```sh
+node deploy/ack/runners/pilot-sync.ts reconcile --deployment-root "$DEPLOYMENT_ROOT" --records "$RECORDS"
+```
+
+DEPLOYMENT_ROOT 为原冻结部署根，RECORDS 为原登记的 0700 物理根，含逐号流水和操作 UUID 子目录。
+沿用下文的 PILOT_AUTHORITY_DIR、AGENT_INFRA_KUBECONFIG 和 AGENT_INFRA_SOURCE_WORKTREE。
+原计划只按操作目录中的唯一摘要匹配，不从环境接收版本、计划、起点、远端或授权。
+原调用者须保证工具、物理目录和控制挂载连续，保留全部原件，不在其他机器并行写。
+下例在原受控的非交互 Bash 4.2 以上会话运行。关闭跟踪和作业控制，用 lastpipe 让接收端在调用者作用域执行。
+fd 3 只接匿名管道，普通回执走标准错误。候选只在调用方数组里使用，不打印、不导出、不传命令参数。
+
+```bash
+set +x
+set +m
+set -o pipefail
+shopt -s lastpipe || exit 1
+pilot_reconcile() {
+  local -a codes=(0 0)
+  candidates=()
+  /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin SSH_AUTH_SOCK="$SSH_AUTH_SOCK" \
+    PILOT_AUTHORITY_DIR="$PILOT_AUTHORITY_DIR" AGENT_INFRA_KUBECONFIG="$AGENT_INFRA_KUBECONFIG" \
+    AGENT_INFRA_SOURCE_WORKTREE="$AGENT_INFRA_SOURCE_WORKTREE" \
+    /usr/local/bin/node deploy/ack/runners/pilot-sync.ts reconcile \
+    --deployment-root "$DEPLOYMENT_ROOT" --records "$RECORDS" 3>&1 1>&2 |
+    mapfile -t candidates || codes=("${PIPESTATUS[@]}")
+  producer_status=${codes[0]}
+  receiver_status=${codes[1]}
+  if (( receiver_status )); then
+    candidates=()
+    return "$receiver_status"
+  fi
+  return "$producer_status"
+}
+pilot_reconcile
+```
+
+调用后在同一 shell 检查 producer_status 和 receiver_status，启用 errexit 时把调用放在 if 条件中。
+接收失败清空数组并返回接收端错误，仍保留生产者状态。接收成功时原样返回生产者状态。
+即使生产者停在选版前，也可核对已交接的 candidates 数组。须同时核对 handedOff 和数组长度与回执计数，
+部分写出不能算交接成功。未接私有管道时 handedOff 为 false，普通回执仍可见，原操作是否接续只由既有放行依据决定。
+
+- 原 writer 客户端核控制对象 UID、身份、集群与安装，重放独立见证，并逐号比对本机。
+  以事件顺序首个 confirmed 的原批准、计划、独评、范围、v2 意图及独立 201 审计和 UID 定位。
+  旧固定值、本地分支、禁号、冻结主线和当前头均不补起点。缺首件报 no-start，历史冲突报 history 或 witness。
+- 按原计划仓库摘要约束 SSH 地址。临时对象库只抓 main，沿第一父链逐对核文件模式、模板、引用和别名目标。
+  不动冻结检出。后来的确认只核销自身，未核区间下次重扫。私有行只含 repositorySha256、installationId、
+  helmCommit，接收者用三者去重。普通回执 candidates 为本次候选数，handedOff 只证明管道写出，未接通为 false。
+  unrelated、impactUnknown、historyUnknown 分列无关、影响待核及后续确认待核，main-history 表示来源或起点断链。
+  SSH 只证明可见落地历史。observedOnly 表示未关联本次有效实选核准的候选数，不据观察签批或创建。
+- 新版须由[独立保管方](PILOT-CUSTODY.md)按最终提交和获准快照同链的原计划核齐双方复算，保管方独占复算原件。
+  写者比对同号 inventory、原批准与独评，核原 verify 的 plan、selection、approval 三摘要。
+  原控制根 github 仅供原只读客户端查询受保护应用 main、祖先关系和实际选版 blob。
+  选版原件和创建许可必须同指应用与批准主线。缺选版、批准或同链证据分别停在 selection、approval、source。
+  每个安装动作前后、报告确认和复用前，重读本次应用 HEAD 和选版 blob。即使选版相同，HEAD 变化也停在 selection。
+  发送后发现变化，保留原操作、尝试和审计，恢复受审检出后仅按原号查证。
+  已确认版只核原确认和当次实选，跨应用须明确批准同仓主线同版。后续仍按原顺序逐次核发布、镜像、作业、
+  临时授权和收权。部署端只取指定版，不访问私有 Git。
+- 同机在固定 control.json 上排他并实测第二次独立打开受阻，否则停在 exclusive。锁内复读双方登记。
+  已准备摘要一致时跳过 prepare。仅亲自成功追加意图的本次进程在原窗口等独立见证投射，复查后调用一次 submit。
+  submitCalls 统计入口调用，实际 CREATE 以服务端审计为准。等待期间保管方仍须独立条件推进、回读和投射。
+  witness-submitted、witness-observed、witness-confirmed 表示相应见证未核齐。超时、目录变更或退出即丧失首发资格。
+- 提交子进程须退出 0 并返回 PILOT_INPUT_AWAITING_AUDIT 才算收到了待审计回执。提交前明确拒绝报 submit-rejected，
+  异常退出或回执不符报 submit-unverified，均停止本次执行。原写端将发出后的拒绝和响应丢失统一报结果未知，
+  此时只核原尝试和独立审计，无法证明成功创建时报 submit-unknown，不能据此推断已创建或未发送。
+- 原意图重入只核原号。attempt-unknown 或 audit 须核原尝试及原审计，缺件不补发。
+  即使响应丢失，有原尝试、唯一审计和有效查询许可才可自动续 observe、confirm。具名内容、资源版本或 UID 不符即停。
+  创建必须发生在原写窗口内。窗口结束后仍需版本批准有效且未撤回，另核独立的 pilot-status 查询窗口和原许可摘要。
+  审计到齐但查询窗口未开时停在 observe，待原查询许可有效后复入，不延长创建权。
+  confirmed 与 reused 分别统计双方新确认和已确认复用，成功退出 0。其余退出 1，保留待核回执，禁止改名、覆盖或重投。
+  撤回或取代后停止供用。下文分步命令说明原入口职责，不用手动 submit 恢复本流程。
+
 ## 安装与对账
 
 继续使用[原安装身份和目标](SECRET-INSTALLATION.md)。以下各命令分开执行，只有原授权方核准对应阶段后才能继续。
@@ -208,5 +287,9 @@ PILOT_READER_WITHDRAWN 仅表示原绑定已消失且该次具名 GET 被拒，�
 使用 Node 24 和已构建的试点依赖。测试使用临时合成仓库、合成身份及本地服务替身，不接触现场。
 
 ```sh
-node --test tests/ack-pilot-input.test.mjs tests/ack-pilot-preflight.test.mjs tests/ack-pilot-deploy.test.mjs
+node --test --test-concurrency=1 tests/ack-pilot-sync.test.mjs tests/ack-pilot-input.test.mjs tests/ack-pilot-preflight.test.mjs tests/ack-pilot-deploy.test.mjs
 ```
+
+补核用例以合成 Git 和真实命令验证。替身提供 SSH 传输、原件挂载、应用只读 API、集群与服务端准入、
+审计、独立见证、作业和临时身份。许可预置，创建后服务端收回写权。实测计数见[隔离断言](../../../tests/ack-pilot-sync.test.mjs)。
+现场仍须分别核首笔确认、来源保护、私有管道、实际选版、窗口内见证和即时唤醒。合成结果不代表首装或现场验收。
