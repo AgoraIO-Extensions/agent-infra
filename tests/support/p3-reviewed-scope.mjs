@@ -178,11 +178,12 @@ export function postInstallOriginFixture(
 		balance = 60,
 		initial = reviewedP3Fixture(),
 		provider,
+		prepare,
 	} = {},
 ) {
 	const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-origin-")));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-	const history = historyFixture(dir, initial, { standalone: true });
+	const history = historyFixture(dir, initial, { standalone: true, prepare });
 	const root = history.source;
 	const run = (...args) => git(root, ...args);
 	const commit = (message) => {
@@ -551,6 +552,14 @@ const preserved = "22cd3f0bf459be14906a99c3fe905e7e7ecf7230";
 const preservedTree = "fb4cb374d0216820ce3fe9ac6abbbd04ce58b0be";
 const corrected = "0d0a56449c1b44bf30a19496ffb491967d5be817";
 const correctedTree = "7fa064ed5985401b10ae7ac59f3746c1e98a6545";
+const integrated = "6f8b387ee50e9e6285e11b9f125b92211a70d82a";
+const integratedTree = "4edd76af09ce9ba0c6a9c731b8f99de9948c70d3";
+const revisions = [
+	"deploy/ack/preview-p3-scope.ts",
+	"tests/preview-p3-scope.test.mjs",
+	"tests/support/p3-executor-history.mjs",
+	"tests/support/p3-reviewed-scope.mjs",
+];
 const candidateOnly = [
 	".github/scripts/verify-workflow-policy.mjs",
 	".github/workflows/deploy-preview.yml",
@@ -657,6 +666,46 @@ const qBlobs = new Map([
 	[
 		"tests/support/p3-reviewed-scope.mjs",
 		"dae9459abc500151ac43c9aa79831531d23baa96",
+	],
+]);
+const uBlobs = new Map([
+	...qBlobs,
+	[
+		".github/scripts/verify-workflow-policy.mjs",
+		"fc340d3169df5d4de432b758455057705f12493b",
+	],
+	[
+		".github/workflows/deploy-preview.yml",
+		"d76e8f8a2dda47c3ada6e062d1859d302b4eaeeb",
+	],
+	[
+		".github/workflows/release-admission.yml",
+		"ac6b9077fc1eeb7b7983af01c1ff59c2f9adb409",
+	],
+	[
+		"deploy/ack/preview-p3-scope.ts",
+		"00fed3f3de3bf2405114f242b49db627ed277dc8",
+	],
+	["deploy/ack/preview-release.ts", "b4f2092ce21b6c8f4a3e0ad81888380a870055a4"],
+	[
+		"deploy/release/release-candidate.mjs",
+		"119398e487b7bb28b9f29a8d485bb005c9432b1b",
+	],
+	[
+		"tests/dev-agents-p3-release.test.mjs",
+		"443215c2e9db82f3a5c1367be48b4ba35056a62c",
+	],
+	[
+		"tests/preview-p3-scope.test.mjs",
+		"0a3e246fbb4eb4b8f49616d6a513816f7d19b711",
+	],
+	[
+		"tests/support/p3-executor-history.mjs",
+		"6c594a359d78be3d67a4e9494cc3859ae32a4103",
+	],
+	[
+		"tests/support/p3-reviewed-scope.mjs",
+		"5e8baf6654b486992bc62b7d778ea603191db5fe",
 	],
 ]);
 const publishingKey = generateKeyPairSync("ed25519");
@@ -1034,7 +1083,7 @@ export function sealedTestInput(f, scope, overrides = {}) {
 // pre-merge grant, and a protected deployment's first attempt. The real
 // workflow checks each of them independently on either side of the upload.
 function candidateEvidence(f, receipt, p) {
-	const run = 52499396546;
+	const run = 52524255925;
 	const source = receipt.record.application;
 	const root = "actions/runs/" + run;
 	const name = "daily-gate-" + source + "-1";
@@ -1045,7 +1094,7 @@ function candidateEvidence(f, receipt, p) {
 		expired: false,
 		workflow_run: {
 			id: run,
-			head_sha: f.submission.validator,
+			head_sha: f.submission.base,
 			head_branch: "main",
 		},
 		size_in_bytes: 500,
@@ -1056,7 +1105,7 @@ function candidateEvidence(f, receipt, p) {
 		...receipt.original,
 		id: run,
 		workflow_id: 68,
-		head_sha: f.submission.validator,
+		head_sha: f.submission.base,
 		status: "completed",
 		conclusion: "success",
 		path: ".github/workflows/daily-gate.yml",
@@ -1334,16 +1383,18 @@ export function firstSubmissionFixture(options = {}) {
 		...firstChanges.map((filename) => ({
 			filename,
 			status: "modified",
-			sha: followup.includes(filename) ? "9".repeat(40) : qBlobs.get(filename),
+			sha: revisions.includes(filename) ? "9".repeat(40) : uBlobs.get(filename),
 		})),
 	];
 	responses.set("commits/" + executorSha, { ...addition, files });
 	responses.set("commits/" + reviewedHead, {
 		...structuredClone(addition),
 		sha: reviewedHead,
-		parents: [{ sha: base }, { sha: corrected }],
-		// The combined merge presentation carries no full-diff authority.
-		files: [],
+		parents: [{ sha: integrated }],
+		// Separate native replies for V vs U and E vs C must agree on the four blobs.
+		files: files
+			.filter(({ filename }) => revisions.includes(filename))
+			.map((file) => ({ ...file })),
 	});
 	responses.set("contents/" + firstFile + "?ref=" + reviewedHead, {
 		type: "file",
@@ -1377,6 +1428,10 @@ export function firstSubmissionFixture(options = {}) {
 			preservedTree,
 			corrected,
 			correctedTree,
+			integrated,
+			integratedTree,
+			uBlobs,
+			revisions,
 			corrections,
 			followup,
 			candidateOnly,

@@ -10,6 +10,7 @@ import { gzipSync } from "node:zlib";
 import { parse } from "yaml";
 import {
 	at,
+	postInstallOriginFixture as createOrigin,
 	firstSubmissionFixture,
 	fullSchedule,
 	interruptedFile,
@@ -21,7 +22,6 @@ import {
 	networkReceipt,
 	networkTestPin,
 	overlapFixture,
-	postInstallOriginFixture,
 	receiptPublicPin,
 	releaseReceipt,
 	reservedMeasurement,
@@ -72,7 +72,14 @@ const { p3Deadline } = await import("../deploy/ack/preview-p3-sequence.ts");
 const { cluster, virtualNode } = await import(
 	"./support/networkpolicy-probe-cluster.mjs"
 );
-const { historyFixture } = await import("./support/p3-executor-history.mjs");
+const { historyFixture: createHistory, pristineHistories } = await import(
+	"./support/p3-executor-history.mjs"
+);
+const prepareHistory = pristineHistories(test.after);
+const historyFixture = (dir, f, options) =>
+	createHistory(dir, f, { ...options, prepare: prepareHistory });
+const postInstallOriginFixture = (t, bytes, options) =>
+	createOrigin(t, bytes, { ...options, prepare: prepareHistory });
 const { liveCluster, measureInitialPackage, ordinary } = await import(
 	"./support/p3-initial-network.mjs"
 );
@@ -650,26 +657,7 @@ for (const [name, bytes] of [
 	);
 }
 
-// A real, isolated squash graph. Bind the fixture's four public commit names
-// at the Git boundary only. Trees, changes, parents and blobs are native Git.
-function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
-	const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-probe-")));
-	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-	const git = (...args) =>
-		execute("git", ["-C", root, ...args], {
-			env: {
-				PATH: process.env.PATH,
-				GIT_CONFIG_NOSYSTEM: "1",
-				GIT_CONFIG_GLOBAL: "/dev/null",
-				GIT_ALLOW_PROTOCOL: "",
-				GIT_NO_LAZY_FETCH: "1",
-				GIT_AUTHOR_NAME: "Fixture",
-				GIT_AUTHOR_EMAIL: "p3@example.invalid",
-				GIT_COMMITTER_NAME: "Fixture",
-				GIT_COMMITTER_EMAIL: "p3@example.invalid",
-			},
-			encoding: "utf8",
-		}).trim();
+function createProbeHistory(root, git, f, mode) {
 	git("init", "-q", "-b", "main", "--template=");
 	let file = join(root, ".github/p3-remaining-6045.json");
 	const original = join(root, ".github/p3-release-6045.json");
@@ -750,6 +738,34 @@ function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
 		merge = git("commit-tree", tree, "-p", base, "-p", side, "-m", "merge");
 		git("update-ref", "HEAD", merge);
 	}
+	return { app, old, previous, base, head, merge };
+}
+
+// A real, isolated squash graph. Bind the fixture's four public commit names
+// at the Git boundary only. Trees, changes, parents and blobs are native Git.
+function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
+	const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-probe-")));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const git = (...args) =>
+		execute("git", ["-C", root, ...args], {
+			env: {
+				PATH: process.env.PATH,
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_ALLOW_PROTOCOL: "",
+				GIT_NO_LAZY_FETCH: "1",
+				GIT_AUTHOR_NAME: "Fixture",
+				GIT_AUTHOR_EMAIL: "p3@example.invalid",
+				GIT_COMMITTER_NAME: "Fixture",
+				GIT_COMMITTER_EMAIL: "p3@example.invalid",
+			},
+			encoding: "utf8",
+		}).trim();
+	const build = () => createProbeHistory(root, git, f, mode);
+	const { app, old, previous, base, head, merge } =
+		mode === "complete"
+			? prepareHistory(root, f, ["probe", mode, process.env.PATH], build)
+			: build();
 	const pr = f.responses.get(`commits/${f.executorSha}/pulls?per_page=2`)[0];
 	pr.base.sha = base;
 	if (f.previous) {
@@ -781,7 +797,8 @@ function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
 		);
 	if (mode === "shallow")
 		fs.writeFileSync(join(root, ".git/shallow"), base + "\n");
-	if (mode === "untracked") fs.writeFileSync(extra, "untracked\n");
+	if (mode === "untracked")
+		fs.writeFileSync(join(root, "extra"), "untracked\n");
 	if (mode === "replace") git("update-ref", "refs/replace/" + head, merge);
 	if (mode === "graft") {
 		fs.mkdirSync(join(root, ".git/info"), { recursive: true });
@@ -3523,6 +3540,7 @@ test("first delivery binds only M/M or C/C to U, even after the Gate link disapp
 		ids.add(grant.reviewId);
 		assert.equal(f.reads.filter((r) => r === "commits/" + preserved).length, 0);
 		assert(!f.reads.includes("commits/" + f.submission.corrected));
+		assert(!f.reads.includes("commits/" + f.submission.integrated));
 		assert.equal(
 			f.reads.filter((r) => r === "commits/" + f.reviewedHead).length,
 			1,
@@ -3545,6 +3563,7 @@ test("first delivery binds only M/M or C/C to U, even after the Gate link disapp
 			[link.base.repo, "url", "https://api.github.com/repos/other/repo"],
 			[link.head.repo, "url", "https://api.github.com/repos/fork/repo"],
 			[link.head, "sha", preserved],
+			[link.head, "sha", f.submission.integrated],
 			[link, "url", link.url + "1"],
 			[link, "number", 6184],
 			[gate, "pull_requests", [link, link]],
@@ -3562,6 +3581,7 @@ test("first delivery binds only M/M or C/C to U, even after the Gate link disapp
 			comparison.slice(0, 8),
 			preserved,
 			f.submission.corrected,
+			f.submission.integrated,
 			f.submission.validator,
 			f.executorSha,
 		]) {
@@ -3604,7 +3624,11 @@ test("first delivery requires the exact public change, ordered parents and uniqu
 		(_, f) =>
 			(f.responses.get("commits/" + f.reviewedHead).parents[0].sha =
 				f.submission.preserved),
-		(_, f) => f.responses.get("commits/" + f.reviewedHead).parents.reverse(),
+		(_, f) =>
+			(f.responses.get("commits/" + f.reviewedHead).parents = [
+				{ sha: f.submission.corrected },
+				{ sha: f.submission.base },
+			]),
 		(_, f) =>
 			f.responses
 				.get("commits/" + f.reviewedHead)
@@ -3613,10 +3637,11 @@ test("first delivery requires the exact public change, ordered parents and uniqu
 			(f.responses.get("commits/" + f.reviewedHead).parents[0].sha =
 				f.submission.validator),
 		(_, f) =>
-			(f.responses.get("commits/" + f.reviewedHead).parents[1].sha =
-				f.submission.preserved),
-		// U's combined file presentation cannot substitute for E vs C. Check
-		// each changed and each retained Q blob on the single-parent side.
+			(f.responses.get("commits/" + f.reviewedHead).parents = [
+				{ sha: f.submission.base },
+				{ sha: f.submission.preserved },
+			]),
+		// Preserve the full E vs C check against Q even with a smaller V diff.
 		...firstSubmissionFixture().submission.changes.map(
 			(path) =>
 				({ files }, f) => {
@@ -3700,6 +3725,65 @@ test("first delivery requires the exact public change, ordered parents and uniqu
 			String(change),
 		);
 	}
+});
+
+test("first delivery compares V against U and E against C using only the two original commit reads", () => {
+	const f = firstSubmissionFixture();
+	const { integrated, integratedTree, revisions, uBlobs } = f.submission;
+	const reviewed = f.responses.get("commits/" + f.reviewedHead);
+	const executed = f.responses.get("commits/" + f.executorSha);
+	const read = () => readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
+	assert.equal(read().reviewedHead, f.reviewedHead);
+	assert.deepEqual(
+		f.reads.filter((key) => /^commits\/[a-f0-9]{40}$/u.test(key)),
+		["commits/" + f.reviewedHead, "commits/" + f.executorSha],
+	);
+	assert.deepEqual(reviewed.parents, [{ sha: integrated }]);
+	assert.equal(reviewed.files.length, 4);
+	assert.equal(executed.files.length, 24);
+	const reject = (object, key, value) => {
+		const saved = object[key];
+		assert.notDeepEqual(saved, value);
+		object[key] = value;
+		assert.throws(read, invalid);
+		object[key] = saved;
+	};
+	const { pr } = submissionAssociation(f);
+	reject(pr.head, "sha", integrated);
+	reject(reviewed, "parents", [{ sha: f.submission.base }]);
+	reject(reviewed, "parents", [{ sha: f.submission.corrected }]);
+	reject(reviewed, "files", reviewed.files.slice(1));
+	reject(reviewed, "files", [...reviewed.files, executed.files[0]]);
+	reject(reviewed, "files", [...reviewed.files.slice(1), reviewed.files[1]]);
+	for (const name of revisions) {
+		const same = (file) => file.filename === name;
+		const a = reviewed.files.find(same);
+		const b = executed.files.find(same);
+		assert.notEqual(a, b);
+		assert.deepEqual(a, b);
+		reject(a, "status", "added");
+		reject(a, "sha", uBlobs.get(name));
+		reject(b, "sha", uBlobs.get(name));
+		const saved = a.sha;
+		a.sha = uBlobs.get(name);
+		b.sha = a.sha;
+		assert.throws(read, invalid);
+		a.sha = saved;
+		b.sha = saved;
+		a.previous_filename = "other";
+		assert.throws(read, invalid);
+		delete a.previous_filename;
+	}
+	assert.equal(read().reviewedHead, f.reviewedHead);
+	// Even agreement across all three replies cannot admit the old U tree.
+	const file = f.submission.file;
+	const addition = f.responses.get(
+		"commits?sha=" + f.executorSha + "&path=" + file + "&per_page=2",
+	)[0];
+	for (const row of [reviewed, executed, addition])
+		row.commit.tree.sha = integratedTree;
+	assert.throws(read, invalid);
+	assert(!f.reads.includes("commits/" + integrated));
 });
 
 test("first network: the read, acknowledged update and full GET have independent JSON and decoded limits", () => {
@@ -4160,6 +4244,55 @@ function setSuccess(job, start, finish = start) {
 		step.completed_at = job.started_at;
 	}
 }
+
+const retiredDaily = [52479549989, 52499396546];
+const formerValidator = "aac49d20ff401fd992bb14bc7be84daacd5d1e82";
+
+test("first Candidate Freeze binds the run and artifact to C before planning and rejects both retired runs", async (t) => {
+	const { x, f, plan, intent, signed } = firstPrepareCase(t);
+	const { daily, item, decision, root, artifactPath } = signed.candidate;
+	const seen = [];
+	const api = x.actions.api;
+	x.actions.api = (path, ...args) => {
+		if (path === root || path === artifactPath) seen.push(path);
+		return api(path, ...args);
+	};
+	assert.equal(root, "actions/runs/52524255925");
+	for (const [object, field, wrong, reads] of [
+		[daily, "head_sha", formerValidator, 1],
+		[item.workflow_run, "head_sha", formerValidator, 2],
+		...retiredDaily.flatMap((id) => [
+			[daily, "id", id, 1],
+			[item.workflow_run, "id", id, 2],
+			[
+				decision,
+				"body",
+				decision.body.replace(String(daily.id), String(id)),
+				2,
+			],
+		]),
+	]) {
+		const saved = object[field];
+		assert.notDeepEqual(saved, wrong);
+		object[field] = wrong;
+		seen.length = 0;
+		await assert.rejects(x.select(), { code: "ERR_ASSERTION" });
+		assert.deepEqual(seen, [root, artifactPath].slice(0, reads));
+		assert.equal(x.dispatches.length + x.mirrorDispatches.length, 0);
+		for (const file of [plan, intent, x.parentFile, x.output])
+			assert(!fs.existsSync(file));
+		object[field] = saved;
+	}
+	const selected = await x.select();
+	assert.deepEqual(selected.firstCandidate.daily, {
+		run: 52524255925,
+		attempt: 1,
+		validatorSha: f.submission.base,
+		artifact: item.id,
+		digest: item.digest,
+	});
+	assert.equal(x.dispatches.length, 1);
+});
 
 test("first Candidate requires complete native precheck and Prepare pages before any plan or dispatch", async (t) => {
 	const { x, f, plan, intent, signed } = firstPrepareCase(t);
@@ -4813,6 +4946,48 @@ test("first Candidate missing projections, a late Prepare and missing jobs fail 
 	assert(f.now < Date.now());
 });
 
+test("first Candidate finds a unique successful artifact for each retired run and still rejects its number", async (t) => {
+	const {
+		run,
+		env,
+		output,
+		daily,
+		firstPage,
+		item,
+		routes,
+		artifactPath,
+		requests,
+		artifacts,
+	} = await candidateCase(t);
+	for (const id of retiredDaily) {
+		const path = artifactPath.replace(String(daily.id), String(id));
+		const other = {
+			...daily,
+			id,
+			url: daily.url.replace(String(daily.id), String(id)),
+		};
+		const artifact = {
+			...item,
+			id: item.id + retiredDaily.indexOf(id) + 1,
+			workflow_run: { ...item.workflow_run, id },
+		};
+		firstPage.workflow_runs = [other];
+		routes.set(path, { total_count: 1, artifacts: [artifact] });
+		assert.equal(other.status, "completed");
+		assert.equal(other.conclusion, "success");
+		assert.equal(other.run_attempt, 1);
+		assert.equal(artifact.expired, false);
+		assert.equal(artifact.workflow_run.id, other.id);
+		assert.equal(artifact.workflow_run.head_sha, other.head_sha);
+		assert.throws(() => run(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/);
+		assert.equal(requests.at(-1), path);
+		assert.equal(requests.filter((key) => key === path).length, 1);
+		assert(!artifacts.some(([, , file]) => file === "daily.json"));
+		assert(!requests.some((key) => key.includes("/dispatches")));
+		assert(!fs.existsSync(output) && !fs.existsSync(env.GITHUB_OUTPUT));
+	}
+});
+
 test("first Candidate no failed or substituted Daily can emit a failure receipt, issue a dispatch or upload", async (t) => {
 	const {
 		env,
@@ -4826,15 +5001,23 @@ test("first Candidate no failed or substituted Daily can emit a failure receipt,
 		gate,
 		f,
 	} = await candidateCase(t);
-	assert.equal(daily.id, 52499396546);
-	assert.equal(daily.head_sha, f.submission.validator);
-	assert.notEqual(daily.head_sha, f.submission.base);
+	assert.equal(daily.id, 52524255925);
+	assert.equal(daily.head_sha, f.submission.base);
+	assert.equal(item.workflow_run.head_sha, f.submission.base);
+	assert.notEqual(daily.head_sha, f.submission.validator);
 	for (const [object, key, value] of [
 		[daily, "conclusion", "failure"],
-		[daily, "head_sha", f.submission.base],
-		[daily, "id", 52479549989],
+		[daily, "head_sha", f.submission.validator],
+		[daily, "head_sha", formerValidator],
+		[item.workflow_run, "head_sha", formerValidator],
+		[firstPage, "workflow_runs", [{ ...daily, head_sha: formerValidator }]],
+		[archive, "text", archive.text.replace(daily.head_sha, formerValidator)],
 		[daily, "run_attempt", 2],
-		[firstPage, "workflow_runs", [{ ...daily, id: 52479549989 }]],
+		...retiredDaily.flatMap((id) => [
+			[daily, "id", id],
+			[item.workflow_run, "id", id],
+			[archive, "text", archive.text.replace(String(daily.id), String(id))],
+		]),
 		[gate, "conclusion", "failure"],
 		[item, "expired", true],
 		[archive, "text", "{}"],
@@ -4925,6 +5108,8 @@ test("first Candidate uses the completed Daily twice, preserves the app Gate, an
 	assert.equal(requests.length + 2 * artifacts.length, 37);
 	assert.equal(f.reads.length - before, 5);
 	assert.deepEqual(result.dailyGate, frozen.daily);
+	assert.equal(result.dailyGate.validatorSha, f.submission.base);
+	assert.equal(JSON.parse(archive.text).validatorSha, f.submission.base);
 	assert.equal(result.prGate.pull, 6043);
 	assert.equal(result.prGate.job, 97);
 	uploaded.text = JSON.stringify(result, null, 2);
@@ -4954,6 +5139,9 @@ test("first Candidate uses the completed Daily twice, preserves the app Gate, an
 		[original, "firstCandidate", undefined],
 		[original, "previousRun", 50],
 		[frozen, "permitCommentId", 42],
+		[frozen.daily, "validatorSha", formerValidator],
+		[item.workflow_run, "head_sha", formerValidator],
+		[archive, "text", archive.text.replace(daily.head_sha, formerValidator)],
 		[frozen.preparation, "prepareJob", 1234],
 		[frozen.preparation, "precheckJob", 1234],
 		[frozen.preparation, "precheckEnd", f.now],
@@ -5199,6 +5387,12 @@ test("first Candidate publication checks Daily and artifact faults on an indepen
 		[
 			[daily, "run_attempt", 2, 2],
 			[daily, "head_sha", f.executorSha, 2],
+			[daily, "head_sha", formerValidator, 2],
+			[item.workflow_run, "head_sha", formerValidator, 3],
+			...retiredDaily.flatMap((id) => [
+				[daily, "id", id, 2],
+				[item.workflow_run, "id", id, 3],
+			]),
 			[daily, "conclusion", "failure", 2],
 			[item, "id", 42, 3],
 			[item, "digest", "sha256:" + "8".repeat(64), 3],
@@ -5206,7 +5400,7 @@ test("first Candidate publication checks Daily and artifact faults on an indepen
 			[page, "total_count", 2, 3],
 			[page, "artifacts", [item, item], 3],
 		],
-		21,
+		36,
 	);
 });
 
@@ -6158,6 +6352,89 @@ for (const action of ["precheck", "publish", "apply"]) {
 	);
 }
 
+test("first delivery copies only pristine Git inputs and keeps every index, object, ref and worktree private", (t) => {
+	const originals = pristineHistories((cleanup) => t.after(cleanup));
+	const root = fs.mkdtempSync(join(tmpdir(), "p3-copies-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	let builds = 0;
+	const copy = (name) => {
+		const dir = join(root, name);
+		fs.mkdirSync(dir, { mode: 0o700 });
+		return createHistory(dir, firstSubmissionFixture(), {
+			prepare: (path, f, profile, build) =>
+				originals(path, f, profile, () => {
+					builds++;
+					return build();
+				}),
+		});
+	};
+	const a = copy("a");
+	const b = copy("b");
+	const { merge } = a.ids;
+	const files = [
+		["source", ".git/refs/pull/6185/head"],
+		["source", ".git/index"],
+		["bootstrap", ".git/index"],
+		["checkout", ".git/index"],
+		["checkout", ".git/objects/" + merge.slice(0, 2) + "/" + merge.slice(2)],
+		["checkout", "deploy/ack/app"],
+	];
+	const before = files.map(([repo, path]) => {
+		const name = join(a[repo], path);
+		const bytes = fs.readFileSync(name);
+		fs.chmodSync(name, 0o600);
+		fs.writeFileSync(name, "changed");
+		return bytes;
+	});
+	a.ids.merge = "";
+	a.calls.push("changed");
+	fs.writeFileSync(join(a.source, ".git/FETCH_HEAD"), "changed");
+	const c = copy("c");
+	assert.equal(builds, 1);
+	for (const instance of [b, c]) {
+		assert.equal(instance.ids.merge, merge);
+		assert.deepEqual(instance.calls, []);
+		const dirs = [instance.source, instance.bootstrap, instance.checkout];
+		for (const dir of dirs) {
+			assert(!fs.existsSync(join(dir, ".git/FETCH_HEAD")));
+			assert(!fs.existsSync(join(dir, ".git/objects/info/alternates")));
+			assert.deepEqual(fs.readdirSync(join(dir, ".git/objects/pack")), []);
+		}
+	}
+	for (const [i, [repo, path]] of files.entries()) {
+		const inodes = new Set();
+		for (const instance of [a, b, c]) {
+			const name = join(instance[repo], path);
+			const stat = fs.lstatSync(name, { bigint: true });
+			assert(stat.isFile() && stat.nlink === 1n);
+			inodes.add(stat.ino);
+			if (instance !== a) assert.deepEqual(fs.readFileSync(name), before[i]);
+		}
+		assert.equal(inodes.size, 3);
+	}
+	// A changed input must take the construction path, never the snapshot.
+	const fresh = new Error("distinct construction");
+	for (const change of [
+		(f) => (f.bytes[0] ^= 1),
+		(f) => (f.previous.bytes[0] ^= 1),
+		(f) => (f.interrupted.bytes[0] ^= 1),
+		(f) => (f.submission.bytes[0] ^= 1),
+		(f) => (f.withGate = true),
+		(f) => (submissionAssociation(f).gate.conclusion = "failure"),
+	]) {
+		const f = firstSubmissionFixture();
+		change(f);
+		const dir = fs.mkdtempSync(join(root, "new-"));
+		assert.throws(
+			() =>
+				originals(dir, f, ["executor", false], () => {
+					throw fresh;
+				}),
+			(error) => error === fresh,
+		);
+	}
+});
+
 test("first delivery verifies both complete tree differences and all original histories", (t) => {
 	const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-execution-")));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -6172,6 +6449,8 @@ test("first delivery verifies both complete tree differences and all original hi
 		preservedTree,
 		corrected,
 		correctedTree,
+		integrated,
+		integratedTree,
 		file,
 	} = f.submission;
 	const { reviewedHead, executorSha } = f;
@@ -6242,13 +6521,20 @@ test("first delivery verifies both complete tree differences and all original hi
 		parent(corrected, (v) => v.replace(preserved, base)),
 		parent(corrected, (v) => v.replace(correctedTree, preservedTree)),
 		parent(corrected, (v) => v + previousHead + "\n"),
-		parent(reviewedHead, (v) =>
+		parent(integrated, (v) =>
 			v.replace(base + "\n" + corrected, corrected + "\n" + base),
 		),
-		parent(reviewedHead, (v) => v.replace(base, validator)),
-		parent(reviewedHead, (v) => v.replace(corrected, base)),
-		parent(reviewedHead, (v) => v.replace(corrected, preserved)),
-		parent(reviewedHead, (v) => v.replace(corrected + "\n", "")),
+		parent(integrated, (v) => v.replace(base, validator)),
+		parent(integrated, (v) => v.replace(corrected, base)),
+		parent(integrated, (v) => v.replace(corrected, preserved)),
+		parent(integrated, (v) => v.replace(corrected + "\n", "")),
+		parent(integrated, (v) => v.replace(integratedTree, correctedTree)),
+		parent(integrated, (v) => preserved + "\n" + v),
+		parent(integrated, (v) => preserved + "\n" + preservedTree + "\n"),
+		parent(integrated, (v) => v + previousHead + "\n"),
+		parent(reviewedHead, (v) => v.replace(integrated, base)),
+		parent(reviewedHead, (v) => v.replace(integrated, corrected)),
+		parent(reviewedHead, (v) => v.replace(integrated + "\n", "")),
 		parent(reviewedHead, (v) => preserved + "\n" + v),
 		parent(reviewedHead, (v) => preserved + "\n" + preservedTree + "\n"),
 		parent(reviewedHead, (v) => v + previousHead + "\n"),
@@ -6256,6 +6542,7 @@ test("first delivery verifies both complete tree differences and all original hi
 		historyChange(previousHead, file),
 		historyChange(preserved, file),
 		historyChange(corrected, file),
+		historyChange(integrated, file),
 		historyChange(validator, file),
 		historyChange(base, file),
 		historyChange(reviewedHead, file),
@@ -6285,6 +6572,8 @@ test("first delivery verifies both complete tree differences and all original hi
 		difference(base, reviewedHead, (v) => v.replace("100644", "100755")),
 		...[
 			[preserved, corrected],
+			[corrected, integrated],
+			[integrated, reviewedHead],
 			[corrected, reviewedHead],
 		].flatMap(([from, to]) => [
 			difference(from, to, (v) => v.replace("100644", "100755")),
@@ -6319,6 +6608,7 @@ test("first delivery verifies both complete tree differences and all original hi
 			[validator, base],
 			[validator, reviewedHead],
 			[preserved, reviewedHead],
+			[corrected, integrated],
 			[corrected, reviewedHead],
 			[previousHead, reviewedHead],
 			[measuredMerge, reviewedHead],

@@ -32,7 +32,8 @@ const candidateMinutes = 30;
 const publishLead = 255;
 const originalPrepareMinutes = 360;
 const minute = 60_000;
-// B is the original Daily validator. C is the later protected #6188 squash.
+// B anchors the original history. C is the protected #6188 squash and
+// the only validator of the first submission's Daily.
 // Pin B only after independent verification of the ordinary #6184 merge,
 // its entire change and effective required checks (including rerun history).
 const transition = Object.freeze({ reviewed: "73b2979c8056d6a5e5cefa82d70e5e45a5125c77", tree: "a734eda16d9489914a57a94720492e44ecd5c607" });
@@ -41,6 +42,7 @@ const previousHead = Object.freeze({ sha: "f8faba8817b8a786b042ef6d239ffa88b93bc
 // this installation. R's combined merge diff cannot prove either side.
 const preserved = Object.freeze({ sha: "22cd3f0bf459be14906a99c3fe905e7e7ecf7230", tree: "fb4cb374d0216820ce3fe9ac6abbbd04ce58b0be" });
 const corrected = Object.freeze({ sha: "0d0a56449c1b44bf30a19496ffb491967d5be817", tree: "7fa064ed5985401b10ae7ac59f3746c1e98a6545" });
+const integrated = Object.freeze({ sha: "6f8b387ee50e9e6285e11b9f125b92211a70d82a", tree: "4edd76af09ce9ba0c6a9c731b8f99de9948c70d3" });
 const upstreamHead = Object.freeze({
 	sha: "b212f7727e380cb641adfc0837f54c4ff7bd6fd3", tree: "a746d590c972865d8f23341b1f55ef3c5cfe7539",
 	reviewed: "c4db242e98722af9aa67c11566ff2cbfab2bab31",
@@ -68,12 +70,18 @@ const correctionFiles = [
 ];
 // U must retain Q's local release program byte for byte.
 const followupFiles = correctionFiles.filter(name => name !== "scripts/dev-agents/p3-release.mjs");
+const revisionFiles = [
+	"deploy/ack/preview-p3-scope.ts",
+	"tests/preview-p3-scope.test.mjs",
+	"tests/support/p3-executor-history.mjs",
+	"tests/support/p3-reviewed-scope.mjs",
+];
 // Independently pinned issuer, publisher and installer, and the protected
 // #6184 squash. An absent statement or detached signature cannot authorize use.
 const ratified = Object.freeze({ base: "aac49d20ff401fd992bb14bc7be84daacd5d1e82", spki: "MCowBQYDK2VwAyEAwwLDvY0zQ4avJq5oXEmjWO4sr3w3Vicz56BEjCYUo1g=", body: '{"purpose":"6045-p3-first-submit-remaining-v1","repository":"AgoraIO-Extensions/agent-infra","pr":6185,"measurement":"0a905be3136871a78e735b236cd98471e159cca1","reservedAt":1798500626183,"evidence":8167967873,"application":"510c6e9f731700ef4689ea7ead376f42ce6974b6","prepared":{"run":51381248649,"attempt":1},"deliveryStep":28,"originalIssuedAt":1798492033124,"sameUnusedAllocation":true,"templates":[{"templateId":"codex","count":1},{"templateId":"claude","count":1},{"templateId":"opencode","count":1},{"templateId":"pi","count":1}],"issuedAt":1798527400532,"validFrom":1798527400532,"expiresAt":1798603380000,"stopNewAt":1798592580000,"closeoutMs":3600000}', signature: "aXXrdM4qX6gwIBjGQ4/X6jbppNOIAaxKTSw01VLov/DWQr0uS51HAbn4zrzkCHPrF5d+AVnoTAnpFgVY+fZjAw==", releaseSpki: "MCowBQYDK2VwAyEA5dfpRL7D9nC2jIpLxy3vvxZU1YQjCu/b9wgvpBXvBP0=", networkSpki: "MCowBQYDK2VwAyEA6YnANg4JggBBFivXKoC3t79FOi4JAP+tnyKhafbtWL0=" });
 function submissionBase(base: unknown) {
 	return base === upstreamHead.sha && commit(ratified.base) &&
-		![transition.reviewed, measured.merge, previousHead.sha, preserved.sha, corrected.sha, upstreamHead.sha,
+		![transition.reviewed, measured.merge, previousHead.sha, preserved.sha, corrected.sha, integrated.sha, upstreamHead.sha,
 			upstreamHead.reviewed].includes(ratified.base);
 }
 
@@ -110,6 +118,20 @@ const correctedBlobs = new Map([
 	["tests/support/p3-executor-history.mjs", "f6cf8ce1fd6090622c73a4aec0112cb9043b5969"],
 	["tests/support/p3-reviewed-consumer.mjs", "e1c57c4e2957a06a7622f93905ef58064e080f5a"],
 	["tests/support/p3-reviewed-scope.mjs", "dae9459abc500151ac43c9aa79831531d23baa96"],
+]);
+// U's ten changes relative to Q. All other application blobs are inherited.
+const integratedBlobs = new Map([
+	...correctedBlobs,
+	[".github/scripts/verify-workflow-policy.mjs", "fc340d3169df5d4de432b758455057705f12493b"],
+	[".github/workflows/deploy-preview.yml", "d76e8f8a2dda47c3ada6e062d1859d302b4eaeeb"],
+	[".github/workflows/release-admission.yml", "ac6b9077fc1eeb7b7983af01c1ff59c2f9adb409"],
+	["deploy/ack/preview-p3-scope.ts", "00fed3f3de3bf2405114f242b49db627ed277dc8"],
+	["deploy/ack/preview-release.ts", "b4f2092ce21b6c8f4a3e0ad81888380a870055a4"],
+	["deploy/release/release-candidate.mjs", "119398e487b7bb28b9f29a8d485bb005c9432b1b"],
+	["tests/dev-agents-p3-release.test.mjs", "443215c2e9db82f3a5c1367be48b4ba35056a62c"],
+	["tests/preview-p3-scope.test.mjs", "0a3e246fbb4eb4b8f49616d6a513816f7d19b711"],
+	["tests/support/p3-executor-history.mjs", "6c594a359d78be3d67a4e9494cc3859ae32a4103"],
+	["tests/support/p3-reviewed-scope.mjs", "5e8baf6654b486992bc62b7d778ea603191db5fe"],
 ]);
 const submitFiles = [firstSubmitPath, ...correctedBlobs.keys()];
 // Immutable public history. Neither stopped executor can authorize a step;
@@ -206,7 +228,7 @@ function localRoot(executorSha: string, end: number, executor: boolean) {
 	return { git, text, history, checkHead };
 }
 
-// Check the two ordered merges R and U, Q, and the exact squash independently.
+// R and U have ordered parents. Q and V each have a single parent.
 function verifySubmissionHistory(text: ReturnType<typeof localRoot>["text"], base: string, merge: string, head: string) {
 	const previous = previousHead.sha;
 	const original = preserved.sha;
@@ -216,14 +238,16 @@ function verifySubmissionHistory(text: ReturnType<typeof localRoot>["text"], bas
 		parentsAndTree(validator) === measured.merge + "\n" + transition.tree + "\n" &&
 		parentsAndTree(previous) === measured.merge + "\n" + previousHead.tree + "\n" &&
 		parentsAndTree(original) === validator + "\n" + previous + "\n" + preserved.tree + "\n" &&
-		parentsAndTree(corrected.sha) === original + "\n" + corrected.tree + "\n");
+		parentsAndTree(corrected.sha) === original + "\n" + corrected.tree + "\n" &&
+		parentsAndTree(integrated.sha) === base + "\n" + corrected.sha + "\n" + integrated.tree + "\n");
 	const tree = text("rev-parse", merge + "^{tree}");
-	assert(parentsAndTree(merge) === base + "\n" + tree && parentsAndTree(head) === base + "\n" + corrected.sha + "\n" + tree);
+	assert(parentsAndTree(merge) === base + "\n" + tree && parentsAndTree(head) === integrated.sha + "\n" + tree);
 	const additions = (sha: string) => text("rev-list", "--full-history", "--max-count=4", sha, "--", firstSubmitPath);
 	const retained = original + "\n" + previous + "\n";
 	assert(additions(validator) === "" && additions(base) === "" && additions(previous) === previous + "\n" &&
 		additions(merge) === merge + "\n" && additions(original) === retained &&
-		additions(corrected.sha) === retained && additions(head) === head + "\n" + retained);
+		additions(corrected.sha) === retained && additions(integrated.sha) === integrated.sha + "\n" + retained &&
+		additions(head) === integrated.sha + "\n" + retained);
 	assert(text("rev-list", "--max-count=2", head, "--", firstSubmitPath) === previous + "\n");
 	const diff = (from: string, to: string) => {
 		const parts = text("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
@@ -253,8 +277,8 @@ function verifySubmissionHistory(text: ReturnType<typeof localRoot>["text"], bas
 		isDeepStrictEqual(diff(validator, head), new Map([...pilot, ...net])) &&
 		isDeepStrictEqual(diff(measured.merge, head), new Map([...upstream, ...net])));
 	// The six inherited records must include the same modes and both object IDs.
-	const ownChanges = (from: string, files: string[]) => {
-		const rows = diff(from, head);
+	const ownChanges = (from: string, files: string[], to = head) => {
+		const rows = diff(from, to);
 		for (const [name, entry] of pilot) {
 			assert(rows.get(name) === entry);
 			rows.delete(name);
@@ -263,19 +287,24 @@ function verifySubmissionHistory(text: ReturnType<typeof localRoot>["text"], bas
 		return rows;
 	};
 	const prior = diff(original, corrected.sha);
+	const pilotUpdate = ownChanges(corrected.sha, followupFiles, integrated.sha);
 	const update = ownChanges(corrected.sha, followupFiles);
 	const correction = ownChanges(original, correctionFiles);
+	const revision = diff(integrated.sha, head);
+	assert(isDeepStrictEqual([...revision.keys()], revisionFiles));
 	assert(isDeepStrictEqual([...prior.keys()], correctionFiles));
-	// Join by pathname and by the intermediate blob, not just the number of changes.
-	for (const [name, row] of prior) {
-		const [, from, through] = /^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M$/u.exec(row) ?? [];
-		assert(from && through && from !== through);
-		const combined = correction.get(name)!;
-		assert(combined.startsWith(":100644 100644 " + from + " "));
-		if (update.has(name)) {
-			const to = combined.split(" ")[3];
-			assert(to !== through && to !== from && update.get(name) === ":100644 100644 " + through + " " + to + " M");
-		} else assert(combined === row);
+	// Join R..Q..V and Q..U..V by both path and intermediate blob.
+	for (const [before, after, total] of [[prior, update, correction], [pilotUpdate, revision, update]] as const) {
+		for (const [name, row] of before) {
+			const [, from, through] = /^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M$/u.exec(row) ?? [];
+			assert(from && through && from !== through);
+			const combined = total.get(name)!;
+			assert(combined.startsWith(":100644 100644 " + from + " "));
+			if (after.has(name)) {
+				const to = combined.split(" ")[3];
+				assert(to !== through && to !== from && after.get(name) === ":100644 100644 " + through + " " + to + " M");
+			} else assert(combined === row);
+		}
 	}
 	for (const [name, entry] of upstream) {
 		assert(supplement.get(name) === entry);
@@ -411,8 +440,8 @@ function publicMeasurement(get: Get, merge: string, base: string, head: string):
 		previous: publicContent(get, path, creation.merge), interrupted: publicContent(get, interruptedPath, interruption.merge) };
 }
 
-// U has ordered parents C and Q. Only E's single-parent diff against C
-// describes the full submission. B remains the Daily validator and an ancestor.
+// V's single-parent diff against U covers the four revisions. E's diff
+// against C covers the full submission.
 function publicSubmission(get: Get, merge: string, head: string): Addition {
 	const history = (file: string) => only(get(`commits?sha=${merge}&path=${file}&per_page=2`));
 	const stopped = history(interruptedPath);
@@ -424,11 +453,11 @@ function publicSubmission(get: Get, merge: string, head: string): Addition {
 	const executed = get("commits/" + merge);
 	const base = only(addition.parents).sha;
 	assert(submissionBase(base) && head !== merge && addition.sha === merge && reviewed.sha === head && executed.sha === merge &&
-		only(executed.parents).sha === base && Array.isArray(reviewed.parents) && reviewed.parents.length === 2 &&
-		reviewed.parents[0].sha === base && reviewed.parents[1].sha === corrected.sha &&
-		commit(reviewed.commit.tree.sha) && ![corrected.tree, preserved.tree].includes(reviewed.commit.tree.sha) &&
+		only(executed.parents).sha === base && only(reviewed.parents).sha === integrated.sha &&
+		commit(reviewed.commit.tree.sha) && ![integrated.tree, corrected.tree, preserved.tree].includes(reviewed.commit.tree.sha) &&
 		reviewed.commit.tree.sha === addition.commit.tree.sha &&
 		executed.commit.tree.sha === reviewed.commit.tree.sha &&
+		Array.isArray(reviewed.files) && reviewed.files.length === revisionFiles.length &&
 		Array.isArray(executed.files) && executed.files.length === submitFiles.length);
 	for (const name of submitFiles) {
 		const file = only(executed.files.filter((entry: any) => entry.filename === name));
@@ -436,7 +465,12 @@ function publicSubmission(get: Get, merge: string, head: string): Addition {
 		// parent. Use the single-parent execution with the identical tree.
 		assert(commit(file.sha) && !Object.hasOwn(file, "previous_filename") && (name === firstSubmitPath
 			? file.status === "added" && file.sha === gitBlob(authorization)
-			: file.status === "modified" && (file.sha !== correctedBlobs.get(name)) === followupFiles.includes(name)));
+			: file.status === "modified" && (file.sha !== correctedBlobs.get(name)) === followupFiles.includes(name) &&
+				(file.sha !== integratedBlobs.get(name)) === revisionFiles.includes(name)));
+		if (revisionFiles.includes(name)) {
+			const change = only(reviewed.files.filter((entry: any) => entry.filename === name));
+			assert(change.status === "modified" && !Object.hasOwn(change, "previous_filename") && change.sha === file.sha);
+		}
 	}
 	assert(publicContent(get, firstSubmitPath, head).equals(authorization));
 	const bytes = publicContent(get, measurementPath, measured.merge);
@@ -460,7 +494,7 @@ function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
 	const first = pr.number === 6185;
 	if (first) assert(submissionComparison(pr.base.sha) && reviewedHead !== merge &&
 		![merge, reviewedHead].some(id => [measured.merge, measured.reviewedHead, previousHead.sha, transition.reviewed,
-			preserved.sha, corrected.sha, ratified.base, upstreamHead.sha, upstreamHead.reviewed].includes(id)));
+			preserved.sha, corrected.sha, integrated.sha, ratified.base, upstreamHead.sha, upstreamHead.reviewed].includes(id)));
 	const mergedAt = timestamp(pr.merged_at);
 	const local = verifyLocal?.(pr.base.sha, reviewedHead, pr.number, mergedAt);
 	if (verifyLocal) assert(local);
@@ -1107,13 +1141,13 @@ function verifyParentRun(scope: P3Scope, env: NodeJS.ProcessEnv, get: Get, remai
 // These three identifiers are independent of the run making the deployment.
 // The ZIP and daily.json are read only by Candidate. No token, ZIP or private
 // input passes to the publishing job.
-const dailyRun = 52499396546;
+const dailyRun = 52524255925;
 const dailyName = "daily-gate-" + p3Application + "-1";
 const confirmation = "Confirm first p3 Daily ";
 function firstDaily(get: Get) {
 	const path = "actions/runs/" + dailyRun;
 	const run = get(path);
-	assert(run.id === dailyRun && run.run_attempt === 1 && run.head_sha === ratified.base &&
+	assert(run.id === dailyRun && run.run_attempt === 1 && run.head_sha === upstreamHead.sha &&
 		run.head_branch === "main" && run.event === "workflow_dispatch" &&
 		run.path === ".github/workflows/daily-gate.yml" && run.display_title === "main | daily-gate | " + p3Application &&
 		run.repository.full_name === repository && run.head_repository.full_name === repository &&
@@ -1123,11 +1157,11 @@ function firstDaily(get: Get) {
 	const item = only(listed.artifacts);
 	assert(listed.total_count === 1 && positive(item.id) && item.name === dailyName && item.expired === false &&
 		positive(item.size_in_bytes) && item.size_in_bytes <= 64 * 1024 && item.workflow_run.id === dailyRun &&
-		item.workflow_run.head_sha === ratified.base && item.workflow_run.head_branch === "main" &&
+		item.workflow_run.head_sha === upstreamHead.sha && item.workflow_run.head_branch === "main" &&
 		typeof item.digest === "string" && /^sha256:[a-f0-9]{64}$/u.test(item.digest) &&
 		timestamp(item.created_at) <= finished && finished <= Date.now() && Date.now() < timestamp(item.expires_at));
 	return { finished, daily: {
-		run: dailyRun, attempt: 1, validatorSha: ratified.base, artifact: item.id as number, digest: item.digest as string,
+		run: dailyRun, attempt: 1, validatorSha: upstreamHead.sha, artifact: item.id as number, digest: item.digest as string,
 	} };
 }
 

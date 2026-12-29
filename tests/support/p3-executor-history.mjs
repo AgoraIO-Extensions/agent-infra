@@ -128,6 +128,8 @@ function createHistory(dir, f, archive) {
 	let preservedTree;
 	let corrected;
 	let correctedTree;
+	let integrated;
+	let integratedTree;
 	let validator;
 	let validatorTree;
 	let baseTree;
@@ -210,6 +212,21 @@ function createHistory(dir, f, archive) {
 		writePilot();
 		for (const file of f.submission.followup)
 			fs.writeFileSync(join(source, file), "followup " + file);
+		git(source, "add", "-A");
+		integratedTree = git(source, "write-tree");
+		integrated = git(
+			source,
+			"commit-tree",
+			integratedTree,
+			"-p",
+			base,
+			"-p",
+			corrected,
+			"-m",
+			"protected pilot and original correction",
+		);
+		for (const file of f.submission.revisions)
+			fs.writeFileSync(join(source, file), "revision " + file);
 	}
 	let merge = commit("merge");
 	const tree = git(source, "rev-parse", "HEAD^{tree}");
@@ -232,8 +249,7 @@ function createHistory(dir, f, archive) {
 		"commit-tree",
 		tree,
 		"-p",
-		base,
-		...(corrected ? ["-p", corrected] : []),
+		integrated ?? base,
 		"-m",
 		"reviewed",
 	);
@@ -285,6 +301,8 @@ function createHistory(dir, f, archive) {
 		preservedTree,
 		corrected,
 		correctedTree,
+		integrated,
+		integratedTree,
 		validator,
 		validatorTree,
 		baseTree,
@@ -308,19 +326,101 @@ function createHistory(dir, f, archive) {
 	return ids;
 }
 
+// Capture only the untouched setup, before returning a root to a test.
+// Retain bytes, never a path to a live repository or a Git command result.
+function snapshot(root) {
+	const entries = [];
+	for (const name of fs.readdirSync(root)) {
+		const file = join(root, name);
+		const stat = fs.lstatSync(file);
+		const mode = stat.mode & 0o777;
+		assert(!["alternates", "http-alternates", "FETCH_HEAD"].includes(name));
+		assert(!name.endsWith(".pack") && !name.endsWith(".promisor"));
+		if (stat.isDirectory()) {
+			entries.push([name, mode, snapshot(file)]);
+		} else {
+			assert(stat.isFile() && stat.nlink === 1);
+			entries.push([name, mode, fs.readFileSync(file)]);
+		}
+	}
+	return entries;
+}
+
+function restoreSnapshot(root, entries) {
+	for (const [name, mode, value] of entries) {
+		const file = join(root, name);
+		if (Buffer.isBuffer(value)) {
+			fs.writeFileSync(file, value, { mode, flag: "wx" });
+		} else {
+			fs.mkdirSync(file, { mode });
+			restoreSnapshot(file, value);
+		}
+	}
+}
+
+// Opt in only inside the scope test process. A different initial tree,
+// review, Gate, or setup mode gets its own real Git construction.
+export function pristineHistories(after) {
+	const originals = new Map();
+	after(() => originals.clear());
+	return (dir, f, profile, build) => {
+		if (f.withGate) return build();
+		const key = JSON.stringify(
+			[
+				profile,
+				f.record,
+				f.bytes,
+				f.previous?.bytes,
+				f.interrupted?.bytes,
+				f.submission,
+				f.submission && fs.readFileSync(join(root, ".gitattributes")),
+				f.executorSha,
+				f.reviewedHead,
+				f.responses.get("commits/" + f.executorSha + "/pulls?per_page=2"),
+				f.responses.get(
+					"commits/" +
+						f.reviewedHead +
+						"/check-runs?check_name=PR%20Gate&filter=all&per_page=2",
+				),
+				f.responses.get("branches/main"),
+			],
+			(_, value) => (value instanceof Map ? [...value] : value),
+		);
+		assert.deepEqual(fs.readdirSync(dir), []);
+		const original = originals.get(key);
+		if (original) {
+			restoreSnapshot(dir, original.files);
+			return structuredClone(original.ids);
+		}
+		const ids = build();
+		originals.set(key, { files: snapshot(dir), ids: structuredClone(ids) });
+		return ids;
+	};
+}
+
 // The Git upload-pack, filtering, indexing and local checks are real. The
 // transport cannot reach a network, and no test writes to the source tree.
 export function historyFixture(
 	directory,
 	f,
-	{ role = "writer", standalone = false, archive, native = false } = {},
+	{
+		role = "writer",
+		standalone = false,
+		archive,
+		native = false,
+		prepare,
+	} = {},
 ) {
 	const dir = join(directory, "history");
-	if (role === "writer") fs.mkdirSync(dir, { mode: 0o700 });
-	const ids =
-		role === "writer"
-			? createHistory(dir, f, archive)
-			: JSON.parse(fs.readFileSync(join(dir, "graph")));
+	let ids;
+	if (role === "writer") {
+		fs.mkdirSync(dir, { mode: 0o700 });
+		const build = () => createHistory(dir, f, archive);
+		ids =
+			prepare && archive === undefined && !native
+				? prepare(dir, f, ["executor", standalone], build)
+				: build();
+	} else ids = JSON.parse(fs.readFileSync(join(dir, "graph")));
 	const source = join(dir, "origin");
 	const bootstrap = join(dir, "bootstrap");
 	const checkout = join(dir, "main");
@@ -345,6 +445,8 @@ export function historyFixture(
 							[f.submission.preservedTree, ids.preservedTree],
 							[f.submission.corrected, ids.corrected],
 							[f.submission.correctedTree, ids.correctedTree],
+							[f.submission.integrated, ids.integrated],
+							[f.submission.integratedTree, ids.integratedTree],
 							["c4a3c33d63be897c7eb71693836d147836574cdd", ids.attrsOld],
 							["35a9f2d5db8cf8af235d9ec8a16c77bf53e4210c", ids.attrsNew],
 							[f.submission.measuredMerge, ids.measured],
