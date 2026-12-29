@@ -13,12 +13,7 @@ import { hasFlag, optionValues, shellCommands } from "./shell.mjs";
 const STATE_SCRIPT = /\/scripts\/dev-agents\/state\.mjs$/;
 const OWN_STATE = fileURLToPath(new URL("./state.mjs", import.meta.url));
 
-export const AGENTS = new Set([
-	"implementer",
-	"reviewer",
-	"releaser",
-	"verifier",
-]);
+export const AGENTS = new Set(["implementer", "releaser", "verifier"]);
 
 const DEPLOY_WORKFLOW_FILES = new Set([
 	"deploy-production.yml",
@@ -111,7 +106,7 @@ const releaseOnly =
 	"部署写操作只由发布 Agent（releaser）执行，主会话和其他 Agent 请派发布 Agent 处理（ADR-0059）。";
 
 const mergeOnly =
-	"只允许评审 Agent 在独立评审与全部必需检查通过后执行 `gh pr merge <PR> --squash --match-head-commit <完整 head SHA>`。撤销已有登记使用 `gh pr merge <PR> --disable-auto`。";
+	"只允许获授权的原负责主会话核对 PR-Agent、讨论和全部必需检查后执行 `gh pr merge <PR> --squash --match-head-commit <完整 head SHA>`。撤销已有登记使用 `gh pr merge <PR> --disable-auto`。";
 
 function positionals(argv, start) {
 	const values = [];
@@ -164,18 +159,16 @@ function gitRule(argv) {
 	return null;
 }
 
-async function ghRule(argv, actor, context) {
+async function ghRule(argv, actor, context, main) {
 	const [, group, action] = argv;
 	const [selectedGroup, selectedAction, ...args] =
 		ghArgsWithoutRepository(argv);
 	if (selectedGroup === "pr" && selectedAction === "merge") {
 		if (args[0] && !args[0].startsWith("-")) args.shift();
 		if (args.length === 1 && args[0] === "--disable-auto")
-			return actor === "" || actor === "reviewer"
-				? null
-				: "只有主会话与评审 Agent 可以撤销已有 auto-merge。";
+			return main ? null : "只有原负责主会话可以撤销已有 auto-merge。";
 		if (
-			actor !== "reviewer" ||
+			!main ||
 			args.length !== 3 ||
 			args[0] !== "--squash" ||
 			args[1] !== "--match-head-commit" ||
@@ -542,6 +535,8 @@ function* located(commands, start) {
 
 export function spawnRule(input) {
 	const agentType = input?.agent_type;
+	if (agentType === "reviewer")
+		return "逐 PR 评审 Agent 已停用，PR 由原负责主会话跟进。";
 	if (!AGENTS.has(agentType)) return null;
 	if (input?.fork_turns !== "none") {
 		return `派出 ${agentType} 时必须使用 \`fork_turns: "none"\`，派单只写 Issue 或 PR 链接和要执行的 skill。`;
@@ -557,6 +552,7 @@ export async function evaluate(payload, context = {}) {
 			: {};
 	const actor =
 		typeof payload?.agent_type === "string" ? payload.agent_type : "";
+	const main = !actor && !payload.agent_id && !payload.parent_tool_use_id;
 	if (/spawn_agent$/.test(tool)) return spawnRule(input);
 	if (tool !== "Bash" || typeof input.command !== "string") return null;
 	const start = typeof payload?.cwd === "string" ? payload.cwd : process.cwd();
@@ -575,7 +571,7 @@ export async function evaluate(payload, context = {}) {
 					: releaseOnly;
 			}
 			if (
-				(actor || payload.agent_id || payload.parent_tool_use_id) &&
+				!main &&
 				typeof entry === "string" &&
 				/(?:^|\/)pr-wait\.mjs$/.test(entry) &&
 				argv.includes("--handled")
@@ -583,7 +579,8 @@ export async function evaluate(payload, context = {}) {
 				reason = "只有当前负责主会话才能确认已经处理的 PR 结果。";
 			else reason = stateCopyRule(argv, cwd);
 		} else if (program === "git") reason = gitRule(argv);
-		else if (program === "gh") reason = await ghRule(argv, actor, context);
+		else if (program === "gh")
+			reason = await ghRule(argv, actor, context, main);
 		else if (program === "helm") reason = helmRule(argv, actor);
 		else if (program === "codex") reason = codexRule(argv);
 		if (reason) return reason;

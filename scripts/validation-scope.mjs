@@ -12,7 +12,8 @@ const gates = [
 	"PR Gate",
 	"Issue Gate",
 	"secret scan",
-	"independent review",
+	"PR-Agent",
+	"conversation resolution",
 ];
 
 function complete(files, fullReason) {

@@ -12,16 +12,13 @@ import {
 	commentRejectionReason,
 	extractAgentSessionId,
 	extractPrimaryIssueNumbers,
-	parseReviewBlock,
 } from "../../.github/scripts/pr-gates.mjs";
 
 const repo = "repos/AgoraIO-Extensions/agent-infra/";
 const interval = 30 * 60 * 1000;
 export const remote = "10.90.0.129";
 const env = process.env;
-const reviewBot = "独立评审";
-const reviewAgent = "dsh";
-const pullAgents = ["codex", "kiro", reviewAgent];
+const pullAgents = ["codex", "kiro", "dsh"];
 export const limits = {
 	developers: { local: 10, [remote]: 5 },
 };
@@ -35,8 +32,7 @@ export function placement(task, hosts) {
 	const order =
 		task.role === "dev"
 			? [remote, "local"]
-			: task.role === "review" ||
-					(task.role === "accept" && task.readOnly === true)
+			: task.role === "accept" && task.readOnly === true
 				? ["local", remote]
 				: ["local"];
 	for (const name of order) {
@@ -122,15 +118,15 @@ function localHead(head, base) {
 	);
 }
 
-// The REST reviews list omits edit history. Read the verdict and edit marker
-// together, once per PR, including IDs beyond GraphQL's 32-bit Int range.
+// Read native review states and IDs only, including IDs beyond GraphQL's
+// 32-bit Int range. Comment text cannot request or clear rework.
 const reviewQuery = `query($number: Int!, $endCursor: String) {
   repository(owner: "AgoraIO-Extensions", name: "agent-infra") {
     pullRequest(number: $number) {
       reviews(first: 100, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
         nodes {
-          fullDatabaseId state body submitted_at: submittedAt lastEditedAt
+          fullDatabaseId state submitted_at: submittedAt
           author_association: authorAssociation
           user: author { type: __typename ... on User { id: databaseId } ... on Bot { id: databaseId } }
           commit { oid }
@@ -348,7 +344,12 @@ function validate(facts, previous, now) {
 				if (row?.readAt !== readAt) throw new Error("stale");
 				if (prior) verifyRecord(name, id, prior);
 				verifyRecord(name, id, row, prior);
-				if (name === "pulls") check(facts.issues[row.issue]);
+				if (name === "pulls") {
+					check(facts.issues[row.issue]);
+					// A shared round from the old coordinator may contain verdict
+					// strings. Only numeric GitHub requests can still start work.
+					if (row.state === "open") row.changes = row.changes.filter(positive);
+				}
 			} catch (e) {
 				delete rows[id];
 				const issue =
@@ -389,28 +390,8 @@ function validate(facts, previous, now) {
 	return facts;
 }
 
-function rework(reviews, comments, pr) {
+function rework(reviews, pr) {
 	const head = pr.head.sha;
-	// A verdict can be posted as a regular PR comment or a submitted review.
-	// Compare creation times, not pagination order or later prose edits.
-	let latest;
-	function consider(row, source, timestamp) {
-		const block = parseReviewBlock(row.body);
-		if (block?.head !== head) return;
-		if (source === "review") conflict(row.commit_id === head);
-		const at = Date.parse(timestamp);
-		check(positive(row.id) && Number.isFinite(at));
-		if (!latest || at > latest.at || (at === latest.at && row.id > latest.id))
-			latest = { at, id: row.id, source, verdict: block.verdict };
-	}
-	const commentIds = new Set();
-	for (const row of comments) {
-		if (!trusted(row, pr)) continue;
-		check(positive(row.id) && typeof row.body === "string");
-		conflict(!commentIds.has(row.id));
-		commentIds.add(row.id);
-		consider(row, "comment", row.created_at);
-	}
 	const decisions = new Map();
 	const requests = new Set();
 	const seen = new Set();
@@ -421,13 +402,9 @@ function rework(reviews, comments, pr) {
 			if (row.commit_id === head && positive(row.id)) requests.add(row.id);
 			continue;
 		}
-		// Editing the body invalidates its block, not GitHub's native state.
-		const readVerdict = row.lastEditedAt === null;
-		if (!readVerdict && row.state === "COMMENTED") continue;
+		if (row.state === "COMMENTED") continue;
 		conflict(!seen.has(row.id));
 		seen.add(row.id);
-		if (readVerdict) consider(row, "review", row.submitted_at);
-		if (row.state === "COMMENTED") continue;
 		check(
 			["CHANGES_REQUESTED", "APPROVED"].includes(row.state) &&
 				sha(row.commit_id),
@@ -451,13 +428,9 @@ function rework(reviews, comments, pr) {
 		.filter((row) => row.state === "CHANGES_REQUESTED")
 		.map((row) => row.id)
 		.sort((a, b) => a - b);
-	// A previous request can resume review only if we still see it from a
+	// A previous request is cleared only if we still see it from a
 	// trusted reviewer and it was dismissed or superseded by an approval.
 	for (const id of changes) requests.delete(id);
-	// Keep the block distinct from native numeric review IDs. PASS can
-	// supersede a block but never cancels another reviewer's native request.
-	if (latest?.verdict === "BLOCK")
-		changes.push(`${latest.source}:${latest.id}`);
 	return { changes, clearedRequests: [...requests] };
 }
 
@@ -523,11 +496,7 @@ function pullFacts(get, pr, issue) {
 		};
 	}
 	check(state === "open" && pr.merged_at === null);
-	const reviews = rework(
-		get(`pulls/${number}/reviews`),
-		get(`issues/${number}/comments`),
-		pr,
-	);
+	const reviews = rework(get(`pulls/${number}/reviews`), pr);
 	const runs = get(
 		`actions/workflows/ci.yml/runs?event=pull_request&head_sha=${head}`,
 	);
@@ -662,7 +631,6 @@ function collect(run, now, previous) {
 				issue,
 				reason: [
 					"conflict",
-					"invalid-review-block",
 					"github-unreadable",
 					"github-auth-or-quota",
 				].includes(e.message)
@@ -778,8 +746,6 @@ const cli =
 function machines(run, held, previous) {
 	const hosts = {};
 	const workspaces = {};
-	const reviewers = new Map();
-	let chats;
 	for (const name of Object.keys(limits.developers)) {
 		let developers = 0;
 		const active = new Map();
@@ -795,9 +761,8 @@ function machines(run, held, previous) {
 					(row.hostId && row.hostId !== "local")
 				)
 					continue;
-				const match = /^(dev|review)-([1-9]\d*)\b/.exec(row.workspace);
-				if (match?.[1] === "review" && match[0] !== row.workspace) continue;
-				const workspace = match ? `${match[1]}-${match[2]}` : row.workspace;
+				const match = /^dev-[1-9]\d*\b/.exec(row.workspace);
+				const workspace = match?.[0] ?? row.workspace;
 				if (
 					!match &&
 					!version(/^(?:accept|release)-(.+)$/.exec(workspace)?.[1])
@@ -809,31 +774,8 @@ function machines(run, held, previous) {
 						active.get(row.orcaSessionId) === workspace,
 				);
 				active.set(row.orcaSessionId, workspace);
-				if (match?.[1] === "review") {
-					// A second occupant, even on the other host, is ambiguous.
-					reviewers.set(
-						workspace,
-						reviewers.has(workspace) || row.agent !== reviewAgent
-							? null
-							: {
-									endpoint: `structured:${row.orcaSessionId}`,
-									tree: row.worktreeId,
-								},
-					);
-				}
 			}
 			check(!result.truncated);
-			// agent list includes open chats even when their last turn is done.
-			// Avoid bot chats, which also returns message excerpts.
-			if (name === "local")
-				chats = result.agents
-					.filter(
-						(row) =>
-							row.hostId === "local" &&
-							row.workspace === reviewBot &&
-							row.kind === "chat",
-					)
-					.map(({ orcaSessionId: id, agent }) => ({ id, agent }));
 			workspaces[name] = [...active.values()];
 			developers = workspaces[name].filter((w) => w.startsWith("dev-")).length;
 		} catch {
@@ -841,8 +783,6 @@ function machines(run, held, previous) {
 			workspaces[name] = [
 				...new Set([...active.values(), ...(previous?.[name] ?? [])]),
 			];
-			for (const workspace of workspaces[name])
-				if (workspace.startsWith("review-")) reviewers.set(workspace, null);
 			continue;
 		}
 		hosts[name] = { developers };
@@ -850,222 +790,8 @@ function machines(run, held, previous) {
 	return {
 		hosts,
 		workspaces,
-		chats,
-		reviewers,
 		owners: new Set(Object.values(workspaces).flat()),
 	};
-}
-
-// Request only this PR's items. Closed records also prevent a second offer.
-function reviewItems(run, url) {
-	const { ok, result } = JSON.parse(
-		run(cli, [
-			"bot",
-			"item",
-			"list",
-			"--bot",
-			reviewBot,
-			"--all",
-			"--link",
-			url,
-			"--environment",
-			"local",
-			"--json",
-		]),
-	);
-	check(
-		ok === true &&
-			result.botName === reviewBot &&
-			typeof result.botId === "string" &&
-			result.botId &&
-			Array.isArray(result.items) &&
-			!result.truncated &&
-			!result.nextCursor,
-	);
-	return result;
-}
-
-const dispatchId = (id) => typeof id === "string" && /^ctx_[0-9a-f]+$/.test(id);
-
-// An Item can keep its original link after a follow-up or link both
-// dispatches. Require one chain, independent of link order. Keep only its tip.
-function reviewWorker(run, number, links, prior, reserve, live) {
-	const ids = new Set(links.map((link) => link.ref));
-	if (prior) ids.add(prior.dispatch);
-	const parents = new Map();
-	let latest;
-	let runId;
-	let workspace;
-	for (const id of ids) {
-		check(dispatchId(id));
-		reserve(id);
-		const { ok, result } = JSON.parse(
-			run(cli, [
-				"orchestration",
-				"worker-show",
-				"--dispatch",
-				id,
-				"--environment",
-				"local",
-				"--full",
-				"--json",
-			]),
-		);
-		check(ok === true && result?.dispatch && result.worker);
-		const { dispatch, worker } = result;
-		runId ??= dispatch.runId;
-		workspace ??= worker.worktreeId;
-		conflict(
-			dispatch.id === id &&
-				worker.dispatchId === id &&
-				worker.startOptions.agent === reviewAgent &&
-				typeof runId === "string" &&
-				runId &&
-				dispatch.runId === runId &&
-				(dispatch.followUpOf === null || dispatchId(dispatch.followUpOf)) &&
-				worker.worktreeId === workspace &&
-				workspace.endsWith(`/review-${number}`),
-		);
-		parents.set(id, {
-			followUpOf: dispatch.followUpOf,
-			followedBy: dispatch.followedBy,
-		});
-		if (dispatch.followedBy === null) {
-			conflict(!latest);
-			check(["dispatched", "completed"].includes(dispatch.status));
-			if (live !== undefined)
-				conflict(
-					live?.tree === workspace &&
-						live.endpoint === result.terminalResource?.endpointIncarnation,
-				);
-			latest = id;
-		} else ids.add(dispatch.followedBy);
-	}
-	let cursor = latest;
-	while (parents.has(cursor)) {
-		const { followUpOf } = parents.get(cursor);
-		parents.delete(cursor);
-		if (parents.has(followUpOf))
-			conflict(parents.get(followUpOf).followedBy === cursor);
-		cursor = followUpOf;
-	}
-	conflict(latest && !parents.size && !ids.has(cursor));
-	return latest;
-}
-
-function reviewChat({ result, number, url, chats, prior, run, reserve, live }) {
-	const ref = `AgoraIO-Extensions/agent-infra#${number}`;
-	const [item] = result.items;
-	const { owner, assignee, chat, links, status, closedAt } = item;
-	const prs = links.filter((l) => l.kind === "pr");
-	const [link] = prs;
-	conflict(
-		result.items.length === 1 &&
-			prs.length === 1 &&
-			owner.name === reviewBot &&
-			owner.botId === result.botId &&
-			assignee.kind === "bot" &&
-			assignee.botId === result.botId &&
-			assignee.name === reviewBot &&
-			link.ref === ref &&
-			(chat.kind === "chat" || chat.kind === "home") &&
-			(!prior?.reviewChat || prior.reviewChat === chat.id),
-	);
-	// The PR link owns the ref. Orca can omit its cached GitHub snapshot.
-	if (link.pr != null)
-		conflict(
-			link.pr.ref === ref && link.pr.url === url && link.pr.number === number,
-		);
-	if (status === "done" || status === "canceled" || positive(closedAt))
-		throw new Error("closed");
-	check(
-		closedAt === null &&
-			["planned", "in_progress", "waiting", "needs_you"].includes(status) &&
-			typeof chat.id === "string" &&
-			/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(chat.id),
-	);
-	const matches = chats.filter((entry) => entry.id === chat.id);
-	if (!matches.length) throw new Error("missing");
-	conflict(matches.length === 1);
-	const dispatches = links.filter((l) => l.kind === "dispatch");
-	if (!dispatches.length) {
-		// A legacy dsh chat is itself the exclusive reviewer. A coordinator
-		// without a Worker link must never silently become the reviewer.
-		conflict(chat.kind === "chat" && !prior?.reviewWorker);
-		if (matches[0].agent !== reviewAgent) throw new Error("missing");
-		reserve(chat.id);
-		conflict(live === undefined);
-		return { id: chat.id };
-	}
-	check(positive(item.number));
-	conflict(!prior?.reviewWorker || prior.reviewWorker.item === item.number);
-	reserve(item.number);
-	const dispatch = reviewWorker(
-		run,
-		number,
-		dispatches,
-		prior?.reviewWorker,
-		reserve,
-		live,
-	);
-	return { id: chat.id, worker: { item: item.number, dispatch } };
-}
-
-// Resolve every candidate before emitting anything. Coordinators may be
-// shared, but an Item, Dispatch or legacy reviewer belongs to just one PR.
-function reviewBindings(active, run, chats, reviewers, previous) {
-	const bindings = new Map();
-	const contexts = new Map();
-	for (const row of active) {
-		if (row.draft) continue;
-		const prior = previous?.pulls[row.number];
-		const reserved = prior?.reviewChat || prior?.reviewReserved;
-		const binding = {};
-		bindings.set(row.number, binding);
-		try {
-			check(chats);
-			const url = `https://github.com/AgoraIO-Extensions/agent-infra/pull/${row.number}`;
-			const result = reviewItems(run, url);
-			if (!result.items.length) {
-				if (
-					reserved &&
-					(prior.reviewChat ||
-						prior.queued ||
-						prior.handoff ||
-						pullEvent(row, prior))
-				)
-					throw new Error("missing");
-				continue;
-			}
-			binding.observed = true;
-			conflict(row.agent !== reviewAgent);
-			function reserve(key) {
-				const other = contexts.get(key);
-				if (other) other.reason = "review-chat-conflict";
-				contexts.set(key, binding);
-				conflict(!other);
-			}
-			Object.assign(
-				binding,
-				reviewChat({
-					result,
-					number: row.number,
-					url,
-					chats,
-					prior,
-					run,
-					reserve,
-					live: reviewers.get(`review-${row.number}`),
-				}),
-			);
-		} catch (error) {
-			const reason = ["conflict", "closed", "missing"].includes(error?.message)
-				? error.message
-				: "unreadable";
-			binding.reason = `review-chat-${reason}`;
-		}
-	}
-	return bindings;
 }
 
 function pullEvent(row, prior) {
@@ -1182,61 +908,31 @@ function planRelease(row, prior, facts, previous, output, propose) {
 	});
 }
 
-function planOpenPull(row, prior, owners, propose, events) {
+function planOpenPull(row, prior, propose, events) {
 	const type = pullEvent(row, prior);
-	// A superseded block also cancels any queued or deferred rework.
-	if (!type && !row.changes.length && prior?.changes?.length) return;
 	const refs = { issue: row.issue, pr: row.number, head: row.head };
-	if (row.reviewChat && !row.changes.length) {
-		// Re-review stays in the original chat; sessions is only for new work.
-		if (
-			type === "pr-head" ||
-			type === "review-updated" ||
-			(type === "pr-opened" && prior?.reviewChat)
-		)
-			events.push({
-				type,
-				...refs,
-				changes: row.changes,
-				ci: row.ci,
-				bot: reviewBot,
-				chat: row.reviewChat,
-				...row.reviewWorker,
-			});
-		return;
-	}
-	const dev = `dev-${row.issue}`;
-	const review = `review-${row.number}`;
-	const task = row.changes.length
-		? { role: "dev", workspace: dev, agent: "codex" }
-		: {
-				role: "review",
-				workspace: review,
-				...(row.agent === reviewAgent
-					? { agent: "codex" }
-					: { agent: reviewAgent, bot: reviewBot }),
-			};
-	if (owners.has(dev) || owners.has(review)) {
-		// A developer may still be finishing when the PR opens. Defer only
-		// a handoff to a different role, never replay that owner's CI result.
-		if (
-			!owners.has(task.workspace) &&
-			(prior?.handoff || prior?.queued || (type && type !== "ci-changed"))
-		)
-			row.handoff = true;
-		return;
-	}
 	const event = type
 		? { type, ...refs, changes: row.changes, ci: row.ci }
 		: null;
-	propose(row, prior, event, { ...task, ...refs });
+	if (row.changes.length) {
+		propose(row, prior, event, {
+			...refs,
+			role: "dev",
+			workspace: `dev-${row.issue}`,
+			agent: "codex",
+		});
+	} else if (event) {
+		// The original coordinator follows this head. Do not reserve a slot
+		// or replay a queued review when a developer finishes.
+		events.push(event);
+	}
 }
 
 function decide(facts, previous, run) {
 	const { round, readAt } = facts;
 	const held = [...facts.held];
 	const output = { round, readAt, events: [], sessions: [], held };
-	const { hosts, workspaces, owners, chats, reviewers } = machines(
+	const { hosts, workspaces, owners } = machines(
 		run,
 		held,
 		previous?.workspaces,
@@ -1266,7 +962,6 @@ function decide(facts, previous, run) {
 			row.queued = true;
 			if (!event && prior?.queued) return;
 		} else if (task.role === "dev") hosts[target].developers++;
-		else if (task.bot === reviewBot) row.reviewReserved = true;
 		output.events.push(
 			event ?? {
 				type: prior.handoff ? "owner-finished" : "capacity-available",
@@ -1278,7 +973,6 @@ function decide(facts, previous, run) {
 
 	planDeployments(facts, previous, next, propose);
 	const active = Object.values(facts.pulls).filter((p) => p.state === "open");
-	const bindings = reviewBindings(active, run, chats, reviewers, previous);
 	const pending = Object.values(next.pulls).filter(
 		(p) =>
 			p.state === "merged" &&
@@ -1289,42 +983,23 @@ function decide(facts, previous, run) {
 	);
 	for (const row of [...Object.values(facts.pulls), ...pending]) {
 		const prior = previous?.pulls[row.number];
-		const binding = bindings.get(row.number);
-		// Record a chat first seen during BLOCK, but only GitHub decides rework.
-		const rework = row.changes?.length;
-		const reviewError = !rework && binding?.reason;
 		if (
-			reviewError ||
-			(rework &&
-				active.some(
-					(p) => p !== row && p.issue === row.issue && p.changes.length,
-				))
+			row.changes?.length &&
+			active.some((p) => p !== row && p.issue === row.issue && p.changes.length)
 		) {
-			// Keep the last good head, but never forget a conflicting or closed
-			// record just because a later lookup returns an empty list.
-			if (binding?.observed)
-				next.pulls[row.number] = { ...(prior ?? row), reviewReserved: true };
 			held.push({
 				item: `pr:${row.number}`,
 				issue: row.issue,
-				reason: reviewError || "conflict",
+				reason: "conflict",
 			});
 			continue;
 		}
-		const current = {
-			...row,
-			queued: false,
-			waitTag: false,
-			reviewChat: (!binding?.reason && binding?.id) || prior?.reviewChat,
-			reviewWorker:
-				(!binding?.reason && binding?.worker) || prior?.reviewWorker,
-			reviewReserved: prior?.reviewReserved || binding?.observed,
-		};
+		const current = { ...row, queued: false, waitTag: false };
 		next.pulls[row.number] = current;
 		if (row.state === "merged")
 			planRelease(current, prior, facts, previous, output, propose);
-		if (row.state === "open" && !row.draft)
-			planOpenPull(current, prior, owners, propose, output.events);
+		if (previous && row.state === "open" && !row.draft)
+			planOpenPull(current, prior, propose, output.events);
 	}
 	for (const row of Object.values(facts.issues)) {
 		if (held.some((h) => h.item === "pulls" || h.issue === row.number))

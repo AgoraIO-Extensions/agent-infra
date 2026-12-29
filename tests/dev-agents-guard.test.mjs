@@ -106,17 +106,28 @@ test("force push and non-conventional commits are refused", async () => {
 
 const sha = "8b7a6c5d4e3f2a1098b7a6c5d4e3f2a1098b7a6c";
 
-test("only a reviewer can squash merge with a complete head SHA", async () => {
+test("only the responsible main session can squash merge with a complete head SHA", async () => {
 	const exactMerge = `gh pr merge 12 --squash --match-head-commit ${sha}`;
-	assert.equal(await evaluate(bash(exactMerge, "reviewer")), null);
+	assert.equal(await evaluate(bash(exactMerge)), null);
 	assert.equal(
-		await evaluate(
-			bash(`gh pr merge --squash --match-head-commit ${sha}`, "reviewer"),
-		),
+		await evaluate(bash(`gh pr merge --squash --match-head-commit ${sha}`)),
 		null,
 	);
-	for (const actor of [undefined, "implementer", "releaser", "verifier"]) {
-		assert.match(await evaluate(bash(exactMerge, actor)), /评审 Agent/);
+	for (const actor of [
+		"implementer",
+		"reviewer",
+		"releaser",
+		"verifier",
+		"worker",
+	]) {
+		assert.match(await evaluate(bash(exactMerge, actor)), /主会话/);
+	}
+	for (const child of [
+		{ agent_id: "child" },
+		{ parent_tool_use_id: "child" },
+	]) {
+		for (const command of [exactMerge, "gh pr merge 12 --disable-auto"])
+			assert.match(await evaluate({ ...bash(command), ...child }), /主会话/);
 	}
 	for (const command of [
 		"gh pr merge 12 --squash",
@@ -128,22 +139,13 @@ test("only a reviewer can squash merge with a complete head SHA", async () => {
 		`${exactMerge} --force`,
 		`${exactMerge} --match-head-commit ${"0".repeat(40)}`,
 	]) {
-		assert.match(
-			await evaluate(bash(command, "reviewer")),
-			/--match-head-commit/,
-			command,
-		);
+		assert.match(await evaluate(bash(command)), /--match-head-commit/, command);
 	}
 });
 
-test("only the main session and reviewer can cancel legacy auto-merge", async () => {
-	for (const actor of [undefined, "reviewer"]) {
-		assert.equal(
-			await evaluate(bash("gh pr merge 12 --disable-auto", actor)),
-			null,
-		);
-	}
-	for (const actor of ["implementer", "releaser", "verifier"]) {
+test("only the main session can cancel legacy auto-merge", async () => {
+	assert.equal(await evaluate(bash("gh pr merge 12 --disable-auto")), null);
+	for (const actor of ["implementer", "reviewer", "releaser", "verifier"]) {
 		assert.match(
 			await evaluate(bash("gh pr merge 12 --disable-auto", actor)),
 			/主会话/,
@@ -165,19 +167,15 @@ test("inherited repository selectors preserve pull request merge restrictions", 
 		"gh pr merge 12 --repo=owner/repo",
 	]) {
 		const exact = `${command} --squash --match-head-commit ${sha}`;
-		assert.equal(await evaluate(bash(exact, "reviewer")), null, command);
+		assert.equal(await evaluate(bash(exact)), null, command);
+		assert.match(await evaluate(bash(exact, "implementer")), /主会话/, command);
 		assert.match(
-			await evaluate(bash(exact, "implementer")),
-			/评审 Agent/,
-			command,
-		);
-		assert.match(
-			await evaluate(bash(`${exact} --admin`, "reviewer")),
+			await evaluate(bash(`${exact} --admin`)),
 			/--match-head-commit/,
 			command,
 		);
 		assert.match(
-			await evaluate(bash(`${command} --squash`, "reviewer")),
+			await evaluate(bash(`${command} --squash`)),
 			/--match-head-commit/,
 			command,
 		);
@@ -201,16 +199,10 @@ test("direct API merges and native auto-merge mutations are refused", async () =
 		"gh api graphql -f 'query=mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
 		"gh api graphql -f 'query=mutation { disablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
 	]) {
-		assert.match(
-			await evaluate(bash(command, "reviewer")),
-			/--match-head-commit/,
-			command,
-		);
+		assert.match(await evaluate(bash(command)), /--match-head-commit/, command);
 	}
 	assert.equal(
-		await evaluate(
-			bash("gh api graphql -f 'query={ viewer { login } }'", "reviewer"),
-		),
+		await evaluate(bash("gh api graphql -f 'query={ viewer { login } }'")),
 		null,
 	);
 });
@@ -472,7 +464,10 @@ test("repository Agents are dispatched with a fresh context", async () => {
 		await evaluate(spawn({ agent_type: "implementer", fork_turns: "all" })),
 		/fork_turns/,
 	);
-	assert.match(await evaluate(spawn({ agent_type: "reviewer" })), /fork_turns/);
+	assert.match(
+		await evaluate(spawn({ agent_type: "reviewer", fork_turns: "none" })),
+		/已停用/,
+	);
 	assert.equal(
 		await evaluate(spawn({ agent_type: "releaser", fork_turns: "none" })),
 		null,

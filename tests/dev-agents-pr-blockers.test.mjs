@@ -73,13 +73,15 @@ function pullRequest(
 const kinds = (result) =>
 	result.blockers.map((item) => `${item.kind}:${item.owner}`);
 
-test("a green PR goes to the reviewer and legacy requests are flagged for cancellation", () => {
+test("a green PR goes to the main session and legacy requests are flagged for cancellation", () => {
 	const result = diagnose(
 		{ repository: rules(), pullRequest: pullRequest() },
 		now,
 	);
-	assert.deepEqual(kinds(result), ["reviewer-merge:reviewer"]);
+	assert.deepEqual(kinds(result), ["main-merge:main"]);
 	assert.match(result.summary, /--squash --match-head-commit/);
+	assert.match(result.summary, /PR-Agent.*讨论.*必需检查/);
+	assert.doesNotMatch(result.summary, /独立评审|PASS/);
 	const enrolled = diagnose(
 		{
 			repository: rules(),
@@ -87,7 +89,7 @@ test("a green PR goes to the reviewer and legacy requests are flagged for cancel
 		},
 		now,
 	);
-	assert.deepEqual(kinds(enrolled), ["legacy-auto-merge:reviewer"]);
+	assert.deepEqual(kinds(enrolled), ["legacy-auto-merge:main"]);
 	assert.match(enrolled.summary, /--disable-auto/);
 });
 
@@ -158,7 +160,7 @@ test("failed and queued checks are named with who acts", () => {
 	assert.doesNotMatch(running.blockers[0].next, /gh pr merge/);
 });
 
-test("optional checks cannot delay waking the reviewer after the required check passes", () => {
+test("optional checks cannot delay waking the main session after the required check passes", () => {
 	for (const optional of [
 		check("Preview", "IN_PROGRESS", null),
 		check("Preview", "QUEUED", null, "2026-12-02T04:30:00Z"),
@@ -174,7 +176,7 @@ test("optional checks cannot delay waking the reviewer after the required check 
 			},
 			now,
 		);
-		assert.deepEqual(kinds(result), ["reviewer-merge:reviewer"]);
+		assert.deepEqual(kinds(result), ["main-merge:main"]);
 	}
 	const blocked = diagnose(
 		{
@@ -186,7 +188,7 @@ test("optional checks cannot delay waking the reviewer after the required check 
 	assert.doesNotMatch(blocked.summary, /--match-head-commit/);
 });
 
-test("PR-Agent threads go to the reviewer and other threads to the user", () => {
+test("PR-Agent threads go to the main session and other threads to the user", () => {
 	const result = diagnose(
 		{
 			repository: rules(),
@@ -198,10 +200,7 @@ test("PR-Agent threads go to the reviewer and other threads to the user", () => 
 		},
 		now,
 	);
-	assert.deepEqual(kinds(result), [
-		"pr-agent-threads:reviewer",
-		"threads:user",
-	]);
+	assert.deepEqual(kinds(result), ["pr-agent-threads:main", "threads:user"]);
 	assert.match(result.blockers[0].detail, /1 条 PR-Agent/);
 });
 
@@ -259,7 +258,7 @@ test("reruns, grouped failures and missing required checks", () => {
 		},
 		now,
 	);
-	assert.deepEqual(kinds(rerun), ["reviewer-merge:reviewer"]);
+	assert.deepEqual(kinds(rerun), ["main-merge:main"]);
 	const two = diagnose(
 		{
 			repository: rules(),
@@ -299,7 +298,7 @@ test("reruns, grouped failures and missing required checks", () => {
 		},
 		now,
 	);
-	assert.deepEqual(kinds(missing), ["required-missing:reviewer"]);
+	assert.deepEqual(kinds(missing), ["required-missing:main"]);
 	assert.match(missing.blockers[0].detail, /必需检查 PR Gate.*当前 head/);
 	assert.match(missing.blockers[0].next, /核对当前 head.*缺失原因/);
 	assert.match(missing.blockers[0].next, /主会话/);

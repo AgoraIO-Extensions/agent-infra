@@ -17,8 +17,7 @@
    两机新树都用 `--worktree new-child --repo id:<目标机器仓库 ID> --name <工作区名>`，按[开发 Harness](../../../docs/agents/development-harness.md#创建-worktree)核对开发基线。
    同一 Run 有父任务时加 `--parent <父 Task ID>`。本机有关联 Item 时加 `--item <编号>`，远端不传 Item。
 4. 用 `orca orchestration worker-show --dispatch <ID> --full --json` 回读派单，在目标机器用 `orca worktree ps --json` 核对新树父级。
-   评审时用 `orca bot item link <编号> <PR 链接> dispatch:<ID>` 补齐同一 Item 的关联，核对评审模型、工作区及完整 head。
-   复审按 `followedBy` 找到最近的派单。旧聊天已在评审且尚无 Dispatch 时，交回该聊天。
+   用 `orca bot item link <编号> <PR 链接> dispatch:<ID>` 关联原开发派单和 PR。返工按 `followedBy` 找最近的派单。
    归属冲突、意外成为顶层或结果未知时只挂起受影响项，查原回执，不重复启动。
 5. 任务完成并交回后默认由 Orca 自动释放。回执标明 `keepOpenByDefault` 时，原协调者先确认任务成功、无待办、未收消息或保留要求，
    再用 `orca orchestration worker-release --dispatch <ID>` 释放并回读。已完成的独立 Bot 支线由负责聊天核实后关闭。
@@ -40,7 +39,7 @@ JSON
 | 值 | 时机 |
 | --- | --- |
 | `implementing` | 准备派出或已派出 implementer |
-| `reviewing` | 正推进独立评审 |
+| `reviewing` | 原负责主会话跟进 PR 检查、讨论和合入 |
 | `waiting` | 主流程已记录所等条件，本轮交回或结束。卡片只显示「等待」 |
 | `closed` | 从 GitHub 回读入口确已关闭。脚本重新核对入口的认领链与关闭状态，按 `acceptance:pending` 显示是否仍待现场验收 |
 

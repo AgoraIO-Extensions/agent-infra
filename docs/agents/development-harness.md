@@ -81,8 +81,9 @@ node scripts/dev-preflight.mjs plan   # 不再带 node 字段
 
 交付协调和上线负责人按 [AGENTS.md「交付方式」](../../AGENTS.md#交付方式) 在原负责聊天下派子 Worker。
 [`coordinate-check.mjs`](../../scripts/dev-agents/coordinate-check.mjs) 只给建议。`sessions` 中的 `kind: "worker"` 表示先查重再派工。
-复审事件的 `bot`、`chat` 指向原负责人，有 `item` 和 `dispatch` 时按该 Item 交回，由原聊天核对派单后续做。
-旧评审聊天保留原绑定。授权范围和停用的旧流程见
+新开 PR、换头和 CI 变化由原负责主会话按 `events` 跟进，不另派代码评审。
+只有当前 head 有可信的原生改动请求时才建议开发返工。旧评审记录和排队不影响派工。
+授权范围和停用的旧流程见
 [工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证)。
 下文涉及旧巡检、接替和通知的说明仅供核对既有记录。当前任务按 [deliver 第 3 步](../../.agents/skills/deliver/SKILL.md#3-接手)交接。
 
@@ -108,7 +109,7 @@ node scripts/dev-agents/pr-wait.mjs 42 43 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 已知 run 和 attempt 的首次登记使用同一次共享读取锁获取当前运行，包括识别更高 attempt；不让上一 attempt 的缓存制造 unknown。
 下一轮现有巡检或同一入口到期回读，读取当时的 GitHub 状态。无对应信号、断线、提前回读仍排队、普通 GitHub CLI 缓存和重复访问
 都保留原复查期限。采用 PR 读取时间较新的提交证据。巡检只处理早于本轮 PR 读取登记的等待，按已回读的
-主 Issue 认领把变化写入原收件箱，由主会话交回原评审角色。旧记录一天后过期。
+主 Issue 认领把变化写入原收件箱，由原负责主会话按当前 head 处理。旧记录一天后过期。
 
 旧格式的评论运行没有评论 ID，按调用方已经核对的运行 ID 和 attempt 等待。新格式从运行显示名称关联评论 ID，
 按请求最多查三页运行。范围仍不完整时，结果交回负责会话核对。按请求发现运行后，按同一 run ID 和 attempt
@@ -118,7 +119,7 @@ node scripts/dev-agents/pr-wait.mjs 42 43 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 工作流 §7.3 和 §9 核对 PR-Agent 实际输出、讨论和 CI 门禁。GitHub 返回 401 或用量限额错误时暂停共享读取并报告。
 巡检同一轮的停止规则也适用于共享 PR 等待。
 
-当前负责主会话回读原生运行、核实实际结果并完成对应处理后，使用以下命令确认。结果只代表所处理的运行，不替代独立评审或合入门禁。
+当前负责主会话回读原生运行、核实实际结果并完成对应处理后，使用以下命令确认。结果只代表所处理的运行，不替代合入门禁。
 
 ```bash
 node scripts/dev-agents/pr-wait.mjs 42 43 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ci run:123:2 --handled failure
@@ -135,7 +136,7 @@ check run ID 和结果均匹配时消除对应通知。确认后返回 `handled`
 保留组合通知里的其他事项及连续尝试中未取件的独立结果；唤醒前在收件箱锁内再次检查本轮实际触发的事项仍未处理。主会话实际处理前仍可收到结果通知。不能核实确认或读取失败时如实留待处理。
 
 核对共享等待记录时，按事件或复查期限只读匹配的变化。交接证据按
-[AGENTS.md「交付方式」](../../AGENTS.md#交付方式)留在 GitHub。独立评审与合入按
+[AGENTS.md「交付方式」](../../AGENTS.md#交付方式)留在 GitHub。自动评审与合入按
 [工作流 §7.3](../architecture/SPEC-ai-native-development-workflow.md#73-automated-pr-review) 和
 [§9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)核实原生结果。
 
@@ -210,6 +211,8 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
   检查冲突与落后提交数，并按 Issue Gate 的同一套规则检查 `--body-file` 正文，写 `Closes` 时的条件见
   [工作流 Spec §7.2](../architecture/SPEC-ai-native-development-workflow.md#72-基础-gate)。CI 的 Issue Gate 执行同一条检查
   （实现在 `.github/scripts/pr-gates.mjs`），不经过这个 hook 的会话同样受约束。
+  合入和撤销旧 auto-merge 只允许原获授权主会话按[工作流 §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)执行。
+  Hook 区分主会话和子 Agent，具体 PR 归属由主会话按认领和交接记录核实。
   用 `node` 运行 `scripts/dev-agents/state.mjs` 时，若这份文件与 hook 所用的 `state.mjs` 内容不同，会被拒绝并给出 hook 所用
   文件的绝对路径：共享状态目录只由 hook 所用的版本写入，main 上的修复在 hook 所用的 checkout 更新后就对所有会话生效，不必等
   各会话自己的 checkout 更新。规则只读 node 的入口脚本，不读脚本参数：入口是 Node 选项之后的第一个词；选项是否单独取值按
@@ -235,7 +238,7 @@ Codex 只从受信任的主仓库根目录加载项目级 `.codex/hooks.json`，
     同一事实可覆盖发布时该 Issue 已登记的匹配等待，其他 Issue 各自验证。旧格式回执在原有效期内可复用，
     条件是匹配负责会话、Issue、事件动作及解除时间，且负责关系和等待登记都早于解除。同秒无法确认顺序时保留本次通知。
     PR 合入回读含完整提交时，写入同一 Issue 的合入结果可同时撤回同一负责期间
-    对该提交的纯派评审提醒。缺少完整提交或负责记录、混有其他原因、合入写入失败时保留原提醒。
+    对该提交遗留的纯派评审提醒。缺少完整提交或负责记录、混有其他原因、合入写入失败时保留原提醒。
     收到复查通知后，仍以当前等待登记的复查记录确认已复核。
   - 距上次检查不少于 10 分钟时按刷新规则刷新 checkout。`AGENTS.md`、`.agents/`、`.codex/`、
     `CODING_STANDARDS.md` 或工作流 Spec 有变化时，注入一句提示、变化的文件和改动它们的提交标题（最多 5 个），请主会话
@@ -260,15 +263,11 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 
 - 本仓库的 open Agent PR，每个 PR 一条发现 `pr-<n>`：超过 12 小时没有动静的 Draft、与 main 冲突、GitHub 判为 `BEHIND`
   （要求分支最新时落后 1 个提交即是）或落后超过 20 个提交（规则与 `pr-blockers.mjs` 共用）、正文或评论写明已被替代却未关闭、负责会话已归档或找不到；有 `pr-<n>` 卡点在等它时并入诊断结果。
-  由 implementer、reviewer、releaser 或 user 处理的项发给 PR 主 Issue 的负责会话（user 项由它决定是否登记人工事项），由 GitHub
+  由 implementer、main、releaser 或 user 处理的项发给 PR 主 Issue 的负责会话（user 项由它决定是否登记人工事项），由 GitHub
   处理的项（检查仍在运行、仍在计算可合并状态）不发；PR 发现不推送给人。
-  - 目标为 main、不是 Draft、不来自 fork 的 PR，当前 head 的必需检查（按 main 的分支保护）全部通过，而这个 head 还没有独立评审结论
-    （commit 为该 head 的 review，或写明完整 head SHA 的评论；PR-Agent 的不算）时，发现写明 PR 与 head，请负责会话按
-    [工作流 Spec §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并) 派独立评审；巡检不派评审。同一 head 只发一次，推送新 head
-    后按新 head 再发。检查与评审随 PR 列表的同一次读取取回。带 `--wake` 时，负责会话没在跑回合就按 `state.mjs notify` 的规则排一条不带内容的唤醒。
   - 当前 head 的必需检查结束后，发现写明 PR、完整 head、决定结果的检查以及可用的工作流、run、attempt 和结论；会话不需要先登记卡点。
     处理确认、不同尝试与结果的去重依据统一见[共享 PR 等待](#共享-pr-等待)，最后一次 hook 活动不形成已处理凭据。带 `--wake` 时给仍有本轮待处理事项的负责会话排唤醒。
-    需要派评审时只发上一条；有 `pr-<n>` 卡点（包括本轮解除的）或等待条件为 `pr:<n>` 的卡点在等这个 PR 时按既有卡点路由处理。
+    有 `pr-<n>` 卡点（包括本轮解除的）或等待条件为 `pr:<n>` 的卡点在等这个 PR 时按既有卡点路由处理。
     检查与运行身份随 PR 列表读取；部署运行只有经卡点（`deployed:` 或 `deploy-<目标>`）才和 Issue 关联，仍按卡点解除唤醒。
 - 本地状态中未解决的卡点（见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
   - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 用与 `queue-status.mjs --target` 共用的队列和写入顺序判定重新读取，`github`
@@ -398,8 +397,7 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 每次原通知在其有效期内最多补一次，写入后沿用现有唤醒合并和发送结果未知保护。巡检只保存脱敏标识和时间，复查状态额外保留 24 小时
 供回读。首次到点和收件补提醒使用相同的行动指引。
 
-通知要等会话下一次有动作时才注入，已经停下的会话收不到。`--wake` 补上这一点：本轮给一个会话写了解除、复查或补登记通知，或需派评审、
-检查已结束的 PR 发现，或需要它处理的部署链发现（见上文 `deploy-<目标>`）时，按下一段 `state.mjs notify` 的规则给它排一条不带内容的唤醒，一轮每个会话最多一条；排唤醒失败记入本轮错误，
+通知要等会话下一次有动作时才注入，已经停下的会话收不到。`--wake` 补上这一点：本轮给一个会话写了解除、复查或补登记通知，或检查已结束的 PR 发现，或需要它处理的部署链发现（见上文 `deploy-<目标>`）时，按下一段 `state.mjs notify` 的规则给它排一条不带内容的唤醒，一轮每个会话最多一条；排唤醒失败记入本轮错误，
 重排条件取决于发送路径；未 resume 的唤醒不记入错误，由之后一轮的 Codex 唤醒一项报给人。排队期间状态变动时，
 会话的 hook 注入当时有效的通知。
 
@@ -502,10 +500,10 @@ PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试
    依次取 `creator_orca_session_id`、`run_id`、`task_id`、`id`（Dispatch）、`assignee_orca_session_id`、
    `adopted_native_id`、`worktreeId`、`assignee_handle`、`dispatched_at`（UTC 原串）。
    双侧结果须相同。无提示、`unverified`、多项、缺页、超时或冲突均停止。仅共享指纹和核对结论。
-   独评用 `node --test tests/dev-agents-p3-release.test.mjs` 复算[合成向量和声明](../../tests/dev-agents-p3-release.test.mjs)。
+   原负责主会话用 `node --test tests/dev-agents-p3-release.test.mjs` 复算[合成向量和声明](../../tests/dev-agents-p3-release.test.mjs)。
 4. 原上线负责人核对原组、正式用途及[交接范围](https://github.com/AgoraIO-Extensions/agent-infra/issues/6030#issuecomment-7961847925)。
    许可 PR 只首次添加 `.github/p3-release-6045.json`，按 [reviewedPermit](../../scripts/dev-agents/p3-release.mjs) 的
-   `expected` 字段顺序用两空格缩进和一个尾换行，`bindingSha256` 取本次双侧实核值。走[同头独评与合入](../architecture/SPEC-ai-native-development-workflow.md#9-合并)。
+   `expected` 字段顺序用两空格缩进和一个尾换行，`bindingSha256` 取本次双侧实核值。走[同一 head 核对与合入](../architecture/SPEC-ai-native-development-workflow.md#9-合并)。
    每次从 GitHub 重新读取受保护 main 和唯一新增记录，核对合入 PR、受评 head 的 PR Gate 及同一文件 blob。
    从首次合入时间和派单开始时间的较晚者起计 24 小时。删去记录即撤销，变更或恢复旧记录、任务结束、撤权或改绑均拒绝。
 5. 只在原受保护 `deploy-preview.yml` 的原生 API 入口按 [p3Request](../../scripts/dev-agents/p3-release.mjs) 的固定参数逐步提交。
