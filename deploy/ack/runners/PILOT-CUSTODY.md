@@ -49,6 +49,14 @@ initialTip 含初始 sequence、sha256 和 originSha256，原生查询同时校�
    两份原件摘要分别覆盖 initial-history.json 和 initial-cleanup.json。整体摘要沿原字段顺序取紧凑 JSON UTF-8。
    不能用同目录自填值、同备份的旧副本或单个操作者的自述代替独立原件。
 
+### 启动前核实既有权限
+
+在 pool 和 prepare 前，原授权方独立核实原管理主体已有按清单限名创建、按名回读、越界拒绝和不可提权的约束。
+逐项核对实际授权内容，尤其第 10、11 件 Role 和第 14、15 件 RoleBinding 的授权与绑定范围。
+普通 create/get 不保证能授出或绑定这些权限。仅凭拒绝文字、泛 403、一次自查或待安装的策略均不能证明既有限制。
+缺证或已知冲突就停在这里。核实后仍须逐件重新查权，正向和越界反向服务端试算都符合预期才可提交。
+即使前两件对同一准入对象的更新、补丁、删除权限在本件内已查过，复查时任一权限变宽也必须停，不能缓存。
+
 ### 共用池和专用执行分别核销
 
 [旧池查验](pilot-cutover.ts)用原安装方的 initial-cleanup.json 绑定目标 installation、clusterUid、
@@ -76,14 +84,14 @@ initialTip 含初始 sequence、sha256 和 originSha256，原生查询同时校�
 
 ### 按原名逐件限创
 
-[离线准备](pilot-initial.ts)仅在既有受控 0700 目录排他写 0600 的 pilot-initial.json。成功报
+旧池核销通过后，由原管理端执行 prepare。[离线准备](pilot-initial.ts)仅在既有受控 0700 目录排他写 0600 的 pilot-initial.json。成功报
 PILOT_INITIAL_PROPOSAL_ONLY。它不创建身份或授予权限。保管和审批入口不接收普通调用方的路径、对象和登录参数。
 
 ```sh
 /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-initial.ts prepare
 ```
 
-原权限管理者使用[逐件受控入口](pilot-initial-install.ts)复核同一提案、原生主体、组、目标和有效窗口。
+原权限管理者在有效窗内先用 inspect 初查。使用[逐件受控入口](pilot-initial-install.ts)复核同一提案、原生主体、组、目标和有效窗口。
 先核独占变更窗口与原管理端确有的限创能力。绝不整包 apply、不向运行角色授权创建、不借管理员兜底。
 既有受限管理途径须能拒绝未准名称。尤其原生准入不能保护自身的创建，程序对准入对象做获准名与
 越界名的服务端 dry-run 对照，不能证明外层限制时停在首件前。[具名保护](pilot-initial-policy.ts)
@@ -100,13 +108,18 @@ pilot_initial_record inspect
 固定顺序为前置准入及其绑定、登记见证、空批准记录、初始 Lease、两个局部账号、CSR 准入及其绑定、
 四个角色、四个对应的受限绑定。只能用上一步核实的下一件标识，格式为小写 kind、点和公开对象名。
 每件发送前排他落盘原变更号、提案摘要、件名与内容摘要，条件创建一次，立即按原名回读。
-不接受替换、删除重建或重投。下列动作分别执行，不能串成自动重试。
+不接受替换、删除重建或重投。每次按原审批固定本件 slot，不能自动取下一件续写。
 
 ```sh
 pilot_initial_record create "$slot"
-pilot_initial_record reconcile
-pilot_initial_record verify
 ```
+
+正常收到响应后，等本件独立审计回执到齐，再按原名严格核实一次。前 16 件各用
+`pilot_initial_record inspect`，末件用管理端 `pilot_initial_record verify` 最终确认，合计 17 次。
+原命令保持兼容。无需逐件连跑 reconcile 和 verify，审批、查权和提交次数均不减。
+
+异常或过窗时仅用 `pilot_initial_record reconcile` 按原号查账，仍需有效的独立观测。
+无回执不重发，保留已核前缀与未决意图。查账退出成功、NEXT 或查到账目齐全都不能放行、续写或交还。
 
 原权限方在独立受保护位置保管 initial-pins.json，固定 change、planSha256、receipts、observedAt、
 expires、unsettled 和 next。必须先查完整原记录和未决事项。仅在确证下一件从未发送时指定 next，
@@ -116,6 +129,8 @@ expires、unsettled 和 next。必须先查完整原记录和未决事项。仅�
 createdResourceVersion 和 auditSha256，且仍须核 UID、当前版本、完整 spec 和类型检查。
 不得从同名 GET 反推原创建。持久化的逐件意图、回执和独立记录不能共同回退。
 
+以下下一步仅适用于有效窗内的正常流程。异常或过窗遵循上述查账限制。
+
 | 结果 | 下一步 |
 | --- | --- |
 | PILOT_INITIAL_NOT_INSTALLED_NEXT | 核确无历史意图及存量后，仅可处理所列第一件 |
@@ -124,15 +139,23 @@ createdResourceVersion 和 auditSha256，且仍须核 UID、当前版本、完�
 | PILOT_INITIAL_RESULT_UNKNOWN 或 PILOT_INITIAL_UNCONFIRMED | 退出 1。保留原记录，只按原名及独立回执查证。暂时查无、冲突、替换和迟到不明均不补发 |
 | PILOT_INITIAL_RECORDS_CONFIRMED | 已逐项核实管理端记录。固定两份记录的实际 UID，再由安装方独立固定原租约与完整核销原件 |
 
-只有全部回读且没有未决时，配置独评方、原维护者和原安装方才分别用各自身份执行以下命令。
+只有有效窗内 17 份连续回执齐备、没有未决且管理端全部确认，配置独评方（保管）、原维护者（写包）和原安装方才分别用本人身份执行以下命令。
 每方核主体与组、实际授权和两类记录；安装方还核全部声明及独立 UID 和资源版本、Lease 和核销原件。
-成功仅报 PILOT_INITIAL_ROLE_VERIFIED，不能用管理端成功代替各方真实身份验证。
+安装方的本次角色只覆盖两份 Secret 和 Lease。末端须按名实读全部 17 件，另 14 件（第 1、2、6–17 件）
+任一读不到都不能交还。此项在交还时实核，不新增首件前读权检查或扩权。
+成功仅报 PILOT_INITIAL_ROLE_VERIFIED，三方均通过才可交还。
 
 ```sh
 /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-initial.ts verify
 ```
 
-随后由安装方完成 [capacity](PILOT-EXECUTOR.md) 及[四入口兼容核验](FOUR-ENTRY-ACCESS.md)。不通过不得办理新登记。
+### 首笔预留登记前的停点
+
+交还后、首笔预留登记前，须分别取得 [capacity 容量证明](PILOT-EXECUTOR.md) 和
+[四流程六作业兼容实证](FOUR-ENTRY-ACCESS.md)。原安装方和执行方须提供权限收紧后可归因到实际目标、身份和作业的独立证据。
+当前没有既有独立等价证明，须停在首笔之前。容量不能替代兼容实证，不能先登记或扩大 reserved 权限。
+空批准、仅预留和已见证未批准均不许可四入口动作。完整批准后的检查、安装、验读和按原意图核查只验证后段，
+不能倒推首笔条件成立。
 
 ## 初始化与变更
 
