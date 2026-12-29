@@ -75,14 +75,14 @@ pilot_check_node24
 
 新 initial.json 另含 version（数字 2）、device、inode 和 manager。用 Node 24 的
 `fs.lstatSync(directory)` 取原机唯一 0700 物理目录的 dev 和 ino 数值，分别填入 device 和 inode。
-manager 只含 context（配置当前上下文原名）、binary（下列绝对路径）和 sha256（可执行文件字节的 64 位小写十六进制摘要）。
+manager 只含 context（配置当前上下文原名）、binary（下列三个位置之一的绝对路径）和 sha256（可执行文件字节的 64 位小写十六进制摘要）。
 control.kubectlSha256 仍仅供原控制客户端使用。用 `/usr/bin/shasum -a 256 "$binary"` 核对独立可信来源后固定摘要。
 
 - 管理端只接受 kubectl 正式版 `v1.33.4` 和 `v1.36.1`，不接受其他补丁或构建后缀。
   按 [Kubernetes 版本偏差规则](https://kubernetes.io/releases/version-skew-policy/#kubectl)，
   客户端和各 API Server 最多相差一个小版本。ACK 1.36 使用 v1.36.1，保留 v1.33.4 对 1.33 的配对。
   v1.33.4 自查成功不能证明支持 1.36。程序不自动选版或安装，也不要求新增现场查权。
-- manager.binary 只能是 /opt/homebrew/bin/kubectl（实文件或解析到 /opt/homebrew/Cellar/kubernetes-cli/
+- 共享位置沿用 /opt/homebrew/bin/kubectl（实文件或解析到 /opt/homebrew/Cellar/kubernetes-cli/
   内的受审链接），或 /usr/local/bin/kubectl（物理实文件）。文件须可执行、由 root 持有，
   Homebrew 路径也允许本人持有，组和其他人不可写。程序先核路径、文件和计划摘要，再核客户端版本，不从 PATH 回落。
 - Homebrew 安装先核官方公式及对应瓶包校验和，再核受信安装中解出的实际文件摘要。
@@ -99,10 +99,36 @@ control.kubectlSha256 仍仅供原控制客户端使用。用 `/usr/bin/shasum -
 | --- | --- |
 | shell 报缺变量 | 先设置 PILOT_NODE24，管理动作另须设置 AGENT_INFRA_KUBECONFIG。命令尚未启动 |
 | Node 检查失败或 env 启动失败 | 核绝对路径、执行权限和版本。路径不存在可报 127，不可执行可报 126，均未进入 CLI |
-| PILOT_INITIAL_TOOL_UNAVAILABLE | 核 kubectl 文件、链接、可执行性及版本命令。未通过工具校验不能推断 API 权限 |
+| PILOT_INITIAL_TOOL_UNAVAILABLE | 核 kubectl 文件、链接、可执行性及版本命令，专用位置另核账号、ACL 和发布摘要。不能据此推断 API 权限 |
 | PILOT_INITIAL_PERMISSION_DENIED | 所需权限自查明确不允许。逐件核实际身份、目标和授权 |
-| PILOT_INITIAL_UNCONFIRMED | 包括摘要不符、配置或目标不符、准入失败和无法判明的 API 错误。不能归为缺权 |
+| PILOT_INITIAL_UNCONFIRMED | 包括共享工具摘要不符、配置或目标不符、准入失败和无法判明的 API 错误。不能归为缺权 |
 | PILOT_INITIAL_RESULT_UNKNOWN | 意图落盘后异常，仅按原号查账，不重发 |
+
+### 新版管理端的专用位置
+
+两个共享位置已占用时，原发布岗可在本人主目录内预置受审的官方客户端。仅适用于原生 Darwin arm64 进程和
+新版计划的四个管理动作。不替换 Homebrew 或 Docker 链接，不需要全局安装。程序不下载、不安装、不自动搜索或回落。
+在核准 Node 24 后，可用以下命令算出唯一候选。把输出的完整绝对路径写入原计划 manager.binary，不写波浪号或变量。
+
+```sh
+/usr/bin/env -i "${PILOT_NODE24:?}" -e '
+  const { uid, homedir } = require("node:os").userInfo()
+  if (!uid || uid !== process.getuid() || uid !== process.geteuid()) process.exit(1)
+  console.log(homedir + "/.local/state/agent-infra/tools/pilot-initial/kubectl-v1.36.1")'
+```
+
+- 使用系统账号主目录，不采信 HOME 或 PATH。真实和有效 UID 须相等且非 root。主目录以上各级由 root 持有，
+  从主目录到专用文件各级均须本人持有，路径逐级为物理目录，不允许软链接。文件须为本人可执行的普通文件，
+  硬链接数为 1，不带特殊权限位。建议专用目录和文件均为 0700。
+- 各级目录和文件均不得允许组或其他人写入。程序用系统 /bin/ls 核查 ACL，允许常见的保护性拒绝条目，
+  拒绝可写入、删除、替换或改权的授权和无法辨明的结果。条件不符即停，不为通过核验而修改系统权限。
+- 仅认可官方 `darwin/arm64` 的 `v1.36.1`、`clean`、提交 `756939600b9a7180fc2df6550a4585b638875e67`。
+  先核实文件与[官方 SHA-256](https://dl.k8s.io/release/v1.36.1/bin/darwin/arm64/kubectl.sha256)
+  `9092778abaef3079449da4cd70ded0e4be112480c93efcdeace3155968d1d133` 一致，再固定 manager.sha256。
+  程序在版本命令前核三者一致，每次调用前重核账号、路径、权限、文件身份和内容。换件或无法核实时停止，
+  已落意图只按原号查账，不重发。
+- 计划在离线准备前选定。不得通过换工具位置修订已有提案或续写旧批。pool、prepare 和三方验读对专用位置只核计划结构，
+  不按各自账号查找管理端文件，控制客户端仍使用原位置和独立摘要。
 
 ### 共用池和专用执行分别核销
 
@@ -276,3 +302,7 @@ API Server、etcd、OpenSSL 和合成身份。测试映射受控挂载和工具�
   PILOT_NATIVE_VERIFY=1 KUBEBUILDER_ASSETS="$kube_assets" PILOT_TEST_KUBECTL="$binary" \
   "${PILOT_NODE24:?}" --test tests/ack-pilot-initial-admission.test.mjs
 ```
+
+专用位置回归在 macOS 非 root 隔离环境中将 `PILOT_TEST_ARM64_KUBECTL` 指向已核验的上述官方发行文件，
+用清环境运行 `tests/ack-pilot-initial.test.mjs`。测试在独立临时目录使用真实文件和 ACL，模拟系统账号、
+沙箱以上的系统目录归属、架构、版本返回和 API。该回归不执行 arm64 发行件，也不证明现场已经预置。

@@ -1,14 +1,74 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { arch, platform, userInfo } from "node:os";
+import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { pilotDigest, pilotJson, pilotNamespace } from "../pilot-version.ts";
 import { localSource } from "./pilot-registration.ts";
+import { privateKubectlPath, privateKubectlSuffix } from "./pilot-initial.ts";
 import type { Material } from "./pilot-initial-records.ts";
 
 export const toolFailure="PILOT_INITIAL_TOOL_UNAVAILABLE";
 export const denied="PILOT_INITIAL_PERMISSION_DENIED";
+
+// Official dl.k8s.io/release/v1.36.1/bin/darwin/arm64/kubectl.sha256
+const privateDigest="9092778abaef3079449da4cd70ded0e4be112480c93efcdeace3155968d1d133";
+
+// Darwin POSIX modes alone do not exclude grants to replace a child or edit
+// its ACL. Numeric principals keep names out of the ACL grammar.
+function checkAcls(paths:string[]) {
+	const result=spawnSync("/bin/ls",["-ldne",...paths],{
+		cwd:"/",env:{LC_ALL:"C"},encoding:"utf8",timeout:5000,stdio:["ignore","pipe","pipe"],
+	});
+	assert(result.status===0 && result.stderr==="" && result.stdout.endsWith("\n"));
+	let count=0;
+	let pending=false;
+	for(const line of result.stdout.slice(0,-1).split("\n")){
+		if(/^[d-][rwxstST-]{9}[+@ ]/u.test(line)){
+			assert(!pending);
+			pending=line[10]==="+";
+			count++;
+			continue;
+		}
+		const entry=/^\s*\d+: \S+ (?:inherited )?(deny|allow) ([a-z_,]+)$/u.exec(line);
+		assert(count && entry);
+		pending=false;
+		if(entry[1]==="allow")assert(entry[2]!.split(",").every(right=>
+			["read","list","search","execute","readattr","readextattr","readsecurity","synchronize"].includes(right)));
+	}
+	assert(!pending && count===paths.length);
+}
+
+function privateTool(file:string,sha256:string) {
+	assert(platform()==="darwin" && arch()==="arm64" && sha256===privateDigest);
+	const {uid,homedir}=userInfo();
+	assert(uid>0 && uid===process.getuid?.() && uid===process.geteuid?.() && file===homedir+privateKubectlSuffix);
+	const paths=[file];
+	for(let parent=dirname(file);;parent=dirname(parent)){
+		paths.unshift(parent);
+		if(parent==="/")break;
+	}
+	const identity=paths.map(path=>{
+		const stat=lstatSync(path);
+		assert(stat.uid===(path===homedir || path.startsWith(homedir+"/")?uid:0) && !(stat.mode&0o022));
+		if(path===file)assert(stat.isFile() && stat.nlink===1 && (stat.mode&0o7100)===0o100);
+		else assert(stat.isDirectory());
+		return [stat.dev,stat.ino,stat.mode];
+	});
+	assert(realpathSync(file)===file);
+	checkAcls(paths);
+	const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+	try {
+		const before=fstatSync(fd);
+		assert(isDeepStrictEqual(identity.at(-1),[before.dev,before.ino,before.mode]) && before.nlink===1 && before.uid===uid);
+		assert(pilotDigest(readFileSync(fd))===privateDigest);
+		const after=lstatSync(file);
+		assert(after.dev===before.dev && after.ino===before.ino && after.ctimeMs===before.ctimeMs && realpathSync(file)===file);
+		return {file,identity,ctime:before.ctimeMs};
+	} finally {closeSync(fd);}
+}
 
 // Only the management actions use the operator's existing static ACK login.
 // Validate the selected context before kubectl can load any plugin or file.
@@ -44,8 +104,10 @@ export function managerClient({plan,control,legacy}:Material) {
 			isDeepStrictEqual(auth,{"client-certificate-data":cert,"client-key-data":key})));
 
 	const {binary,sha256}=legacy?{binary:"/usr/local/bin/kubectl",sha256:control.kubectlSha256}:plan.manager;
+	const dedicated=!legacy && privateKubectlPath(binary);
 	function tool(){
 		try {
+			if(dedicated)return privateTool(binary,sha256);
 			const file=realpathSync(binary);
 			const stat=lstatSync(file);
 			const brew=binary==="/opt/homebrew/bin/kubectl";
@@ -55,9 +117,11 @@ export function managerClient({plan,control,legacy}:Material) {
 		} catch {throw new Error(toolFailure);}
 	}
 	const pinned=tool();
-	let digest;
-	try {digest=pilotDigest(readFileSync(pinned.file));} catch {throw new Error(toolFailure);}
-	assert(digest===sha256);
+	if(!dedicated){
+		let digest;
+		try {digest=pilotDigest(readFileSync(pinned.file));} catch {throw new Error(toolFailure);}
+		assert(digest===sha256);
+	}
 	const call=(args:string[],input?:string)=>{
 		assert(isDeepStrictEqual(tool(),pinned) && process.env.AGENT_INFRA_KUBECONFIG===path);
 		source.requireUnchanged();
@@ -72,8 +136,10 @@ export function managerClient({plan,control,legacy}:Material) {
 		}
 	};
 	try {
-		const version=pilotJson(call(["version","--client","-o","json"])).clientVersion.gitVersion;
-		assert(version==="v1.33.4" || version==="v1.36.1");
+		const version=pilotJson(call(["version","--client","-o","json"])).clientVersion;
+		if(dedicated)assert(version.gitVersion==="v1.36.1" && version.platform==="darwin/arm64" &&
+			version.gitTreeState==="clean" && version.gitCommit==="756939600b9a7180fc2df6550a4585b638875e67");
+		else assert(version.gitVersion==="v1.33.4" || version.gitVersion==="v1.36.1");
 	} catch {throw new Error(toolFailure);}
 	const get=(kind:string,name:string)=>pilotJson(call(["get",kind,name,"-o","json"]));
 	const identify=()=>{

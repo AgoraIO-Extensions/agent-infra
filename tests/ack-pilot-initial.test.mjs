@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
 	linkSync,
 	mkdirSync,
+	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
@@ -9,7 +10,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { attach, mount } from "./support/pilot-control-boundary.mjs";
@@ -2059,3 +2060,246 @@ test("pinned Homebrew client and embedded certificate config remain management-o
 	);
 	assertPrefix(f, []);
 });
+
+const privateRelease = process.env.PILOT_TEST_ARM64_KUBECTL;
+const privateSha =
+	"9092778abaef3079449da4cd70ded0e4be112480c93efcdeace3155968d1d133";
+const privateSuffix =
+	".local/state/agent-infra/tools/pilot-initial/kubectl-v1.36.1";
+function privatePlan(t) {
+	const f = setup(t);
+	const home = mkdtempSync(join(dirname(f.plan.directory), "private-account-"));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const binary = join(home, privateSuffix);
+	Object.assign(f.plan.manager, { binary, sha256: privateSha });
+	f.attested.planSha256 = digest(f.plan);
+	f.files();
+	return { f, home, binary };
+}
+
+test("shared readers accept only a canonical private plan without opening the manager's file", (t) => {
+	const { f, binary } = privatePlan(t);
+	for (const path of [
+		privateSuffix,
+		"/" + privateSuffix,
+		binary + "/",
+		binary + "-copy",
+		binary.replace("/.local/", "/../.local/"),
+		binary.replace("/tools/", "//tools/"),
+	]) {
+		mount("initial.json", {
+			...f.plan,
+			manager: { ...f.plan.manager, binary: path },
+		});
+		assert.throws(() => initialMaterial());
+	}
+	f.files();
+	const [item] = f.start();
+	assert.throws(
+		() => installInitial("create", slot(item)),
+		/PILOT_INITIAL_TOOL_UNAVAILABLE/,
+	);
+	assertPrefix(f, []);
+});
+
+if (privateRelease) {
+	const fs = (await import("node:fs")).default;
+	const os = (await import("node:os")).default;
+	const cp = (await import("node:child_process")).default;
+	const { syncBuiltinESMExports } = await import("node:module");
+	const { managerClient } = await import(
+		"../deploy/ack/runners/pilot-initial-manager.ts"
+	);
+	const bytes = readFileSync(privateRelease);
+	assert.equal(pilotDigest(bytes), privateSha);
+
+	function privateFixture(t) {
+		const { f, home, binary } = privatePlan(t);
+		const account = { uid: process.getuid(), homedir: home };
+		const host = {
+			arch: "arm64",
+			account,
+			executions: 0,
+			version: {
+				platform: "darwin/arm64",
+				gitVersion: "v1.36.1",
+				gitTreeState: "clean",
+				gitCommit: "756939600b9a7180fc2df6550a4585b638875e67",
+			},
+		};
+		// Model the account database, platform and trusted system ancestors
+		// above the sandbox. The home, directories, file, hashes and ACLs are real.
+		const stat = fs.lstatSync;
+		const exec = cp.execFileSync;
+		const mocks = [
+			t.mock.method(os, "arch", () => host.arch),
+			t.mock.method(os, "userInfo", () => host.account),
+			t.mock.method(fs, "lstatSync", (path, ...args) => {
+				const s = stat(path, ...args);
+				if (typeof path === "string" && home.startsWith(path + "/") && s) {
+					s.uid = 0;
+					s.mode &= ~0o022;
+				}
+				return s;
+			}),
+			t.mock.method(cp, "execFileSync", (tool, args, opts) => {
+				if (tool !== binary) return exec(tool, args, opts);
+				host.executions++;
+				if (args[5] === "version")
+					return JSON.stringify({ clientVersion: host.version });
+				return exec("/usr/local/bin/kubectl", args, opts);
+			}),
+		];
+		syncBuiltinESMExports();
+		t.after(() => {
+			for (const mock of mocks) mock.mock.restore();
+			syncBuiltinESMExports();
+		});
+		const all = f.start();
+		mkdirSync(dirname(binary), { recursive: true, mode: 0o700 });
+		const put = () => writeFileSync(binary, bytes, { mode: 0o700, flag: "wx" });
+		put();
+		process.env.PATH = f.plan.directory;
+		return { f, host, account, binary, all, put };
+	}
+
+	test("private release checks the real filesystem and exact official build before login", (t) => {
+		const { f, host, account, binary, put } = privateFixture(t);
+		const open = () => managerClient(initialMaterial());
+		const reject = () => assert.throws(open, /PILOT_INITIAL_TOOL_UNAVAILABLE/);
+		host.arch = "x64";
+		reject();
+		host.arch = "arm64";
+		host.account = { ...account, uid: 0 };
+		reject();
+		host.account = { ...account, uid: account.uid + 1 };
+		reject();
+		host.account = { ...account, homedir: process.env.HOME };
+		reject();
+		host.account = account;
+		const euid = t.mock.method(process, "geteuid", () => account.uid + 1);
+		reject();
+		euid.mock.restore();
+		const parent = dirname(binary);
+		const ancestor = dirname(parent);
+		for (const [path, mode] of [
+			[ancestor, 0o722],
+			[binary, 0o600],
+			[binary, 0o722],
+		]) {
+			fs.chmodSync(path, mode);
+			reject();
+			fs.chmodSync(path, 0o700);
+		}
+		for (const path of [binary, parent]) {
+			fs.renameSync(path, path + ".original");
+			symlinkSync(path + ".original", path);
+			reject();
+			fs.unlinkSync(path);
+			fs.renameSync(path + ".original", path);
+		}
+		linkSync(binary, binary + ".other");
+		reject();
+		fs.unlinkSync(binary + ".other");
+		const acl = (path, rule) =>
+			cp.execFileSync("/bin/chmod", ["+a", rule, path], { stdio: "pipe" });
+		const clear = (path) =>
+			cp.execFileSync("/bin/chmod", ["-N", path], { stdio: "pipe" });
+		for (const [path, rule] of [
+			[ancestor, "everyone allow delete_child"],
+			[binary, "everyone allow write"],
+		]) {
+			acl(path, rule);
+			try {
+				reject();
+			} finally {
+				clear(path);
+			}
+		}
+		rmSync(binary);
+		writeFileSync(binary, "unapproved", { mode: 0o700 });
+		reject();
+		f.plan.manager.sha256 = pilotDigest("unapproved");
+		f.files();
+		reject();
+		f.plan.manager.sha256 = privateSha;
+		f.files();
+		rmSync(binary);
+		put();
+		assert.equal(host.executions, 0);
+		const version = host.version;
+		for (const patch of [
+			{ gitVersion: "v1.33.4" },
+			{ gitTreeState: "dirty" },
+			{ gitCommit: "other" },
+			{ platform: "darwin/amd64" },
+		]) {
+			host.version = { ...version, ...patch };
+			reject();
+		}
+		assert.equal(host.executions, 4);
+		host.version = version;
+		acl(parent, "everyone deny delete");
+		try {
+			open();
+		} finally {
+			clear(parent);
+		}
+		assert.equal(host.executions, 5);
+		assertPrefix(f, []);
+	});
+
+	test("private replacement before intent or at the last permission review never sends", (t) => {
+		const { f, binary, all, put } = privateFixture(t);
+		const create = () => installInitial("create", slot(all[0]));
+		const swap = () => {
+			rmSync(binary);
+			put();
+		};
+		f.log.race = swap;
+		assert.throws(create);
+		assert(!readdirSync(f.plan.directory).some((n) => n.endsWith(".intent")));
+		let replaced = false;
+		observe(f, (_, mode, _key, body) => {
+			if (
+				!replaced &&
+				mode === "--raw" &&
+				body.spec.resourceAttributes.verb === "get" &&
+				readdirSync(f.plan.directory).some((n) => n.endsWith(".intent"))
+			) {
+				replaced = true;
+				swap();
+			}
+		});
+		assert.throws(create, /RESULT_UNKNOWN/);
+		assert(replaced);
+		assert.throws(create, /RESULT_UNKNOWN/);
+		assert.throws(() => installInitial("reconcile"), /RESULT_UNKNOWN/);
+		assertPrefix(f, []);
+	});
+
+	test("private management covers all four actions without a tool on the verifying accounts", (t) => {
+		const { f, host, binary, all } = privateFixture(t);
+		assert.match(installInitial("inspect"), /NOT_INSTALLED/);
+		for (const item of all) {
+			assert.equal(
+				installInitial("create", slot(item)),
+				"PILOT_INITIAL_AWAITING_ORIGINAL",
+			);
+			f.pin(item);
+		}
+		for (const action of ["verify", "reconcile"])
+			assert.equal(installInitial(action), "PILOT_INITIAL_RECORDS_CONFIRMED");
+		assertPrefix(f, all);
+		rmSync(binary);
+		f.handOver();
+		for (const role of parties) {
+			host.account = {
+				uid: process.getuid() + 1,
+				homedir: join(f.plan.directory, role),
+			};
+			f.state.role = role;
+			initialControl("verify");
+		}
+	});
+}

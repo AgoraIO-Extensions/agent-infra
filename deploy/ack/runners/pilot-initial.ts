@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { lstatSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, normalize } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { readPilotAuthority } from "../pilot-authority.ts";
 import { checkPastExecutions } from "../pilot-history.ts";
@@ -19,6 +19,13 @@ import { session, sessionApi, sessionKey, sessionName } from "./pilot-session.ts
 const read = (name:string) => readPilotAuthority(name+".json",controlRoot);
 const hash = (value:unknown) => pilotDigest(JSON.stringify(value));
 
+// Shared plan readers must never resolve a path against their own account.
+export const privateKubectlSuffix="/.local/state/agent-infra/tools/pilot-initial/kubectl-v1.36.1";
+export function privateKubectlPath(path:string) {
+	return typeof path==="string" && isAbsolute(path) && normalize(path)===path && !/[\x00-\x1f\x7f]/u.test(path) &&
+		path.length>privateKubectlSuffix.length && path.endsWith(privateKubectlSuffix);
+}
+
 // These are three separately retained originals. Neither the bootstrap
 // proposal nor a copy made by the session being checked can supply a pin.
 export function initialMaterial(current=true) {
@@ -31,7 +38,8 @@ export function initialMaterial(current=true) {
 	if(!legacy){
 		assert(format===2 && Number.isSafeInteger(device) && Number.isSafeInteger(inode));
 		const {context,binary,sha256}=manager;
-		assert(typeof context==="string" && context && ["/opt/homebrew/bin/kubectl","/usr/local/bin/kubectl"].includes(binary) &&
+		assert(typeof context==="string" && context &&
+			(["/opt/homebrew/bin/kubectl","/usr/local/bin/kubectl"].includes(binary) || privateKubectlPath(binary)) &&
 			/^[a-f0-9]{64}$/u.test(sha256) && isDeepStrictEqual(manager,{context,binary,sha256}));
 	}
 	assert(uuid.test(change) && typeof runnerUid==="string" && runnerUid &&
