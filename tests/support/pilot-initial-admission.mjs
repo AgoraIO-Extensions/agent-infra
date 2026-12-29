@@ -11,27 +11,27 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { eventually, localApi } from "./ack-review-runners/local-api.mjs";
-import { mount } from "./support/pilot-control-boundary.mjs";
-import { fixture } from "./support/pilot-control-fixture.mjs";
+import { eventually, localApi } from "../ack-review-runners/local-api.mjs";
+import { mount } from "./pilot-control-boundary.mjs";
+import { fixture } from "./pilot-control-fixture.mjs";
 import {
 	change,
 	hash,
 	oldBoundary,
 	originFor,
-} from "./support/pilot-cutover-fixture.mjs";
+} from "./pilot-cutover-fixture.mjs";
 
 const { pilotDigest, pilotNamespace } = await import(
-	"../deploy/ack/pilot-version.ts"
+	"../../deploy/ack/pilot-version.ts"
 );
 const { initialControl, initialMaterial } = await import(
-	"../deploy/ack/runners/pilot-initial.ts"
+	"../../deploy/ack/runners/pilot-initial.ts"
 );
 const { installInitial } = await import(
-	"../deploy/ack/runners/pilot-initial-install.ts"
+	"../../deploy/ack/runners/pilot-initial-install.ts"
 );
 const { slot, namespace } = await import(
-	"../deploy/ack/runners/pilot-initial-records.ts"
+	"../../deploy/ack/runners/pilot-initial-records.ts"
 );
 
 const assets = process.env.KUBEBUILDER_ASSETS;
@@ -57,7 +57,7 @@ function ordered(original, observed) {
 const read = (file) => JSON.parse(readFileSync(file, "utf8"));
 function cli(args, exit = 0) {
 	const file = fileURLToPath(
-		new URL("./support/pilot-initial-cli.mjs", import.meta.url),
+		new URL("./pilot-initial-cli.mjs", import.meta.url),
 	);
 	const result = spawnSync(process.execPath, [file, ...args], {
 		env: {
@@ -316,7 +316,7 @@ test(
 		assert.throws(create, /plan.operator.groups/);
 		// A different cluster UID must fail at the namespace read itself.
 		const { managerClient } = await import(
-			"../deploy/ack/runners/pilot-initial-manager.ts"
+			"../../deploy/ack/runners/pilot-initial-manager.ts"
 		);
 		const wrong = { ...plan.control, clusterUid: "different" };
 		assert.throws(

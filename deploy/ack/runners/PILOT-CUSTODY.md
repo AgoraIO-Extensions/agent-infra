@@ -297,10 +297,14 @@ envtest 归档的官方 SHA-512，分别用 Kubernetes 1.33.0 配 kubectl v1.33.
 API Server、etcd、OpenSSL 和合成身份。测试映射受控挂载和工具位置，模拟缺席的策略状态控制器，
 不以其状态写入证明真实控制器完成类型检查。现场仍须独立确认。
 
+首装入口 `tests/ack-pilot-initial.test.mjs` 同时注册三项原生测试。未设置 PILOT_NATIVE_VERIFY 和
+PILOT_TEST_KUBECTL 时，这三项显式跳过。以下命令单独运行原生组；保留同一环境并将末尾文件换成
+`tests/ack-pilot-initial.test.mjs` 可连同首装回归一起运行。
+
 ```sh
 /usr/bin/env -i HOME="$isolated_home" TMPDIR="$isolated_tmp" PATH=/usr/local/bin:/usr/bin:/bin \
   PILOT_NATIVE_VERIFY=1 KUBEBUILDER_ASSETS="$kube_assets" PILOT_TEST_KUBECTL="$binary" \
-  "${PILOT_NODE24:?}" --test tests/ack-pilot-initial-admission.test.mjs
+  "${PILOT_NODE24:?}" --test tests/support/pilot-initial-admission.mjs
 ```
 
 专用位置回归在 macOS 非 root 隔离环境中将 `PILOT_TEST_ARM64_KUBECTL` 指向已核验的上述官方发行文件，

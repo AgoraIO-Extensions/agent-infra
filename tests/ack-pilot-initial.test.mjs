@@ -15,6 +15,7 @@ import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { attach, mount } from "./support/pilot-control-boundary.mjs";
 import { fixture } from "./support/pilot-control-fixture.mjs";
+import "./support/pilot-initial-admission.mjs";
 import {
 	privateScope,
 	fixture as tree,
