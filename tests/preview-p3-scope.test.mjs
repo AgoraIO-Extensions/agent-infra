@@ -30,6 +30,10 @@ import {
 	initialScope,
 } from "../deploy/ack/preview-initial-evidence.ts";
 import {
+	supplyApplyHistory,
+	supplyExecutorHistory,
+} from "../deploy/ack/preview-p3-history.ts";
+import {
 	checkProbeBudget,
 	currentP3Scope,
 	p3NamespaceUidSha256,
@@ -38,12 +42,14 @@ import {
 	readPublisherP3Scope,
 	readReviewedP3Scope,
 	reviewedP3Window,
+	reviewedPrepareClock,
 } from "../deploy/ack/preview-p3-scope.ts";
 import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
 import {
 	cluster,
 	virtualNode,
 } from "./support/networkpolicy-probe-cluster.mjs";
+import { historyFixture } from "./support/p3-executor-history.mjs";
 import {
 	liveCluster,
 	measureInitialPackage,
@@ -53,6 +59,7 @@ import { initialImage, initialStatus } from "./support/p3-initial-probe.mjs";
 import { p3Release } from "./support/p3-preview-release.mjs";
 import {
 	at,
+	firstSubmissionFixture,
 	fullSchedule,
 	interruptedFile,
 	measurementFile,
@@ -61,6 +68,7 @@ import {
 	mockMeasurementCheckout,
 	overlapFixture,
 	postInstallOriginFixture,
+	reservedMeasurement,
 	reviewedP3Fixture,
 	takeoverFixture,
 } from "./support/p3-reviewed-scope.mjs";
@@ -846,6 +854,11 @@ function protectedTree(t, f, local, lost, checkout) {
 		f.omitInterrupted ? undefined : f.interrupted?.bytes,
 	);
 	t.mock.method(fs, "readFileSync", (path, ...args) => {
+		if (
+			f.submission &&
+			path?.href === new URL("../" + f.submission.file, import.meta.url).href
+		)
+			return Buffer.from(f.submission.bytes);
 		if (f.draft && path === f.draft) f.draftReads++;
 		if (f.previous && path?.href === extra.href) return Buffer.from(f.bytes);
 		if (f.interrupted && path?.href === stopped.href)
@@ -1017,7 +1030,9 @@ function publisherBatch(t, lost, scope = reviewedP3Fixture) {
 	function selectReview(review) {
 		commands.clear();
 		Object.assign(f, review);
-		checkout = probeCheckout(t, f, "complete", execute);
+		checkout = f.submission
+			? historyFixture(fs.realpathSync(local.dir), f, { standalone: true }).run
+			: probeCheckout(t, f, "complete", execute);
 	}
 	return { x, f, local, env, previous, selectReview };
 }
@@ -1931,6 +1946,223 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 });
 
 const prepareRoom = 5 * 30_000 + 1;
+
+test("first delivery retains the measured grant and reserves only eight strict successors", () => {
+	const f = firstSubmissionFixture();
+	const { reservedAt, measuredMerge, blob } = f.submission;
+	const read = (action, time) =>
+		readReviewedP3Scope(f.get, f.executorSha, action, time);
+	const reserved = readReviewedP3Scope(
+		f.get,
+		measuredMerge,
+		"reserve",
+		reservedAt,
+	);
+	const grant = read("deploy", f.now);
+	assert.equal(grant.measurement.executorSha, measuredMerge);
+	assert.equal(grant.measurement.reviewId, reserved.reviewId);
+	assert.equal(grant.measurement.blob, reserved.blob);
+	assert.equal(grant.measurement.reservedAt, reservedAt);
+	assert.equal(grant.blob, blob);
+	assert.notEqual(grant.reviewId, reserved.reviewId);
+	assert.equal(grant.start, f.mergedAt);
+	assert.equal(grant.applyDeadline, at(41, 10));
+	assert.equal(grant.expiresAt - grant.deadline - grant.closeoutMs, 53100000);
+	assert.equal(grant.closeoutMs, 3600000);
+	assert.throws(() => read("deploy", f.mergedAt - 1), invalid);
+	for (const stage of [
+		"acquire",
+		"probe",
+		"retire-deny",
+		"retire-recovery",
+		"seal",
+		"configuration",
+		"materials",
+		"reserve",
+	])
+		assert.throws(() => read(stage, f.now), invalid);
+	for (const [stage, stop] of [
+		["deploy", at(26, 40)],
+		["precheck", at(26, 45)],
+		["prepare", at(26, 55)],
+		["publish", at(36, 55)],
+		["apply", at(39, 25)],
+		["pending", at(39, 35)],
+		["model", at(39, 50)],
+		["final", at(41, 10)],
+	]) {
+		assert.equal(read(stage, stop - 1).reviewId, grant.reviewId);
+		assert.throws(() => read(stage, stop), invalid, stage);
+	}
+});
+
+test("first delivery requires the exact public change, measured parent and unique successful Gate", () => {
+	for (const change of [
+		({ files }) => files.pop(),
+		({ files }) => files.push({ ...files[1], filename: "tests/extra.mjs" }),
+		({ files }) => (files[1].status = "added"),
+		({ files }) => (files[1].previous_filename = "scripts/other.mjs"),
+		({ files }) => (files[0].sha = "9".repeat(40)),
+		({ parents }) => (parents[0].sha = "9".repeat(40)),
+		({ parents }) => parents.push({ sha: "2".repeat(40) }),
+		(_, f) =>
+			f.responses
+				.get(
+					"commits?sha=" +
+						f.executorSha +
+						"&path=" +
+						f.submission.file +
+						"&per_page=2",
+				)[0]
+				.parents.push({ sha: "2".repeat(40) }),
+		(_, f) =>
+			(f.responses.get(
+				"commits?sha=" +
+					f.executorSha +
+					"&path=" +
+					measurementFile +
+					"&per_page=2",
+			)[0].commit.tree.sha = "2".repeat(40)),
+		({ commit }) => (commit.tree.sha = "9".repeat(40)),
+		(_, f) =>
+			f.responses
+				.get(
+					"commits?sha=" +
+						f.executorSha +
+						"&path=" +
+						f.submission.file +
+						"&per_page=2",
+				)
+				.push({}),
+		(_, f) =>
+			(f.responses.get(
+				"commits?sha=" +
+					f.executorSha +
+					"&path=" +
+					measurementFile +
+					"&per_page=2",
+			)[0].sha = f.executorSha),
+		(_, f) =>
+			(f.responses.get(
+				"contents/" + f.submission.file + "?ref=" + f.reviewedHead,
+			).content = "YQ=="),
+		(_, f) => (f.responses.get(probeRoutes(f)[1]).total_count = 2),
+		(_, f) =>
+			(f.responses.get(probeRoutes(f)[1]).check_runs[0].conclusion = "failure"),
+		(_, f) => (f.responses.get(probeRoutes(f)[0])[0].base.sha = "8".repeat(40)),
+	]) {
+		const f = firstSubmissionFixture();
+		change(f.responses.get("commits/" + f.reviewedHead), f);
+		assert.throws(
+			() => readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now),
+			invalid,
+			String(change),
+		);
+	}
+});
+
+test("first delivery Prepare advances only the recorded allocation and respects an earlier real limit", (t) => {
+	const f = firstSubmissionFixture();
+	const scope = readReviewedP3Scope(f.get, f.executorSha, "prepare", f.now);
+	protectedTree(t, f);
+	for (const [name, boundary] of [
+		["freeze", at(26, 55)],
+		["dispatch", at(27, 5)],
+		["freezeOutput", at(27, 34)],
+		["resolve", at(27, 40)],
+		["resolveOutput", at(32, 45)],
+	]) {
+		for (const earlier of [0, minute]) {
+			const clock = reviewedPrepareClock(
+				f.executorSha,
+				scope.configurationVersion,
+				scope.reviewId,
+				scope.applyDeadline - earlier,
+			);
+			t.mock.timers.setTime(boundary - earlier - 1);
+			clock[name]();
+			t.mock.timers.setTime(boundary - earlier);
+			assert.throws(() => clock[name](), invalid);
+			t.mock.timers.setTime(f.now);
+		}
+	}
+});
+
+for (const action of ["precheck", "publish", "apply"]) {
+	test(
+		"first delivery checks both reviewed trees without a historical PR ref in " +
+			action,
+		(t) => {
+			const dir = fs.realpathSync(
+				fs.mkdtempSync(join(tmpdir(), "p3-execution-")),
+			);
+			t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+			const f = firstSubmissionFixture();
+			const reference = readReviewedP3Scope(
+				f.get,
+				f.executorSha,
+				action,
+				f.now,
+			);
+			f.reads.length = 0;
+			const history = historyFixture(dir, f);
+			f.supplier = supplyApplyHistory;
+			protectedTree(t, f, undefined, undefined, history.run);
+			const left = action === "apply" ? 47 : 2;
+			// One short (including this first response) must fail before Git
+			// transfers a pack or reads any protected delivery.
+			f.quota = () => "200 core 60 " + (left - 1);
+			assert.throws(() => initialScope(f.executorSha, action), invalid);
+			assert.deepEqual(f.reads, probeRoutes(f).slice(0, 1));
+			assert.equal(history.calls.length, 0);
+			f.reads.length = 0;
+			f.quota = (route) =>
+				"200 core 60 " + (left - probeRoutes(f).indexOf(route));
+			const scope = initialScope(f.executorSha, action);
+			assert.deepEqual(scope, reference);
+			assert.deepEqual(f.reads, probeRoutes(f));
+			assert.equal(
+				history.calls.filter((c) => c.args.includes("fetch")).length,
+				1,
+			);
+			assert(
+				!history.calls.some((c) =>
+					c.args.includes("refs/pull/6181/head:refs/check/head"),
+				),
+			);
+			if (action !== "apply") return;
+			supplyExecutorHistory(
+				history.checkout,
+				f.executorSha,
+				f.reviewedHead,
+				scope.deadline,
+			);
+			const next = executorScope(f, "pending");
+			assert.equal(next.reviewId, scope.reviewId);
+			assert.deepEqual(next.measurement, scope.measurement);
+			assert.deepEqual(f.reads, [...probeRoutes(f), ...probeRoutes(f)]);
+			f.submission.bytes[0] ^= 1;
+			assert.throws(() => executorScope(f, "final"), invalid);
+		},
+	);
+}
+
+test("first delivery: archive supplier cannot start another budget at the 20 second boundary", (t) => {
+	const f = firstSubmissionFixture();
+	let elapsed = 0;
+	t.mock.method(performance, "now", () => elapsed);
+	f.supplier = (merge, head, pr, end, software) => {
+		assert.deepEqual(
+			[merge, head, pr, end, software],
+			[f.executorSha, f.reviewedHead, 6200, 20000, true],
+		);
+		elapsed = end;
+	};
+	protectedTree(t, f);
+	assert.throws(() => initialScope(f.executorSha, "apply"), invalid);
+	assert.equal(elapsed, 20000);
+	assert.deepEqual(f.reads, probeRoutes(f).slice(0, 1));
+});
 
 test("remaining schedule retains unallocated probe work after both policy switches", async (t) => {
 	const { f, local, env, previous } = publisherBatch(
@@ -3168,6 +3400,7 @@ test("6178 same create, two stopped groups and one full measurement through both
 	});
 	t.after(disconnect);
 	for (const fault of [
+		"first delivery after both original writes",
 		"unchanged",
 		"new dates",
 		"configuration lost",
@@ -3178,10 +3411,16 @@ test("6178 same create, two stopped groups and one full measurement through both
 		"material reply lost",
 	]) {
 		await t.test(fault, async (t) => {
+			const firstDelivery =
+				fault === "first delivery after both original writes";
 			const batch = publisherBatch(
 				t,
 				undefined,
-				fault === "unchanged" ? overlapFixture : takeoverFixture,
+				firstDelivery
+					? reservedMeasurement
+					: fault === "unchanged"
+						? overlapFixture
+						: takeoverFixture,
 			);
 			const { f, env, x, local } = batch;
 			const h = history(t, batch, fault);
@@ -3456,6 +3695,32 @@ test("6178 same create, two stopped groups and one full measurement through both
 				/PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE/,
 			);
 			io.verify();
+			let execution = scope;
+			if (firstDelivery) {
+				const submitted = firstSubmissionFixture({
+					execution: x.env.GITHUB_SHA,
+					namespaceUid: f.namespaceUid,
+					installationId: f.installationId,
+					clusterUid: f.clusterUid,
+					materialVersion: f.record.materialVersion,
+					configurationVersion: f.record.configurationVersion,
+				});
+				assert.deepEqual(submitted.bytes, f.bytes);
+				batch.selectReview(submitted);
+				t.mock.timers.setTime(f.now);
+				env.GITHUB_SHA = f.executorSha;
+				execution = readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
+				assert.equal(execution.measurement.reviewId, scope.reviewId);
+				assert.notEqual(execution.reviewId, scope.reviewId);
+				assert.throws(
+					() => currentP3Scope(f.executorSha, "materials"),
+					invalid,
+				);
+				assert.throws(
+					() => currentP3Scope(f.executorSha, "configuration"),
+					invalid,
+				);
+			}
 			env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
 			x.env.PREVIEW_SITE_PRECHECK = env.PREVIEW_SITE_PRECHECK;
 			x.env.GITHUB_RUN_ID = env.GITHUB_RUN_ID;
@@ -3488,7 +3753,7 @@ test("6178 same create, two stopped groups and one full measurement through both
 					received = v;
 				},
 			);
-			assert.equal(received.initialWindow.reviewId, scope.reviewId);
+			assert.equal(received.initialWindow.reviewId, execution.reviewId);
 			assert.equal(received.configuration, binding.packageSha256);
 			await writer(h, batch, io, lane, received.initialWindow);
 			io.verify();

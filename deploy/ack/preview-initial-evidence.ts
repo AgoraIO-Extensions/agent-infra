@@ -148,7 +148,9 @@ export function initialPackageWindow(value: PreviewConfigurationPackageV1, appli
 		assert(scope.executorSha === executorSha && scope.sourceSha === applicationSha, initialInvalid);
 		checkInitialPackage(value, scope);
 	}
-	const evidence = verifyInitialEvidence(value, applicationSha, executorSha);
+	// Keep the dispatch checkout for every live gate. Only the original
+	// measurement produced the network result in the sealed package.
+	const evidence = verifyInitialEvidence(value, applicationSha, scope?.measurement?.executorSha ?? executorSha);
 	const trial = scope?.action === "apply" && trialDigest(value);
 	const until = Date.parse(evidence.expiresAt);
 	const window = scope ? reviewedP3Window(scope, until) : initialWriteWindow(Math.min(p3Deadline, until));

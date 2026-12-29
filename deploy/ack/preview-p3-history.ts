@@ -39,7 +39,7 @@ function install(end: number, root: string, file: string, id: string, merge: str
 // bare repo so a reconstructed HEAD cannot suppress traversal of its parents.
 // Precheck, publish and Apply each locate the second ref from their own PR
 // response in their own archive. Only Apply also opens a second checkout.
-export function supplyApplyHistory(executorSha: string, reviewedHead: string, prNumber: number, end: number): void {
+export function supplyApplyHistory(executorSha: string, reviewedHead: string, prNumber: number, end: number, software = false): void {
 	source = undefined;
 	assert([executorSha, reviewedHead].every(id => /^[a-f0-9]{40}$/u.test(id)) &&
 		Number.isSafeInteger(prNumber) && prNumber > 0 && Number.isFinite(end) && end > performance.now(), invalid);
@@ -50,7 +50,10 @@ export function supplyApplyHistory(executorSha: string, reviewedHead: string, pr
 		git(end, empty, ["remote", "add", "origin", repository]);
 		git(end, empty, ["-c", "protocol.version=2", "-c", "http.followRedirects=false", "-c", "fetch.unpackLimit=1",
 			"fetch", "--quiet", "--no-auto-maintenance", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-			"--filter=tree:2", "--filter=blob:none", "origin", "refs/heads/main:refs/check/merge", `refs/pull/${prNumber}/head:refs/check/head`]);
+			// The combined change includes deploy/ack and scripts/dev-agents.
+			// Transfer their trees in this same pack, never blobs or an old PR ref.
+			software ? "--filter=tree:3" : "--filter=tree:2", "--filter=blob:none", "origin",
+			"refs/heads/main:refs/check/merge", `refs/pull/${prNumber}/head:refs/check/head`]);
 		assert(git(end, empty, ["rev-parse", "--is-shallow-repository", "refs/check/merge", "refs/check/head"]) ===
 			`false\n${executorSha}\n${reviewedHead}\n`, invalid);
 		// A server can silently ignore a filter. Never install a full clone or

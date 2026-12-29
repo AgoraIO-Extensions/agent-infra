@@ -453,7 +453,7 @@ function currentConfiguration(secret: Secret, reviewed?: ReviewedPackage) {
 // This key belongs to the installer's named source, never to the archive.
 // Neither the package nor the later dispatch can provide a create response.
 export const initialRegistryKey = "initial-registry.json";
-type InstallReview = Pick<P3Scope, "reviewId" | "executorSha" | "creation">;
+type InstallReview = Pick<P3Scope, "reviewId" | "executorSha" | "creation" | "measurement">;
 type Origin = { reviewId: string; executorSha: string; previousVersion: string; operation: string; receipt: string; supplied: string };
 type SourceIdentity = { uid: string; resourceVersion: string };
 const invalidOrigin = "PREVIEW_INITIAL_REGISTRY_INVALID";
@@ -483,7 +483,7 @@ export function initialRegistryOrigin(value: PreviewConfigurationPackageV1, uid:
 		const evidence = JSON.parse(base64(value.files[initialEvidenceFile]).toString("utf8")).namespace.initialNetwork;
 		assert(uuid.test(uid) && uuid.test(previousVersion) && previousVersion !== value.version && value.namespaceUid &&
 			reviewed.executorSha !== executorSha && reviewed.reviewId !== reviewId &&
-			evidence.executorSha === reviewed.executorSha && evidence.applicationSha === p3Application &&
+			evidence.executorSha === (reviewed.measurement?.executorSha ?? reviewed.executorSha) && evidence.applicationSha === p3Application &&
 			evidence.inputsSha256 === initialInputsSha256(value), invalidOrigin);
 	}
 	return origin;

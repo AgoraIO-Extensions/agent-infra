@@ -13,6 +13,38 @@ const api = `https://api.github.com/repos/${repository}`;
 const path = ".github/p3-remaining-6045.json";
 export const interruptedPath = ".github/p3-measurement-6045.json";
 export const measurementPath = ".github/p3-next-measurement-6045.json";
+export const firstSubmitPath = ".github/p3-first-submit-6045.json";
+// Historical #6181. A hosted checkout has its squash in the main chain;
+// it need not have the (different) original PR commit. This tree, PR and
+// Gate identify the sealed measurement, never a new dispatch.
+const measured = Object.freeze({
+	pr: 6181, base: "d9398cdebe9604dd261b4523387702c3802538e9",
+	reviewedHead: "f1fcbb61aae8f1501b0be1d455b3d65b2935df82",
+	merge: "0a905be3136871a78e735b236cd98471e159cca1",
+	tree: "2f9126a31da9f0e6c9416b6d3e33a98b91091d52",
+	gateId: 162067441387, completedAt: Date.parse("2026-12-28T22:00:31Z"), mergedAt: Date.parse("2026-12-28T22:06:41Z"),
+});
+const reservation = Object.freeze({ purpose: "6045-p3-first-submit", measurement: measured.merge,
+	reservedAt: 1798500626183, evidence: 8167967873 });
+const authorization = Buffer.from(JSON.stringify(reservation, null, 2) + "\n");
+// Only this delivery may change software alongside the single addition.
+// Exact paths and change types on both sides, no glob for tests or docs.
+const submitFiles = [
+	firstSubmitPath,
+	"deploy/ack/preview-configuration-package.ts",
+	"deploy/ack/preview-deployment-inputs.ts",
+	"deploy/ack/preview-initial-evidence.ts",
+	"deploy/ack/preview-p3-history.ts",
+	"deploy/ack/preview-p3-post-install.ts",
+	"deploy/ack/preview-p3-scope.ts",
+	"scripts/dev-agents/p3-caller.mjs",
+	"scripts/dev-agents/p3-release.mjs",
+	"tests/dev-agents-p3-release.test.mjs",
+	"tests/preview-p3-scope.test.mjs",
+	"tests/support/p3-executor-history.mjs",
+	"tests/support/p3-reviewed-consumer.mjs",
+	"tests/support/p3-reviewed-scope.mjs",
+];
 // Immutable public history. Neither stopped executor can authorize a step;
 // only the first one is the origin of the registered acquisition.
 const creation = Object.freeze({
@@ -46,7 +78,7 @@ const actions = [
 ] as const;
 export type P3Action = typeof actions[number];
 type Get = (path: string) => any;
-type Addition = { blob: string; bytes: Buffer; previous?: Buffer; interrupted?: Buffer };
+type Addition = { blob: string; bytes: Buffer; previous?: Buffer; interrupted?: Buffer; firstSubmit?: string };
 type VerifyLocal = (base: unknown, head: string, pr: number, mergedAt: number) => Addition;
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
 const commit = (value: unknown) => typeof value === "string" && /^[a-f0-9]{40}$/u.test(value);
@@ -116,6 +148,7 @@ function localAddition({ git, text, history }: ReturnType<typeof localRoot>, mer
 		text("cat-file", "-t", originalMerge + ":" + originalPath) === "blob\n");
 	const blob = gitBlob(bytes);
 	const prior = file === measurementPath ? historicalFiles() : undefined;
+	const first = prior && parent === measured.merge;
 	if (prior) {
 		for (const [origin, name, contents] of [
 			[creation, path, prior.previous], [interruption, interruptedPath, prior.interrupted],
@@ -125,12 +158,30 @@ function localAddition({ git, text, history }: ReturnType<typeof localRoot>, mer
 				git("cat-file", "blob", origin.merge + ":" + name).equals(contents));
 		}
 	}
+	if (first) {
+		assert(text("rev-parse", measured.merge + "^@", measured.merge + "^{tree}") === measured.base + "\n" + measured.tree + "\n" &&
+			git("cat-file", "blob", measured.merge + ":" + measurementPath).equals(bytes) &&
+			git("cat-file", "blob", merge + ":" + firstSubmitPath).equals(authorization));
+	}
 	const singleAddition = (head: string) => {
 		assert(text("cat-file", "-t", head) === "commit\n");
-		assert(history(head, file) === head && history(head, originalPath) === originalMerge);
+		assert(history(head, file) === (first ? measured.merge : head) && history(head, originalPath) === originalMerge);
 		if (prior) assert(history(head, path) === creation.merge && history(head, interruptedPath) === interruption.merge &&
 			text("rev-parse", head + "^@") === parent + "\n" && text("ls-tree", "-z", head, "--", path, interruptedPath) ===
 			text("ls-tree", "-z", interruption.merge, "--", path, interruptedPath));
+		if (first) {
+			assert(history(head, firstSubmitPath) === head &&
+				text("rev-parse", head + "^{tree}") === text("rev-parse", merge + "^{tree}"));
+			const raw = text("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
+				"--ignore-submodules=none", "--raw", "--no-abbrev", "-z", parent, head, "--").split("\0");
+			assert(raw.pop() === "" && raw.length === submitFiles.length * 2);
+			for (const [i, name] of submitFiles.entries()) {
+				assert(raw[2 * i + 1] === name && (name === firstSubmitPath
+					? raw[2 * i] === ":000000 100644 " + "0".repeat(40) + " " + gitBlob(authorization) + " A"
+					: /^:100644 100644 [a-f0-9]{40} [a-f0-9]{40} M$/u.test(raw[2 * i]!)));
+			}
+			return;
+		}
 		assert(text("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
 			"--ignore-submodules=none", "--raw", "--no-abbrev", "-z", parent, head, "--") ===
 			`:000000 100644 ${"0".repeat(40)} ${blob} A\0${file}\0`);
@@ -143,7 +194,7 @@ function localAddition({ git, text, history }: ReturnType<typeof localRoot>, mer
 		assert(base === parent);
 		singleAddition(head);
 		assert(text("merge-base", "--all", head, merge) === parent + "\n");
-		return { blob, bytes, ...prior };
+		return { blob, bytes, ...prior, ...(first && { firstSubmit: gitBlob(authorization) }) };
 	};
 }
 
@@ -212,6 +263,33 @@ function publicMeasurement(get: Get, merge: string, base: string, head: string):
 		previous: publicContent(get, path, creation.merge), interrupted: publicContent(get, interruptedPath, interruption.merge) };
 }
 
+// Restore the measured origin from the original tree. The new review must
+// have the exact same parent and tree on both sides of the squash, and
+// the addition must occur exactly once in the history of this execution.
+function publicSubmission(get: Get, merge: string, head: string): Addition {
+	const history = (file: string) => only(get(`commits?sha=${merge}&path=${file}&per_page=2`));
+	const stopped = history(interruptedPath);
+	const original = history(measurementPath);
+	assert(stopped.sha === interruption.merge && only(stopped.parents).sha === interruption.base &&
+		original.sha === measured.merge && only(original.parents).sha === measured.base && original.commit.tree.sha === measured.tree);
+	const addition = history(firstSubmitPath);
+	const reviewed = get(`commits/${head}`);
+	assert(head !== merge && addition.sha === merge && reviewed.sha === head &&
+		only(addition.parents).sha === measured.merge && only(reviewed.parents).sha === measured.merge &&
+		commit(reviewed.commit.tree.sha) && reviewed.commit.tree.sha === addition.commit.tree.sha &&
+		Array.isArray(reviewed.files) && reviewed.files.length === submitFiles.length);
+	for (const name of submitFiles) {
+		const file = only(reviewed.files.filter((entry: any) => entry.filename === name));
+		assert(commit(file.sha) && !Object.hasOwn(file, "previous_filename") && (name === firstSubmitPath
+			? file.status === "added" && file.sha === gitBlob(authorization)
+			: file.status === "modified"));
+	}
+	assert(publicContent(get, firstSubmitPath, head).equals(authorization));
+	const bytes = publicContent(get, measurementPath, measured.merge);
+	return { bytes, blob: gitBlob(bytes), firstSubmit: gitBlob(authorization),
+		previous: publicContent(get, path, creation.merge), interrupted: publicContent(get, interruptedPath, interruption.merge) };
+}
+
 function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
 	const pr = only(get(`commits/${merge}/pulls?per_page=2`));
 	const reviewedHead: string = pr.head.sha;
@@ -239,16 +317,24 @@ function reviewedAddition(get: Get, executorSha: string, action: P3Action, verif
 	// Intake retains the original public histories and file reads even
 	// when the publisher also has the full local object store.
 	const publicProof = !verifyLocal || action === "acquire";
-	let measured = false;
+	let isMeasurement = false;
 	if (publicProof) {
 		const history = (file: string) => only(get(`commits?sha=${executorSha}&path=${file}&per_page=2`)).sha;
 		const prior = history(path);
-		measured = prior !== merge;
-		assert((!measured || (prior === creation.merge && action !== "acquire")) && history(originalPath) === originalMerge);
+		isMeasurement = prior !== merge;
+		assert((!isMeasurement || (prior === creation.merge && action !== "acquire")) && history(originalPath) === originalMerge);
 	}
 	const { pr, reviewedHead, mergedAt, local, gate, completedAt } = checkedReview(get, merge, verifyLocal);
-	const { blob, bytes, previous, interrupted }: Addition = !publicProof ? local! : measured
-		? publicMeasurement(get, merge, pr.base.sha, reviewedHead) : publicFiles(get, pr.number, reviewedHead, executorSha);
+	const first = pr.base.sha === measured.merge;
+	const addition: Addition = !publicProof ? local! : first
+		? publicSubmission(get, merge, reviewedHead) : isMeasurement
+			? publicMeasurement(get, merge, pr.base.sha, reviewedHead) : publicFiles(get, pr.number, reviewedHead, executorSha);
+	const { blob, bytes, previous, interrupted, firstSubmit } = addition;
+	assert(!!firstSubmit === first);
+	if (first) assert((!publicProof || isMeasurement) && previous && interrupted && actions.indexOf(action) >= actions.indexOf("deploy") &&
+		mergedAt >= reservation.reservedAt && completedAt >= reservation.reservedAt &&
+		pr.number > measured.pr && gate.id !== measured.gateId &&
+		![merge, reviewedHead].some(id => id === measured.merge || id === measured.reviewedHead));
 	if (local && publicProof) assert(local.blob === blob && local.bytes.equals(bytes));
 	if (previous) {
 		assert(interrupted && pr.number !== 6175 && completedAt >= interruption.mergedAt);
@@ -262,9 +348,9 @@ function reviewedAddition(get: Get, executorSha: string, action: P3Action, verif
 	}
 	// Public provenance only. Each executor instance must verify its own
 	// original before comparing this identifier across the existing handoff.
-	const reviewId = digest([repository, previous ? measurementPath : path, String(pr.number), reviewedHead, String(gate.id),
-		String(completedAt), merge, String(mergedAt), blob]);
-	return { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous, interrupted };
+	const reviewId = digest([repository, firstSubmit ? firstSubmitPath : previous ? measurementPath : path,
+		String(pr.number), reviewedHead, String(gate.id), String(completedAt), merge, String(mergedAt), firstSubmit ?? blob]);
+	return { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous, interrupted, firstSubmit, prNumber: pr.number as number };
 }
 
 // The local submitter supplies its original synchronous repository GET and
@@ -303,7 +389,7 @@ function remaining(bytes: Buffer) {
 	return expected;
 }
 
-function retiredReview(anchor: typeof creation | typeof interruption, file: string, contents: Buffer) {
+function retiredReview(anchor: typeof creation | typeof interruption | typeof measured, file: string, contents: Buffer) {
 	const blob = gitBlob(contents);
 	const reviewId = digest([repository, file, String(anchor.pr), anchor.reviewedHead, String(anchor.gateId),
 		String(anchor.completedAt), anchor.merge, String(anchor.mergedAt), blob]);
@@ -370,9 +456,19 @@ function readScope(get: Get, executorSha: string, action: P3Action, now: number,
 	try {
 		const first = actions.indexOf(action);
 		assert(first >= 0 && positive(now));
-		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous, interrupted } = reviewedAddition(get, executorSha, action, verifyLocal);
-		const { terms, beforeFinal } = scopeTerms(bytes, first, mergedAt, previous, interrupted);
-		const scope = Object.freeze({ action, merge, blob, reviewedHead, reviewId, executorSha, sourceSha: p3Application, ...terms });
+		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous, interrupted, firstSubmit, prNumber } =
+			reviewedAddition(get, executorSha, action, verifyLocal);
+		const { terms, beforeFinal } = scopeTerms(bytes, first, firstSubmit ? measured.mergedAt : mergedAt, previous, interrupted);
+		const measurement = firstSubmit ? Object.freeze({ ...retiredReview(measured, measurementPath, bytes),
+			reservedAt: reservation.reservedAt, start: terms.start }) : undefined;
+		if (measurement) {
+			assert(terms.start <= reservation.reservedAt && first >= actions.indexOf("deploy") && terms.interruption);
+			const initial = scopeTerms(bytes, actions.indexOf("reserve"), measured.mergedAt, previous, interrupted);
+			checkSchedule(initial.terms, initial.beforeFinal, reservation.reservedAt);
+		}
+		const scope = Object.freeze({ action, merge, blob: firstSubmit ?? blob, reviewedHead, reviewId, executorSha,
+			sourceSha: p3Application, ...terms, start: Math.max(terms.start, mergedAt),
+			...(measurement && { measurement, submissionPr: prNumber }) });
 		if (continuation) assert(action === continuation);
 		else checkSchedule(scope, beforeFinal, now);
 		return { scope, beforeFinal, bytes };
@@ -382,7 +478,9 @@ function readScope(get: Get, executorSha: string, action: P3Action, now: number,
 // Bind even shallow hosted checkouts to the exact old blob authenticated
 // at the fixed creation merge, in addition to the current reviewed file.
 function verifyCheckout(addition: ReturnType<typeof checkoutAddition>, scope: P3Scope) {
-	assert(gitBlob(addition.bytes) === scope.blob &&
+	if (scope.measurement) assert(readFileSync(localFile(firstSubmitPath)).equals(authorization) &&
+		gitBlob(authorization) === scope.blob);
+	assert(gitBlob(addition.bytes) === (scope.measurement?.blob ?? scope.blob) &&
 		(addition.previous ? gitBlob(addition.previous) === scope.creation?.blob &&
 				gitBlob(addition.interrupted) === scope.interruption?.blob : !scope.creation && !scope.interruption));
 }
@@ -426,14 +524,16 @@ function archiveAddition(executorSha: string, action: "precheck" | "publish" | "
 	const { file, bytes, previous, interrupted } = addition;
 	return (base, head, pr, mergedAt) => {
 		assert(commit(base) && base !== head && base !== executorSha && head !== executorSha);
-		const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), mergedAt, previous, interrupted);
+		const first = base === measured.merge;
+		const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), first ? measured.mergedAt : mergedAt, previous, interrupted);
+		assert(start >= mergedAt);
 		checkSchedule(terms, beforeFinal, start);
 		checkSchedule(terms, beforeFinal, Date.now());
 		assert(performance.now() < end);
 		const { supplyApplyHistory } = createRequire(import.meta.url)("./preview-p3-history.ts");
 		assert(typeof supplyApplyHistory === "function" && !isAsyncFunction(supplyApplyHistory) && performance.now() < end);
 		checkSchedule(terms, beforeFinal, Date.now());
-		assert(supplyApplyHistory(executorSha, head, pr, end) === undefined && performance.now() < end);
+		assert(supplyApplyHistory(executorSha, head, pr, end, first) === undefined && performance.now() < end);
 		checkSchedule(terms, beforeFinal, Date.now());
 		return localAddition(localRoot(executorSha, end, true), executorSha, bytes, file)(base, head);
 	};

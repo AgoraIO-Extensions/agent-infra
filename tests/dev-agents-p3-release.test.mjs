@@ -65,11 +65,14 @@ import {
 import { historyFixture } from "./support/p3-executor-history.mjs";
 import { approvedBytes, p3Release } from "./support/p3-preview-release.mjs";
 import {
+	at,
+	firstSubmissionFixture,
 	interruptedFile,
 	measurementFile,
 	measurementFixture,
 	mockMeasurementCheckout,
 	postInstallOriginFixture,
+	reservedMeasurement,
 	reviewedP3Fixture,
 } from "./support/p3-reviewed-scope.mjs";
 
@@ -1805,6 +1808,7 @@ function nativeCaller(t, f = setup(t)) {
 		)
 			return original.exec(program, args, options);
 		state.requests.push({ program, args, timeout: options.timeout });
+		state.observe?.(state.requests.at(-1));
 		if (program === "/Applications/Orca.app/Contents/Resources/bin/orca") {
 			assert.deepEqual(args.slice(-3), ["--environment", "local", "--json"]);
 			state.onOrca?.(args);
@@ -3230,6 +3234,656 @@ function remainingInstall(t, change, now, fixture = reviewedP3Fixture) {
 	};
 }
 
+// First create the reservation with the old hook. Preserve its six originals,
+// the reservation and the unfilled exclusive claim throughout the handoff.
+// Only the synthetic filesystem clock for that inode is translated.
+async function stoppedInstall(t, execution) {
+	const f = remainingInstall(t, undefined, undefined, reservedMeasurement);
+	const { dir, state, sources, facts, originals } = f;
+	assert.equal(await f.reserve(), null);
+	const old = f.review;
+	const path = join(dir, "submit.deploy");
+	const anchorFile = dir + "-first-anchor.json";
+	const anchor = {
+		uid: "item-synthetic",
+		owner: "owner",
+		after: "e700",
+		version: 31,
+	};
+	writeFileSync(anchorFile, JSON.stringify(anchor) + "\n", {
+		flag: "wx",
+		mode: 0o600,
+	});
+	writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+	for (const name of ["deploy.intent", "submit.deploy"])
+		originals.set(name, readFileSync(join(dir, name)));
+	const stat = fs.fstatSync;
+	const before = fs.lstatSync(path, { bigint: true });
+	const fixed = fs.lstatSync(anchorFile, { bigint: true });
+	const mock = t.mock.method(fs, "fstatSync", (fd, opts) => {
+		const file = stat(fd, opts);
+		if (
+			file.dev === fixed.dev &&
+			file.ino === fixed.ino &&
+			file.ctimeNs === fixed.ctimeNs
+		)
+			file.birthtimeMs = file.ctimeMs = file.mtimeMs = 1798500666324n;
+		if (
+			file.dev === before.dev &&
+			file.ino === before.ino &&
+			file.ctimeNs === before.ctimeNs
+		) {
+			file.birthtimeMs = 1798500666323n;
+			file.birthtimeNs = file.mtimeNs = 1798500666323247000n;
+		}
+		return file;
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		mock.mock.restore();
+		syncBuiltinESMExports();
+	});
+	await assert.rejects(f.submit());
+	assert.deepEqual(await f.reconcile("deploy"), {
+		stem: "deploy",
+		submission: "unconfirmed",
+	});
+	f.noNew();
+	const review = firstSubmissionFixture({
+		bindingSha256: old.record.bindingSha256,
+		namespaceUid,
+		execution,
+	});
+	const grant = {
+		...JSON.parse(review.submission.bytes),
+		executor: review.executorSha,
+		reviewedHead: review.reviewedHead,
+		softwareCommentId: 101,
+		permitCommentId: 102,
+		checkedAt: review.now - 1000,
+		until: at(26, 40),
+		release: {
+			exitCode: 1,
+			code: "P3_REQUEST_UNVERIFIED",
+			stopped: true,
+			preserved: true,
+			unsent: true,
+			exclusive: true,
+			pending: false,
+			unknown: false,
+			authorize: true,
+		},
+		installer: {
+			pairs: 30,
+			sealed: true,
+			configurationWritten: true,
+			materialSucceeded: true,
+			configurationCurrent: true,
+			materialCurrent: true,
+		},
+		supplier: { delivery: 28, retained: true, current: true },
+	};
+	const authority = {
+		item: {
+			number: 134,
+			uid: "item-synthetic",
+			version: 32,
+			status: "in_progress",
+			owner: { botId: "owner" },
+			assignee: { kind: "bot", botId: "owner" },
+			chat: { kind: "chat", id: creator },
+			links: [
+				{ kind: "dispatch", ref: "ctx_123", latest: "completed" },
+				{ kind: "dispatch", ref: facts.dispatch.id, latest: null },
+				{ kind: "url", ref: "https://github.com/" + repo + "/issues/6182" },
+			],
+			lastEventId: "e701",
+			updatedAt: review.now - 500,
+		},
+		events: [
+			{
+				id: "e701",
+				at: review.now - 500,
+				kind: "commented",
+				actor: { kind: "bot", botId: "owner", chatId: creator },
+				data: { text: JSON.stringify(grant) },
+			},
+		],
+	};
+	const comments = [];
+	for (const [id, role] of [
+		[101, "Software"],
+		[102, "First-Submit"],
+	]) {
+		const stamp = new Date(review.mergedAt - 3000)
+			.toISOString()
+			.replace(".000Z", "Z");
+		const comment = {
+			id,
+			user: { id: 9, type: "User" },
+			issue_url: "https://api.github.com/repos/" + repo + "/issues/6200",
+			html_url: "https://github.com/" + repo + "/pull/6200#issuecomment-" + id,
+			body: "Synthetic\nP3-" + role + ": PASS " + review.reviewedHead,
+			created_at: stamp,
+			updated_at: stamp,
+		};
+		review.responses.set("issues/comments/" + id, comment);
+		comments.push(comment);
+	}
+	for (const [route, response] of review.responses)
+		old.responses.set(route, response);
+	review.responses = old.responses;
+	for (const [route, row] of [...f.files])
+		f.files.set(route.replace(old.executorSha, review.executorSha), row);
+	// The original checkout is still a historical root for reconciliation.
+	const permitRoute = "contents/" + permit + "?ref=" + old.executorSha;
+	old.responses.set(permitRoute, sources.github(f.prefix + permitRoute));
+	facts.now = review.now;
+	facts.branch = review.responses.get("branches/main");
+	facts.history = review.responses.get(
+		"commits?sha=" + review.executorSha + "&path=" + permit + "&per_page=2",
+	);
+	const native = sources.orca;
+	const handoffs = [];
+	sources.orca = (...args) => {
+		if (args[0] !== "bot") return native(...args);
+		handoffs.push(args);
+		assert.deepEqual(args, ["bot", "item", "show", "134", "--after", "e700"]);
+		state.beforeEvent?.(handoffs.length);
+		authority.events[0].data.text = JSON.stringify(grant);
+		return authority;
+	};
+	state.requests.length = 0;
+	return {
+		...f,
+		review,
+		old,
+		authority,
+		grant,
+		handoffs,
+		comments,
+		anchorFile,
+		first: join(dir, "first.deploy"),
+	};
+}
+
+test("first delivery: the original hook refuses a stopped claim and the new hook cannot spend it", async (t) => {
+	const f = await stoppedInstall(t);
+	assert.equal(await f.reserve(), null);
+	assert.equal(f.handoffs.length, 1);
+	f.noNew();
+	const result = await f.submit();
+	assert.deepEqual(result, { id: f.state.id, submission: "received" });
+	assert.equal(f.handoffs.length, 3);
+	assert.equal(f.state.posts.length, 1);
+	assert.equal(
+		f.state.posts[0].filter((x) => x === "inputs[browser_declaration]=" + bytes)
+			.length,
+		1,
+	);
+	assert.equal(Buffer.byteLength(bytes), 457);
+	const recorded = JSON.parse(readFileSync(f.first, "utf8"));
+	assert.equal(recorded.head, f.review.executorSha);
+	assert.equal(recorded.at, f.facts.now);
+	assert.equal(f.state.current.head_sha, recorded.head);
+	const verdict = JSON.parse(readFileSync(join(f.dir, "response.deploy")));
+	assert.equal(
+		verdict.submission,
+		createHash("sha256").update(readFileSync(f.first)).digest("hex"),
+	);
+	await assert.rejects(f.submit());
+	denied(await f.reserve());
+	assert.equal(f.state.posts.length, 1);
+	f.untouched();
+});
+
+test("first delivery: a working assignment, old failure or forwarded text cannot attest a current handoff", async (t) => {
+	const f = await stoppedInstall(t);
+	const { authority, grant, comments } = f;
+	const deny = async () => {
+		denied(await f.reserve());
+		await assert.rejects(f.submit());
+		f.noNew();
+	};
+	for (const change of [
+		(a) => (a.item.uid = "other"),
+		(a) => a.item.number++,
+		(a) => a.item.version++,
+		(a) => a.item.updatedAt++,
+		(a) => (a.item.status = "done"),
+		(a) => (a.item.chat.id = chat),
+		(a) => (a.item.assignee.kind = "user"),
+		(a) => (a.item.assignee.botId = "other"),
+		(a) => (a.item.owner.botId = "other"),
+		(a) => (a.item.lastEventId = "e702"),
+		(a) => (a.item.links[1].ref = "ctx_bbb"),
+		(a) => (a.item.links[1].latest = "completed"),
+		(a) => delete a.item.links[1].latest,
+		(a) => (a.item.links[0].latest = null),
+		(a) => a.item.links.pop(),
+		(a) => (a.events[0].actor.kind = "human"),
+		(a) => (a.events[0].actor.chatId = chat),
+		(a) => (a.events[0].actor.botId = "replacement"),
+		(a) => (a.events[0].kind = "edited"),
+		(a) => a.events.push(structuredClone(a.events[0])),
+		(a) => {
+			while (a.events.length < 50) a.events.push(structuredClone(a.events[0]));
+			a.nextCursor = "e750";
+			a.item.lastEventId = "e751";
+		},
+		(a) => (a.nextCursor = "e702"),
+		(a) => (a.nextCursor = null),
+	]) {
+		const previous = structuredClone(authority);
+		change(authority);
+		await deny();
+		delete authority.nextCursor;
+		Object.assign(authority, previous);
+	}
+	for (const change of [
+		(g) => (g.purpose = "other"),
+		(g) => (g.executor = g.measurement),
+		(g) => (g.measurement = g.executor),
+		(g) => g.reservedAt++,
+		(g) => g.evidence++,
+		(g) => (g.reviewedHead = g.executor),
+		(g) => (g.checkedAt = f.review.mergedAt - 1),
+		(g) => (g.checkedAt = f.facts.now),
+		(g) => (g.until = f.facts.now),
+		(g) => (g.until *= 1000),
+		(g) => (g.release.stopped = false),
+		(g) => (g.release.pending = true),
+		(g) => (g.release.unknown = true),
+		(g) => (g.release.unsent = false),
+		(g) => (g.release.authorize = false),
+		(g) => (g.release.preserved = false),
+		(g) => (g.release.exclusive = false),
+		(g) => (g.release.exitCode = 0),
+		(g) => (g.release.code = "UNCONFIRMED"),
+		(g) => (g.installer.pairs = 29),
+		(g) => (g.installer.sealed = false),
+		(g) => (g.installer.configurationWritten = false),
+		(g) => (g.installer.materialSucceeded = false),
+		(g) => (g.installer.materialCurrent = false),
+		(g) => (g.installer.configurationCurrent = false),
+		(g) => (g.supplier.delivery = 29),
+		(g) => (g.supplier.retained = false),
+		(g) => (g.supplier.current = false),
+		(g) => (g.permitCommentId = g.softwareCommentId),
+	]) {
+		const previous = structuredClone(grant);
+		change(grant);
+		await deny();
+		Object.assign(grant, previous);
+	}
+	for (const comment of comments) {
+		for (const change of [
+			(c) => (c.body += "\nOther"),
+			(c) => (c.body = c.body.replace("PASS", "BLOCK")),
+			(c) => (c.body = c.body.replace(grant.reviewedHead, grant.executor)),
+			(c) => (c.updated_at = new Date(f.facts.now).toISOString()),
+			(c) =>
+				(c.created_at = c.updated_at =
+					new Date(f.review.mergedAt).toISOString()),
+			(c) => c.user.id++,
+			(c) => (c.issue_url += "/other"),
+			(c) => (c.html_url += "/other"),
+			(c) => c.id++,
+		]) {
+			const original = structuredClone(comment);
+			change(comment);
+			await deny();
+			Object.assign(comment, original);
+		}
+	}
+});
+
+test("first delivery: changed facts after independent admission prevent even the new exclusive open", async (t) => {
+	for (const [name, change] of [
+		["later status", (f) => f.authority.item.version++],
+		[
+			"repeated grant",
+			(f) => {
+				f.authority.item.lastEventId = f.authority.events[0].id = "e702";
+				f.authority.item.version++;
+			},
+		],
+		[
+			"appended withdrawal",
+			(f) => f.authority.events.push({ kind: "commented" }),
+		],
+		["replaced event", (f) => f.grant.checkedAt--],
+		[
+			"replaced claim",
+			(f) => fs.chmodSync(join(f.dir, "submit.deploy"), 0o400),
+		],
+		[
+			"missing anchor",
+			(f) => fs.renameSync(f.anchorFile, f.anchorFile + ".absent"),
+		],
+		[
+			"orphan response",
+			(f) => writeFileSync(join(f.dir, "response.deploy"), "{}"),
+		],
+		[
+			"other claim",
+			(f) => {
+				// A concurrent owner exits after exclusive creation and before
+				// writing. Its descriptor is gone, but the claim is permanent.
+				const owner = childProcess.spawnSync(
+					process.execPath,
+					[
+						"-e",
+						'require("node:fs").openSync(process.argv[1],"wx",0o600)',
+						f.first,
+					],
+					{ env: {}, cwd: f.dir, timeout: 5000 },
+				);
+				f.state.otherExit = owner.status;
+			},
+		],
+		["earlier actual end", (f) => (f.facts.now = f.grant.until)],
+		["exact submit limit", (f) => (f.facts.now = at(26, 40))],
+	]) {
+		await t.test(name, async (t) => {
+			const f = await stoppedInstall(t);
+			if (name === "earlier actual end") f.grant.until = f.facts.now + 1000;
+			if (name === "exact submit limit") f.grant.until += 1000;
+			f.state.beforeEvent = (n) => {
+				if (n === 2) change(f);
+			};
+			await assert.rejects(f.submit());
+			assert.equal(f.handoffs.length, 2);
+			assert.equal(f.state.posts.length, 0);
+			assert.equal(existsSync(f.first), name === "other claim");
+			if (name === "other claim") {
+				assert.equal(f.state.otherExit, 0);
+				await assert.rejects(f.submit());
+				assert.equal(readFileSync(f.first).length, 0);
+				assert.equal(f.state.posts.length, 0);
+			}
+			f.untouched();
+		});
+	}
+});
+
+test("first delivery: only one of two issuers can enter POST and the exclusive record survives process exit", async (t) => {
+	const f = await stoppedInstall(t);
+	const results = await Promise.allSettled([f.submit(), f.submit()]);
+	assert.deepEqual(results.map((row) => row.status).sort(), [
+		"fulfilled",
+		"rejected",
+	]);
+	assert.equal(f.state.posts.length, 1);
+	const record = readFileSync(f.first);
+	const child = childProcess.spawnSync(
+		process.execPath,
+		[
+			"-e",
+			'try {require("node:fs").openSync(process.argv[1],"wx",0o600);process.exit(1)} catch(e){require("node:assert/strict").equal(e.code,"EEXIST")}',
+			f.first,
+		],
+		{ env: {}, cwd: f.dir, timeout: 5000 },
+	);
+	assert.equal(child.status, 0);
+	assert.deepEqual(readFileSync(f.first), record);
+	await assert.rejects(f.submit());
+	assert.equal(f.state.posts.length, 1);
+	f.untouched();
+});
+
+test("first delivery: original receipt determines the run even across a later withdrawal", async (t) => {
+	for (const removed of [
+		measurementFile,
+		".github/p3-first-submit-6045.json",
+	]) {
+		await t.test(removed, async (t) => {
+			const f = await stoppedInstall(t);
+			const { facts, state, review, prefix } = f;
+			const path = review.submission.file;
+			state.onSubmit = () => {
+				facts.branch = { name: "main", protected: true, commit: { sha: blob } };
+				state.additional = new Map([
+					[prefix + "branches/main", facts.branch],
+					[
+						prefix + "commits?sha=" + blob + "&path=" + path + "&per_page=2",
+						[
+							...(removed === path ? [{ sha: blob }] : []),
+							{ sha: review.executorSha },
+						],
+					],
+					[
+						prefix +
+							"commits?sha=" +
+							blob +
+							"&path=" +
+							measurementFile +
+							"&per_page=2",
+						[{ sha: blob }, { sha: review.submission.measuredMerge }],
+					],
+					[
+						prefix + "commits/" + blob,
+						{ sha: blob, files: [{ filename: removed, status: "removed" }] },
+					],
+				]);
+			};
+			const result = await f.submit();
+			if (removed === path) assert.equal(result.cancellation, "accepted");
+			else assert.equal(result.submission, "received");
+			assert.equal(state.posts.length, removed === path ? 2 : 1);
+			const current = await f.reconcile();
+			assert.equal(current.original, "in_progress");
+			await assert.rejects(f.cancel(state.id + 1));
+			f.revoke();
+			assert.equal((await f.cancel()).cancellation, "accepted");
+			f.finish("cancelled");
+			assert.equal((await f.reconcile()).original, "cancelled");
+			assert.equal(state.posts.length, 2);
+			assert.equal(
+				state.posts[1].at(-1),
+				prefix + "actions/runs/" + state.id + "/cancel",
+			);
+			f.untouched();
+		});
+	}
+});
+
+test("first delivery: a failed record or a lost answer permits reconciliation only", async (t) => {
+	for (const fault of ["write", "flush", "deadline after flush", "answer"]) {
+		await t.test(fault, async (t) => {
+			const f = await stoppedInstall(t);
+			if (fault === "answer") {
+				f.state.noReceipt = true;
+				assert.equal((await f.submit()).submission, "unconfirmed");
+			} else {
+				if (fault === "deadline after flush") f.grant.until = at(26, 40) + 1;
+				const method = fault === "write" ? "writeFileSync" : "fsyncSync";
+				const perform = fs[method];
+				const injected = t.mock.method(fs, method, (fd, ...args) => {
+					if (
+						typeof fd === "number" &&
+						existsSync(f.first) &&
+						fs.fstatSync(fd).ino === fs.lstatSync(f.first).ino
+					) {
+						if (fault !== "deadline after flush")
+							throw new Error("simulated local failure");
+						perform(fd, ...args);
+						f.facts.now = at(26, 40);
+						return;
+					}
+					return perform(fd, ...args);
+				});
+				syncBuiltinESMExports();
+				try {
+					await assert.rejects(f.submit());
+				} finally {
+					injected.mock.restore();
+					syncBuiltinESMExports();
+				}
+			}
+			const original = readFileSync(f.first);
+			assert.equal(original.length === 0, fault === "write");
+			assert(!existsSync(join(f.dir, "response.deploy")));
+			assert(!existsSync(join(f.dir, "deploy.run")));
+			assert.deepEqual(await f.reconcile("deploy"), {
+				stem: "deploy",
+				submission: "unconfirmed",
+			});
+			await assert.rejects(f.cancel());
+			await assert.rejects(f.submit());
+			denied(await f.reserve());
+			assert.deepEqual(readFileSync(f.first), original);
+			assert.equal(f.state.posts.length, fault === "answer" ? 1 : 0);
+			f.untouched();
+		});
+	}
+});
+
+test("first delivery: monotonic admission has one 55s budget, no external read after the claim and bounded individual reads", async (t) => {
+	const f = await stoppedInstall(t);
+	let elapsed = 0;
+	let stage;
+	t.mock.method(performance, "now", () => elapsed);
+	const observe = ({ program, args, timeout }) => {
+		if (args.includes("POST")) {
+			assert(existsSync(f.first));
+			stage.atPost = elapsed;
+			return;
+		}
+		if (stage.atPost !== undefined) return;
+		assert(!existsSync(f.first));
+		assert(timeout > 0 && timeout <= 5000);
+		if (program.endsWith("/orca")) {
+			stage.local++;
+			elapsed += 100;
+		} else {
+			stage.github++;
+			elapsed += 892;
+		}
+	};
+	f.state.observe = observe;
+	for (const phase of ["hook", "cli"]) {
+		elapsed = 0;
+		stage = { github: 0, local: 0 };
+		const result = await (phase === "hook" ? f.reserve() : f.submit());
+		t.diagnostic(phase + " " + JSON.stringify({ ...stage, elapsed }));
+		assert.equal(stage.local, phase === "hook" ? 17 : 18);
+		assert.equal(stage.github, 56);
+		assert.equal(elapsed, stage.local * 100 + stage.github * 892);
+		if (phase === "hook") assert.equal(result, null);
+		else {
+			assert.equal(result.submission, "received");
+			assert.equal(stage.atPost, elapsed);
+		}
+		assert(elapsed < 55000);
+	}
+	assert.equal(f.state.posts.length, 1);
+	f.untouched();
+});
+
+test("first delivery: single-read timeout and cumulative expiry stop before the exclusive open", async (t) => {
+	for (const fault of ["one read", "total", "submillisecond"]) {
+		await t.test(fault, async (t) => {
+			const f = await stoppedInstall(t);
+			let elapsed = 0;
+			t.mock.method(performance, "now", () => elapsed);
+			f.state.observe = ({ timeout }) => {
+				if (fault === "one read") {
+					assert.equal(timeout, 5000);
+					throw new Error("simulated timeout");
+				}
+				assert(timeout <= 5000 && timeout > 0);
+				if (fault === "total") elapsed += 1000;
+			};
+			if (fault === "submillisecond")
+				f.state.beforeEvent = (n) => {
+					if (n === 2) elapsed = 54999.25;
+				};
+			await assert.rejects(f.submit());
+			if (fault === "total") assert.equal(elapsed, 55000);
+			if (fault === "submillisecond") assert.equal(f.handoffs.length, 2);
+			f.noNew();
+		});
+	}
+});
+
+test("first delivery: a missing or changed last page, new work or an assignment revocation never spends the claim", async (t) => {
+	const f = await stoppedInstall(t);
+	const { facts, sources, state } = f;
+	const read = sources.github;
+	const rows = Array.from({ length: 100 }, (_, i) => ({
+		id: i + 1,
+		display_title: "deploy-preview | p2 | deploy",
+	}));
+	let defect;
+	const pages = [];
+	sources.github = (route) => {
+		if (!route.includes("&created=")) return read(route);
+		const query = new URLSearchParams(route.split("?")[1]);
+		assert.equal(query.get("created"), ">=" + facts.pr.merged_at);
+		const page = Number(query.get("page") ?? "1");
+		const tail = facts.runs.slice();
+		pages.push(page);
+		if (pages.length === 4) {
+			if (defect === "lost") throw Error("synthetic second page lost");
+			if (defect === "duplicate") tail[1] = rows[0];
+			if (defect === "short") tail.pop();
+			if (defect === "changed") tail[0] = { ...tail[0], id: prepared + 5 };
+			if (defect === "revoked") f.revoke();
+		}
+		return {
+			total_count: 100 + facts.runs.length,
+			workflow_runs: page === 1 ? rows : tail,
+		};
+	};
+	for (defect of ["lost", "duplicate", "short", "changed", "revoked"]) {
+		pages.length = 0;
+		await assert.rejects(f.submit());
+		assert.deepEqual(pages, [1, 2, 1, 2]);
+		f.noNew();
+	}
+	assert.equal(state.posts.length, 0);
+});
+
+test("first delivery: actual writer activity, altered bytes or another head cannot authorize the old reservation", async (t) => {
+	const f = await stoppedInstall(t);
+	for (const status of [
+		"queued",
+		"in_progress",
+		"waiting",
+		"pending",
+		"requested",
+	]) {
+		f.github.busy.push({
+			id: 77,
+			status,
+			display_title: "deploy-preview | p3 | deploy",
+		});
+		await assert.rejects(f.submit());
+		f.noNew();
+		f.github.busy.length = 0;
+	}
+	const expected = f.facts.branch.commit.sha;
+	f.facts.branch.commit.sha = f.old.executorSha;
+	await assert.rejects(f.submit());
+	f.facts.branch.commit.sha = expected;
+	await assert.rejects(runP3(["submit", "deploy", bytes + " "]));
+	f.noNew();
+	for (const name of f.originals.keys()) {
+		const file = join(f.dir, name);
+		const original = readFileSync(file);
+		fs.appendFileSync(file, " ");
+		await assert.rejects(f.submit());
+		assert.deepEqual(
+			readFileSync(file),
+			Buffer.concat([original, Buffer.from(" ")]),
+		);
+		assert(!existsSync(f.first));
+		assert.equal(f.state.posts.length, 0);
+		writeFileSync(file, original);
+	}
+});
+
 // Run the actual two ends of the narrow process boundary. The pre-existing
 // test Orca database and synthetic native responses never use a real account.
 function probePublisher(t) {
@@ -4563,31 +5217,34 @@ async function currentSource(
 		trial,
 		large = false,
 		measured = false,
+		submitted = false,
 	} = {},
 ) {
 	isolateCurrent(t);
 	const originalExec = childProcess.execFileSync;
 	const attach = await installerSelector(t, dispatched);
-	const installedAt = Date.parse(
-		measured ? "2026-12-29T09:00:00Z" : "2026-12-25T23:59:30Z",
-	);
-	const f = remainingInstall(
-		t,
-		measured
-			? undefined
-			: (record) => {
-					record.expiresAt = installedAt + 900000;
-				},
-		installedAt,
-		measured ? measurementFixture : reviewedP3Fixture,
-	);
+	const installedAt = submitted
+		? at(25, 45)
+		: Date.parse(measured ? "2026-12-29T09:00:00Z" : "2026-12-25T23:59:30Z");
+	const f = submitted
+		? await stoppedInstall(t, "a".repeat(40))
+		: remainingInstall(
+				t,
+				measured
+					? undefined
+					: (record) => {
+							record.expiresAt = installedAt + 900000;
+						},
+				installedAt,
+				measured ? measurementFixture : reviewedP3Fixture,
+			);
 	const { facts, state, review } = f;
 	const { installationId, clusterUid, record, executorSha } = review;
 	const { materialVersion, configurationVersion, namespace } = record;
 	const { reviewId, creation } = readReviewedP3Scope(
 		review.get,
 		executorSha,
-		"reserve",
+		submitted ? "deploy" : "reserve",
 		installedAt,
 	);
 	assert.equal(await f.reserve(), null);
@@ -4727,7 +5384,7 @@ async function currentSource(
 			namespace: {
 				initialNetwork: {
 					applicationSha: source,
-					executorSha,
+					executorSha: review.submission?.measuredMerge ?? executorSha,
 					inputsSha256: initialInputsSha256(before),
 				},
 			},
@@ -7578,6 +8235,23 @@ for (const removed of [remainingPath, interruptedFile, measurementFile]) {
 		},
 	);
 }
+
+test("first delivery: installed Apply retains the old measurement and identifies only the new executor", async (t) => {
+	const f = await currentSource(t, {
+		measured: true,
+		submitted: true,
+		trial: () => {},
+	});
+	const written = await f.provision();
+	assert.equal(written.packageSha256, f.approval.ordinary.packageSha256);
+	assert.equal(
+		f.io.current.data[initialRegistryKey],
+		f.old.data[initialRegistryKey],
+	);
+	assert.deepEqual(await f.provision(), written);
+	assert.equal(f.io.puts.length, 1);
+	f.untouched();
+});
 
 test("6178 installed Apply keeps the original create, stopped review and new review separate", async (t) => {
 	const f = await currentSource(t, { measured: true, trial: () => {} });

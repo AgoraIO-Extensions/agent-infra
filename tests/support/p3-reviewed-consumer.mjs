@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import { join } from "node:path";
 import { compareMeasurementTrials } from "../../deploy/ack/preview-initial-trial.ts";
+import { readReviewedP3Scope } from "../../deploy/ack/preview-p3-scope.ts";
 import { provideReviewedMeasurement } from "../../deploy/ack/preview-reviewed-measurement.ts";
 import { historyFixture } from "./p3-executor-history.mjs";
 import {
@@ -12,6 +13,7 @@ import {
 	measurementFile,
 	mockMeasurementCheckout,
 	overlapFixture,
+	reservedMeasurement,
 	takeoverFixture,
 } from "./p3-reviewed-scope.mjs";
 
@@ -33,17 +35,27 @@ import {
 		configurationVersion,
 		materialVersion,
 	} = state.taken.binding;
-	const fixture =
-		state.issuer.previousTrialSha256 === state.issuer.trialSha256
-			? overlapFixture
-			: takeoverFixture;
-	const f = fixture({
+	const options = {
 		clusterUid,
 		namespaceUid,
 		installationId,
 		configurationVersion,
 		materialVersion,
-	});
+	};
+	const original = reservedMeasurement(options);
+	const f =
+		state.reviewId ===
+		readReviewedP3Scope(
+			original.get,
+			original.executorSha,
+			"probe",
+			original.now,
+		).reviewId
+			? original
+			: state.issuer.previousTrialSha256 === state.issuer.trialSha256
+				? overlapFixture(options)
+				: takeoverFixture(options);
+	f.reads.length = 0;
 	const temp = fs.mkdtempSync(join(process.env.HOME, "reader-"));
 	const git = historyFixture(temp, f, { standalone: true });
 	const read = fs.readFileSync;

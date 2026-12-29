@@ -14,7 +14,7 @@ import { checkArchiveProjection } from "./preview-installation.ts";
 import {
 	comparePostInstallChange, ordinaryFiles, ordinaryPackageSnapshot, previewOrdinaryDiffError, previewOrdinaryDiffPath,
 } from "./preview-ordinary-diff.ts";
-import { interruptedPath, measurementPath, p3NamespaceUidSha256, p3ScopeError, probeGitEnvironment, readP3PairOrigin, readP3PostInstallOrigin } from "./preview-p3-scope.ts";
+import { firstSubmitPath, interruptedPath, measurementPath, p3NamespaceUidSha256, p3ScopeError, probeGitEnvironment, readP3PairOrigin, readP3PostInstallOrigin } from "./preview-p3-scope.ts";
 import { assertP3InstallInputs, p3Application, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
 
 type Source = { uid: string; resourceVersion: string };
@@ -268,7 +268,11 @@ async function review(holder: Publisher) {
 			readGit("rev-parse", "--verify", sha + ":" + file) === blob, previousInvalid);
 	};
 	assert(!!facts.creation === !!facts.interruption, previousInvalid);
-	same(facts.interruption ? measurementPath : installationFile, facts.executorSha, facts.reviewBlob);
+	if (facts.measurement) {
+		assert(facts.interruption && facts.measurement.executorSha !== facts.executorSha, previousInvalid);
+		same(firstSubmitPath, facts.executorSha, facts.reviewBlob);
+		same(measurementPath, facts.measurement.executorSha, facts.measurement.blob);
+	} else same(facts.interruption ? measurementPath : installationFile, facts.executorSha, facts.reviewBlob);
 	if (facts.creation && facts.interruption) {
 		same(installationFile, facts.creation.executorSha, facts.creation.blob);
 		same(interruptedPath, facts.interruption.executorSha, facts.interruption.blob);

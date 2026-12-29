@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import child from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const exec = child.execFileSync;
@@ -68,7 +68,11 @@ function createHistory(dir, f, archive) {
 		interruptedMerge = commit("interrupted review");
 	}
 	fs.writeFileSync(join(source, "deploy/ack/app"), "executor");
-	const base = commit("base");
+	for (const file of f.submission?.changes ?? []) {
+		fs.mkdirSync(dirname(join(source, file)), { recursive: true });
+		fs.writeFileSync(join(source, file), "before");
+	}
+	const measuredBase = commit("base");
 	fs.writeFileSync(
 		join(
 			source,
@@ -78,6 +82,16 @@ function createHistory(dir, f, archive) {
 		),
 		f.bytes,
 	);
+	let base = measuredBase;
+	let measuredTree;
+	let measured;
+	if (f.submission) {
+		base = measured = commit("measured");
+		measuredTree = git(source, "rev-parse", "HEAD^{tree}");
+		for (const file of f.submission.changes)
+			fs.writeFileSync(join(source, file), "after");
+		fs.writeFileSync(join(source, f.submission.file), f.submission.bytes);
+	}
 	let merge = commit("merge");
 	const tree = git(source, "rev-parse", "HEAD^{tree}");
 	let verification = { verified: false };
@@ -95,10 +109,19 @@ function createHistory(dir, f, archive) {
 		verification = { verified: true, payload, signature };
 	}
 	const head = git(source, "commit-tree", tree, "-p", base, "-m", "reviewed");
-	git(source, "update-ref", "refs/pull/88/head", head);
+	git(
+		source,
+		"update-ref",
+		f.submission ? "refs/pull/6200/head" : "refs/pull/88/head",
+		head,
+	);
 	for (const path of archive ? [bootstrap] : [bootstrap, checkout]) {
 		init(path);
-		for (const folder of ["deploy", ".github"])
+		for (const folder of [
+			"deploy",
+			".github",
+			...(f.submission ? ["scripts", "tests"] : []),
+		])
 			fs.cpSync(join(source, folder), join(path, folder), { recursive: true });
 		git(path, "add", "--force", "--all");
 		assert.equal(git(path, "write-tree"), tree);
@@ -119,6 +142,9 @@ function createHistory(dir, f, archive) {
 		app,
 		old,
 		base,
+		measuredBase,
+		measuredTree,
+		measured,
 		head,
 		merge,
 		tree,
@@ -159,6 +185,13 @@ export function historyFixture(
 				[f.record.originalMerge, ids.old],
 				[f.reviewedHead, ids.head],
 				[f.executorSha, ids.merge],
+				...(f.submission
+					? [
+							[f.submission.measuredBase, ids.measuredBase],
+							[f.submission.measuredMerge, ids.measured],
+							[f.submission.measuredTree, ids.measuredTree],
+						]
+					: []),
 				...(f.previous
 					? [
 							[f.record.creation.base, ids.originalBase],
@@ -175,7 +208,7 @@ export function historyFixture(
 			str,
 		);
 	f.responses.get(`commits/${f.executorSha}/pulls?per_page=2`)[0].base.sha =
-		ids.base;
+		f.submission?.measuredMerge ?? ids.base;
 	const location = () =>
 		standalone
 			? source
@@ -257,7 +290,8 @@ export function historyFixture(
 			assert.equal(path, bare);
 			assert(args.includes("origin"));
 			assert(
-				args.includes("--filter=tree:2") && args.includes("--filter=blob:none"),
+				args.includes(f.submission ? "--filter=tree:3" : "--filter=tree:2") &&
+					args.includes("--filter=blob:none"),
 			);
 			assert(
 				args.includes("--no-recurse-submodules") && args.includes("--no-tags"),

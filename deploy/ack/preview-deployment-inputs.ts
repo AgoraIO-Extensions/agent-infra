@@ -687,7 +687,7 @@ function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: Preview
 	return atBoundary("source", "PREVIEW_NAMESPACE_INPUT_INVALID", () => packedInputs(files, slot));
 }
 
-function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>, replacing = false, recovery = false) {
+function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>, replacing = false, recovery = false, review?: P3Scope) {
 	const paths = slotPaths(slot);
 	const environment = `environments/${slot}/`;
 	const files: Record<string, string> = Object.create(null);
@@ -706,8 +706,11 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		const evidenceFile = read(paths.secrets + "evidence.json", !replacing);
 		const evidence = evidenceFile && parseNetworkPolicyEvidence(JSON.parse(evidenceFile.toString("utf8")));
 		if (evidence) {
-			if (evidence.namespace.initialNetwork)
-				check(sourceSha === p3Application && evidence.namespace.initialNetwork.executorSha === dispatchSha(env));
+			if (evidence.namespace.initialNetwork) {
+				const executor = dispatchSha(env);
+				check(sourceSha === p3Application && (!review || review.executorSha === executor) &&
+					evidence.namespace.initialNetwork.executorSha === (review?.measurement?.executorSha ?? executor));
+			}
 			check(evidence.cluster.kubeSystemNamespaceUid === lane.cluster?.kubeSystemUid && evidence.namespace.name === lane.namespace);
 			if (!replacing) verifyNetworkPolicyEvidenceTime(evidence, Date.now());
 		}
@@ -1069,7 +1072,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const bytes = inputs.command === "prepare-namespace" || sourceCleanup ? packNamespaceInputs(data, slot, Boolean(sourceCleanup), atBoundary)
 			: sampling ? sampling.bytes
 			: legacy ? packInputs(legacy.repo, legacy.head, slot, acceptance, checkpoint)
-			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true", Boolean(recovery));
+			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true", Boolean(recovery), scope);
 		reviewed?.window.check();
 		const targetResponse = atKubectl("target", "KUBERNETES_TARGET_READ_FAILED", () => readSecret(config, name, env));
 		const target = atBoundary("target", "KUBERNETES_TARGET_INVALID", () => parseSecret(targetResponse, name));
