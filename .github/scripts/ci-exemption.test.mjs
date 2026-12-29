@@ -152,7 +152,7 @@ for (const [name, options, expected] of [
   test(`full PR CI preserves local preflight scope for ${name}`, async () => {
     const { local, plan, summary, stdout } = await runScopeStep(options);
     assert.deepEqual(local, expected);
-    assert.deepEqual(plan.gates, ["CI", "PR Gate", "Issue Gate", "secret scan", "independent review"]);
+    assert.deepEqual(plan.gates, ["CI", "PR Gate", "Issue Gate", "secret scan", "PR-Agent", "conversation resolution"]);
     assert.equal(summary.trim(), `Running full validation — ${plan.fullReason ?? "pull request"}.`);
     if (!plan.fullReason) assert.doesNotMatch(stdout, /::warning::/);
     if (expected === full) assert(plan.required.includes("workflow policy and actionlint"));

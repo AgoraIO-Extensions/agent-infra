@@ -2534,9 +2534,7 @@ test("a takeover request that was never opened leaves no history behind", () => 
 	assert.ok(again.requests[LOST].listedAt);
 });
 
-// #5376 AC-4: the open PR list reads, in its one request, whether the head's
-// required checks passed and whether the head has a review conclusion.
-test("the open PR list reads the head's required checks and review conclusion", () => {
+test("the open PR list reads required checks without inferring a review from prose", () => {
 	const head = "c".repeat(40);
 	const check = (name, conclusion) => ({
 		__typename: "CheckRun",
@@ -2633,18 +2631,18 @@ test("the open PR list reads the head's required checks and review conclusion", 
 	};
 	const { pulls } = openPulls(() => JSON.stringify(answer));
 	assert.deepEqual(
-		pulls.map((pull) => [pull.number, pull.requiredChecks, pull.headReviewed]),
+		pulls.map((pull) => [pull.number, pull.requiredChecks]),
 		[
 			// A failing check that is not required does not count.
-			[1, "passed", false],
-			[2, "failed", false],
-			[3, "pending", false],
-			// PR-Agent's review and comments are not the independent review.
-			[4, "passed", false],
-			[5, "passed", true],
-			[6, "passed", true],
+			[1, "passed"],
+			[2, "failed"],
+			[3, "pending"],
+			[4, "passed"],
+			[5, "passed"],
+			[6, "passed"],
 		],
 	);
+	assert.ok(pulls.every((pull) => !("headReviewed" in pull)));
 	assert.equal(pulls[0].headSha, head);
 	assert.equal(pulls[0].crossRepository, false);
 	// Nullable integer IDs must not erase a native same-repository job URL.

@@ -10,7 +10,7 @@ const REPO_PATH = "repos/AgoraIO-Extensions/agent-infra";
 const PROJECT = "github:agoraio-extensions/agent-infra";
 const LABELS = new Map([
 	["implementing", "实施"],
-	["reviewing", "评审"],
+	["reviewing", "跟进 PR"],
 	["waiting", "等待"],
 	["closed", "开发关闭"],
 	["field-pending", "开发关闭 · 待现场验收"],

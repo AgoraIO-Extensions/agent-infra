@@ -345,36 +345,16 @@ function pullFinding(
 			`正文或评论写明已被 #${replacement} 替代，但仍未关闭`,
 			"确认替代关系后关闭本 PR",
 		);
-	// A PR whose current head passed its required checks with no review
-	// conclusion for that head waits for its owner to dispatch the independent
-	// review (workflow Spec §9). Its state names the head, so each head is
-	// told once; the patrol does not dispatch the review itself.
-	const reviewDue =
-		!pull.isDraft &&
-		pull.baseRefName === "main" &&
-		!pull.crossRepository &&
-		pull.requiredChecks === "passed" &&
-		!!pull.headSha &&
-		!pull.headReviewed;
-	if (reviewDue)
-		add(
-			`review:${pull.headSha}`,
-			`当前 head \`${pull.headSha}\` 的必需检查已通过，还没有这个 head 的独立评审结论`,
-			"按工作流 Spec §9 派独立评审（巡检不派评审）",
-		);
 	const session =
 		(issue && context.owners[issue]?.session) ||
 		extractAgentSessionId(pull.body) ||
 		null;
 	const status = context.sessionStatus(session);
 	// A current terminal check is actionable even if the owner ran a hook later.
-	// A blocker or a review finding may already carry it; when no blocker waits on this
-	// PR, not even one this round resolved (#5376): tell it the result. A review that is due already says the
-	// checks passed. Its state names the head and the result, so each is told
-	// once; the owner need not declare a blocker to hear it.
+	// Don't duplicate results covered by another blocker, including one
+	// resolved this round. Otherwise report each terminal result once.
 	const finished = Date.parse(pull.checksFinishedAt ?? "");
 	const checksDone =
-		!reviewDue &&
 		!covered &&
 		!context.pullWaited?.(pull.number) &&
 		["passed", "failed"].includes(pull.requiredChecks) &&
@@ -427,8 +407,8 @@ function pullFinding(
 			prFinding: { scope, subject, suffix, parts: problems },
 			sessions: ["active", "idle"].includes(status) ? [session] : [],
 			issues: issue ? [issue] : [],
-			// A stopped owner is woken for actionable review and check results.
-			wake: reviewDue || checksDone || problems.some((item) => item.check),
+			// A stopped owner is woken for actionable check results.
+			wake: checksDone || problems.some((item) => item.check),
 			human: false,
 		},
 		problems,
@@ -1619,10 +1599,7 @@ function effectiveFinding(finding, original, sentState) {
 		[...previous].some((kind) => isCheckPart({ kind }));
 	if (parts && checkContext && !parts.length) return null;
 	const waking = parts?.filter(
-		(part) =>
-			part.check ||
-			part.kind.startsWith("checks:") ||
-			part.kind.startsWith("review:"),
+		(part) => part.check || part.kind.startsWith("checks:"),
 	);
 	return {
 		state: finding.state,
@@ -3101,8 +3078,6 @@ export function openPulls(run = gh) {
 		]),
 	).data;
 	const rules = data.repository.branchProtectionRules?.nodes ?? [];
-	// Reviews and comments by PR-Agent are not the independent review.
-	const human = (item) => !PR_AGENT_LOGINS.has(item.author?.login);
 	return {
 		pulls: data.repository.pullRequests.nodes.map((pull) => {
 			const contexts =
@@ -3134,18 +3109,6 @@ export function openPulls(run = gh) {
 				checkNames: checks.names,
 				checkResults: checks.results,
 				checksFinishedAt: checks.finishedAt,
-				// The current head has a review conclusion: a review of that commit,
-				// or a comment naming its full SHA.
-				headReviewed:
-					!!pull.headRefOid &&
-					((pull.reviews?.nodes ?? []).some(
-						(review) => human(review) && review.commit?.oid === pull.headRefOid,
-					) ||
-						pull.comments.nodes.some(
-							(comment) =>
-								human(comment) &&
-								String(comment.body ?? "").includes(pull.headRefOid),
-						)),
 			};
 		}),
 	};

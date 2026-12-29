@@ -235,7 +235,7 @@ export function branchBlockers(pr, behindBy = 0) {
 }
 
 // diagnose() turns the raw reads into blockers. Each blocker names who acts
-// next: implementer, reviewer, releaser, user, or github (nothing to do).
+// next: implementer, main, releaser, user, or github (nothing to do).
 export function diagnose(
 	{ repository, pullRequest, behindBy = 0 },
 	now = new Date(),
@@ -302,14 +302,14 @@ export function diagnose(
 			"checks-running",
 			"仍在等待必需检查通过。",
 			"github",
-			"记录当前 head 和待通过的检查，由主会话等待并在通过后唤醒评审 Agent。",
+			"由原负责主会话记录当前 head 和待通过的检查，结果出来后继续。",
 		);
 	} else if (!running && missing.length > 0 && failed.length === 0) {
 		add(
 			"required-missing",
 			`必需检查 ${missing.join("、")} 没有出现在当前 head 上。`,
-			"reviewer",
-			"核对当前 head 上的 workflow 触发条件、运行记录和必需检查名称，查明缺失原因后交回主会话。排查时保留当前提交和权限设置，勿取消或重跑运行。",
+			"main",
+			"由原负责主会话核对当前 head 上的 workflow 触发条件、运行记录和必需检查名称，查明缺失原因。排查时保留当前提交和权限设置，勿取消或重跑运行。",
 		);
 	}
 	const open = pr.reviewThreads.nodes.filter((thread) => !thread.isResolved);
@@ -321,7 +321,7 @@ export function diagnose(
 		add(
 			"pr-agent-threads",
 			`${fromAgent.length} 条 PR-Agent 讨论未解决。`,
-			"reviewer",
+			"main",
 			"逐条处理：值得改的退回实现，不改的回复理由后标为已解决。",
 		);
 	if (fromOthers > 0)
@@ -343,8 +343,8 @@ export function diagnose(
 		add(
 			"legacy-auto-merge",
 			"存在已有的 auto-merge 登记。",
-			"reviewer",
-			"由主会话或评审 Agent 执行 `gh pr merge <PR> --disable-auto`，再按工作流 Spec §9 推进。",
+			"main",
+			"由原负责主会话执行 `gh pr merge <PR> --disable-auto`，再按工作流 Spec §9 推进。",
 		);
 	} else if (
 		blockers.length === 0 &&
@@ -352,10 +352,10 @@ export function diagnose(
 		["CLEAN", "UNSTABLE"].includes(pr.mergeStateStatus)
 	) {
 		add(
-			"reviewer-merge",
+			"main-merge",
 			"GitHub 显示当前 PR 可合入。",
-			"reviewer",
-			"回读当前完整 head、独立评审 PASS、PR-Agent、讨论和全部必需检查。全部通过后执行 `gh pr merge <PR> --squash --match-head-commit <完整 head SHA>`。",
+			"main",
+			"原获授权主会话回读当前完整 head、PR-Agent、讨论和全部必需检查。全部通过后执行 `gh pr merge <PR> --squash --match-head-commit <完整 head SHA>`。",
 		);
 	}
 	const summary =

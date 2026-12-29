@@ -111,17 +111,6 @@ function fixture(t) {
 			if (args[1] === "read")
 				return JSON.stringify({ ok: true, result: { entries: data.entries } });
 		}
-		if (
-			args.slice(0, 3).join(" ") === "bot item list" &&
-			args.includes("独立评审") &&
-			args.includes(
-				"https://github.com/AgoraIO-Extensions/agent-infra/pull/6050",
-			)
-		)
-			return JSON.stringify({
-				ok: true,
-				result: { botName: "独立评审", botId: "review-bot", items: [] },
-			});
 		if (bin === "gh" && args[0] === "api") {
 			if (args.includes("graphql"))
 				return JSON.stringify([
@@ -457,13 +446,12 @@ function folderAgent(f, name, directory) {
 	};
 }
 
-test("only the seven delivery bots qualify by folder path and bot.json name", (t) => {
+test("the retired review bot no longer qualifies as a delivery bot", (t) => {
 	const f = fixture(t);
 	const team = [
 		"交付协调",
 		"方案架构",
 		"开发实现",
-		"独立评审",
 		"发布核查",
 		"验收核查",
 		"CI核查",
@@ -473,6 +461,7 @@ test("only the seven delivery bots qualify by folder path and bot.json name", (t
 		{ ...folderAgent(f, "Orca"), title: "agent-infra 交付 bot" },
 		{ ...folderAgent(f, "工作区清理"), workspace: "交付协调" },
 		folderAgent(f, "交付协调副本"),
+		folderAgent(f, "独立评审"),
 		folderAgent(f, "交付协调", join(f.home, "other-project")),
 		folderAgent(f, "交付协调", join(f.home, ".orca", "bots", "bot", "nested")),
 		{ ...folderAgent(f, "开发实现"), hostId: "remote" },
@@ -483,7 +472,7 @@ test("only the seven delivery bots qualify by folder path and bot.json name", (t
 	assert.equal(result.hits[0].sessionId, team[0].orcaSessionId);
 	assert.equal(result.hits[0].signal, "context-degradation");
 	assert.equal(result.hits[0].ageMs, 50 * hour);
-	assert.equal(result.summary.suppressed, 2);
+	assert.equal(result.summary.suppressed, 1);
 	assert.deepEqual(
 		f.calls.filter((c) => c[2] === "ps").map((c) => c.slice(1)),
 		[["worktree", "ps", "--environment", "local", "--json"]],
@@ -999,7 +988,7 @@ test("either first reader shares each GitHub object once without consuming the c
 		const after = first === "coordinate" ? f.scan() : coordinateCheck(f);
 		const found = first === "coordinate" ? after : before;
 		assert.deepEqual((first === "coordinate" ? before : after).held, []);
-		assert.equal(f.calls.filter(([, command]) => command === "bot").length, 1);
+		assert.equal(f.calls.filter(([, command]) => command === "bot").length, 0);
 		assert.deepEqual(
 			found.hits.map((h) => h.signal),
 			["loop"],
@@ -1008,6 +997,7 @@ test("either first reader shares each GitHub object once without consuming the c
 		assert.deepEqual(Object.keys(found).sort(), ["hits", "summary"]);
 		const reads = f.calls.filter((c) => c[0] === "gh").map((c) => c.at(-1));
 		assert.equal(reads.length, new Set(reads).size);
+		assert.ok(!reads.some((r) => r.includes("/comments?")));
 		for (const match of [
 			"sub_issues",
 			"state=open",
@@ -1015,7 +1005,6 @@ test("either first reader shares each GitHub object once without consuming the c
 			"ci.yml/runs",
 			"deploy-pilot",
 			"number=6050",
-			"/comments?",
 			"/commits?",
 			"/files?",
 			"/7788/jobs?",

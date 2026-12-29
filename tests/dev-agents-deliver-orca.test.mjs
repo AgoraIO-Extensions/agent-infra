@@ -172,7 +172,7 @@ test("repeating a publication leaves references and the card unchanged", (t) => 
 test("each checkpoint updates the entry card and closed state comes from the entry Issue", (t) => {
 	const orca = harness(t);
 	assert.equal(orca.run({ ...progress, phase: "reviewing" }).status, "synced");
-	assert.equal(orca.read().comment, "交付 #101 · 评审");
+	assert.equal(orca.read().comment, "交付 #101 · 跟进 PR");
 	assert.equal(orca.run({ ...progress, phase: "waiting" }).status, "synced");
 	assert.equal(orca.read().comment, "交付 #101 · 等待");
 	assert.equal(orca.run({ ...progress, phase: "closed" }).status, "skipped");

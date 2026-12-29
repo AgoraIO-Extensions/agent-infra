@@ -9,7 +9,7 @@ Agent Runtime 或 Connection 的运行职责。
 
 - 所有开发工作按 `Issue -> 实现与验证 -> PR` 执行。创建任务分支、修改文件或提交代码前，
   必须确认内容完整的 primary Issue；不得事后补建 Issue 或用占位 PR 追认实现。
-- 人确认范围与授权，使用本地 Agent 实现、验证和评审。PR 不要求人工事前评审或 Approve，
+- 人确认范围与授权，使用本地 Agent 实现和验证。PR 不要求人工事前评审或 Approve，
   合并仍须满足 required checks、conversation resolution 和分支保护。
 - 维护者可按 [§7.2.1](#721-ci-豁免) 使用 `ci:skip` 明确豁免单个 PR 的 CI；AI 不能自行豁免。
 - GitHub Issues、PR、原生 Actions 结果和分支保护是交付事实来源。
@@ -18,25 +18,25 @@ Agent Runtime 或 Connection 的运行职责。
 - 本地验证、受控 fixture 与真实外部验收分别记录；未执行、失败或跳过不能描述为完成。
 
 关联工作沿用原负责的 Orca 聊天。同一任务同一角色续原 Worker，新分工由负责聊天派子 Worker。
-只有目标确实无关或用户明确要求时才另开顶层聊天。开发、评审、发布、验收隔离上下文和权限。
-每个 PR 只用自己的评审上下文，不同 PR 可由同一聊天接单。派工和收尾见 [AGENTS.md](../../AGENTS.md#交付方式)。
+只有目标确实无关或用户明确要求时才另开顶层聊天。开发、测试、发布、验收隔离上下文和权限。
+PR 由原负责主会话跟进。派工和收尾见 [AGENTS.md](../../AGENTS.md#交付方式)。
 项目范围和决定记在 Issue，手动推进见 [deliver](../../.agents/skills/deliver/SKILL.md)。
 
 ### 2.1 五项交付规则
 
 1. **在途 PR**。交付协调的定时检查只发现空闲和新事件。每个在途 PR 由唯一的负责会话按 GitHub 原生结果接续。
    核对当前完整 head、对应请求、workflow run ID 和 attempt，同一结果只处理一次。发出请求后第 6 分钟首次复查，
-   之后每 10 分钟复查一次。不多头轮询，不重复请求。独立评审和合入前仍须按 [§7.3](#73-automated-pr-review)
+   之后每 10 分钟复查一次。不多头轮询，不重复请求。合入前仍须按 [§7.3](#73-automated-pr-review)
    和 [§9](#9-合并) 核实原生证据。
 2. **反复返工**。同类问题连续两轮未通过时，暂停逐条打补丁。先归因，由交付协调组织重看设计、缩小范围或拆分，
-   再集中复审。独立评审和全部门禁照常执行，不按轮数放行。
+   再集中验证。全部门禁照常执行，不按轮数放行。
 3. **异常恢复**。只依赖结构化记录和原回执。缺证或冲突时只挂起受影响的部分，写明缺什么、到哪里对账，
    继续其他独立工作。结果未知的操作不重放，不从残缺的 Markdown 推断成功或自动恢复。
 4. **首次送审**。涉及状态、并发、跨日、中断或恢复的改动，首次送审前集中验证正常、并发、跨日、中断、
    缺损或乱序、结果未知、恢复后继续这些场景。同类问题成组修复后一次交回。
 5. **提交与 CI**。同一轮修复先在本地验证，再合成一次 push，避免中间版本反复触发 CI。PR 的每个受检 head
    和 `main` 的每次 push 都运行全量 [CI](../../.github/workflows/ci.yml)，包括 Web、后端、全部 meta 分片、
-   Workload kind 和重型验证。改动路径不缩减 CI，也不改变必需门禁和独立评审要求。PR 的明确豁免见
+   Workload kind 和重型验证。改动路径不缩减 CI，也不改变必需门禁和自动评审要求。PR 的明确豁免见
    [§7.2.1](#721-ci-豁免)。[共享判定入口](../../scripts/validation-scope.mjs)仅为[本地预检](../agents/development-harness.md#验证计划)
    按改动选择检查，混合改动取并集。全局输入变更、路径未登记、依赖不明或判定出错时采用完整本地计划。
 
@@ -117,7 +117,7 @@ required、skipped 和 reason；跳过不等于通过。开发、重试和修复
 GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 
 本仓库不适用要求后台 implementer/merger subagent、无人值守修复或自动合并的通用开发 skill。
-经用户授权的交付按 [AGENTS.md](../../AGENTS.md#交付方式) 分派，独立评审负责人按
+经用户授权的交付按 [AGENTS.md](../../AGENTS.md#交付方式) 分派，原获授权主会话按
 [§9](#9-合并) 执行原生合入。旧巡检和 Daily 验收定时任务按
 [#6017](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017) 保持停用。交付协调的定时检查不授权接替已有会话。
 确需交接时先核实授权，再按 [§5.3](#53-issue-认领与交接) 变更认领。
@@ -218,8 +218,8 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
   YAML 中，使用固定 digest 的官方 Action 镜像，不修改上游 runtime。
 - 同仓、非 Bot、open 且非 Draft PR 在 `opened`、`reopened`、`ready_for_review` 自动运行。
   仓库 OWNER、MEMBER 或 COLLABORATOR 可以在 open PR 下发送准确的 `/review` 或 `/improve`
-  评论请求评审。其他命令、参数和 Bot 评论不触发。连续 push 不自动重跑模型。当前完整 head 没有对应运行时，由能发有效评论的评审 Agent 请求
-  `/review`，否则交主会话由有权限者请求。当前 head 已有对应请求或运行时沿用它，等结果再处理讨论。
+  评论请求评审。其他命令、参数和 Bot 评论不触发。连续 push 不自动重跑模型。当前完整 head 没有对应运行时，原负责主会话有权限就请求
+  `/review`，否则由有权限者请求。当前 head 已有对应请求或运行时沿用它，等结果再处理讨论。
   CI 只提供独立的检查结果。
 - 官方 Action 通过 API 获取 PR，不 checkout 或执行 PR 代码，不加载 PR 的配置文件或 wiki
   配置。保留既有模型、API Secret、超时与 context 上限，写权限只用于原生评论和 Review。
@@ -235,7 +235,7 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
   隔离评审的 `TIKTOKEN_CACHE_DIR` 固定指向该镜像内的 LiteLLM 分词表目录。更新镜像摘要时一并验证禁网分词加载。
 - 容器检查须先将变量设为 `2`，再由有仓库写权限的真人在受保护的 main 上手动运行同一 workflow。
   该运行使用空权限、不传凭据，在 job 容器检查入口可执行，并在固定摘要的 Action 容器内确认接收到非空事件文件。
-  此模式的普通评审继续走托管。真实评审回执和独评仍按 [§9](#9-合并) 核对。
+  此模式的普通评审继续走托管。真实自动评审结果仍按 [§9](#9-合并) 核对。
   隔离和回退现场验证通过前保持托管默认。删除开关或设为 `0` 即将新评审切回托管，已调度的评审继续原执行。
 - PR-Agent 不维护自定义 Analysis/Publisher、primary Issue 输入、增量 scope、receipt、Coverage、
   recorder/shadow、代理或派生镜像。原生 token 裁剪、文件过滤、分块、空结果与失败提示均由
@@ -244,8 +244,8 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
   `Automated Review Coverage` required context，不把失败改写为成功；CI、Issue Gate 和
   required conversation resolution 保持原样，人工 Approve 不是合并条件。
 - PR-Agent 不 Approve、不 Merge、不修改 branch/label，也不解决自己的线程。PR-Agent
-  原生讨论由评审 Agent 逐条处理：值得改的退回实现，不改的回复理由后标为已解决；其他作者的讨论
-  留给人处理。评审 Agent 在合入前确认 PR-Agent 对当前 head 的评审已完成，合入顺序见 [§9](#9-合并)。
+  原生讨论由原负责主会话逐条处理。需要改的交原开发修复并复验，不改的回复理由后标为已解决。其他作者的讨论
+  留给人处理。合入前确认 PR-Agent 对当前 head 的评审已完成，合入顺序见 [§9](#9-合并)。
   不接入自定义 repair 或 Workflow Outcome 通知。
 - 迁移时移除旧 required context 并回读剩余 Check 的 App 绑定。工作流替换合入后，用默认分支
   重新启用 `pr-agent-review.yml`，再使用后续测试 PR 核验自动 Review/Suggestions 和两个评论命令。实现 PR 的静态检查不替代
@@ -266,16 +266,18 @@ CI 或实现验证失败时，负责会话查看原生日志和评论，按 [§2
 ## 9. 合并
 
 当前 head 通过分支保护规定的检查（CI 可按 §7.2.1 豁免）且所有讨论解决后，才允许合并。
-人工事前评审和 CODEOWNER approval 都不是合并条件。同仓库、目标为默认分支的非 Draft PR
-由独立评审 Agent 等待当前完整 head 的 PR-Agent 评审，按 [§7.3](#73-automated-pr-review) 处理讨论，
-再完成同一 head 的 Standards 和 Spec 独立评审。
-required checks 尚未通过时，由 PR 负责会话按 [§2.1](#21-五项交付规则) 接续，检查通过后交回原评审负责人。等待期间不登记 auto-merge。
-评审 Agent 合入前回读当前完整 head、评审 PASS、讨论状态和全部 required checks。确认条件均满足后，
-执行 `gh pr merge <PR> --squash --match-head-commit <已评审的完整 head SHA>`。
-PR 写 `Closes` 且主 Issue 仍有未勾选的现场 AC 时，评审 Agent 在执行合入命令前给主 Issue 加 `acceptance:pending`。
-GitHub 校验 expected head、required checks 和 required conversation resolution。head 变更时按新 head 复核。
+人工事前评审和 CODEOWNER approval 都不是合并条件。不再逐 PR 派独立代码评审或复审，不等独立 PASS。
+历史结论只作参考，已知缺陷和未解决的讨论仍须处理。项目要求的架构评审、部署授权和现场验收不变。
 
-主会话与评审 Agent 可用 `gh pr merge <PR> --disable-auto` 撤销已有 auto-merge。
+同仓库、目标为默认分支的非 Draft PR 由原获授权主会话按 [§7.3](#73-automated-pr-review) 核实当前完整 head 的 PR-Agent 结果并处理讨论。
+等待检查时按 [§2.1](#21-五项交付规则) 接续，不登记 auto-merge。换头后重新核实。开发、测试、发布和验收 Worker 不代为合入。
+
+原获授权主会话在合入前回读 PR 的完整 head、自动评审结果、讨论状态和全部 required checks。
+PR 写 `Closes` 且主 Issue 仍有未勾选的现场 AC 时，先给主 Issue 加 `acceptance:pending`。
+条件全部满足后执行 `gh pr merge <PR> --squash --match-head-commit <已核实的完整 head SHA>`。
+GitHub 校验 expected head、required checks 和 required conversation resolution。
+
+原获授权主会话可用 `gh pr merge <PR> --disable-auto` 撤销已有 auto-merge。
 `auto-merge.yml` 在检测到未解决讨论时异步撤销遗留或人工登记。异步撤销只提供补充防护，
 精确 head 的合入保障由上述原生命令提供。
 
@@ -349,7 +351,7 @@ Custom 最终镜像与 init 容器组合由原部署入口生成有界不可变�
 ### 10.2 现场 AC 签收与版本回归
 
 现场 AC（[§5.1](#51-issue-创建与确认)）不是 Issue 的关闭条件，也不阻塞依赖（[§5.4](#54-依赖)）。代码合入且非现场 AC 均有证据时
-关闭 Issue；仍有未验证的现场 AC 时带 `acceptance:pending` 关闭，PR 合入时由评审 Agent 添加（[§9](#9-合并)），手动关闭时由关闭者添加。
+关闭 Issue；仍有未验证的现场 AC 时带 `acceptance:pending` 关闭，PR 合入时由原获授权主会话添加（[§9](#9-合并)），手动关闭时由关闭者添加。
 交付物本身是现场操作的 Issue 在操作完成并取证后关闭，不用该标签；它与为下游取证保持开放的验收 Issue（[§5.4](#54-依赖)）统称
 未关闭的现场 Issue，由负责会话派验收 Agent 验证。现场 AC 写在交付该能力的 Issue 中，不新建只做现场验收的 Issue。
 

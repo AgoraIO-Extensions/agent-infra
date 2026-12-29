@@ -44,10 +44,8 @@ test("placement uses only development caps and ignores load, memory and swap", (
 	hosts.local.developers = 10;
 	assert.equal(placement(dev, hosts), "queue");
 
-	for (const role of ["review", "accept"]) {
-		assert.equal(placement({ role }, hosts), "local");
-		assert.equal(placement({ role, readOnly: true }, hosts), "local");
-	}
+	assert.equal(placement({ role: "accept" }, hosts), "local");
+	assert.equal(placement({ role: "accept", readOnly: true }, hosts), "local");
 });
 
 test("an unreadable host is skipped while the other host remains eligible", () => {
@@ -120,9 +118,6 @@ function fixture(t) {
 		now: start,
 		calls: [],
 		agents: { local: [], [remote]: [] },
-		reviewer: { botName: "独立评审", botId: "review-bot", items: [] },
-		reviewChats: [],
-		workers: new Map(),
 		routes: {
 			[children]: [],
 			[open]: [],
@@ -131,15 +126,6 @@ function fixture(t) {
 			[ci(sha)]: [],
 		},
 	};
-	// Orca's agent list contains open chats, including those with a done turn.
-	f.openAgents = (host) =>
-		f.agents[host].filter(
-			(row) =>
-				row.kind !== "chat" ||
-				f.reviewChats.some(
-					(c) => c.id === row.orcaSessionId && c.closed === false,
-				),
-		);
 	f.run = (bin, args) => {
 		f.calls.push([bin, ...args]);
 		if (bin === "gh") {
@@ -174,21 +160,8 @@ function fixture(t) {
 			if (!f.agents[host]) throw new Error("PRIVATE");
 			return JSON.stringify({
 				ok: true,
-				result: { truncated: false, agents: f.openAgents(host) },
+				result: { truncated: false, agents: f.agents[host] },
 			});
-		}
-		if (args.slice(0, 3).join(" ") === "bot item list") {
-			const url = args[args.indexOf("--link") + 1];
-			const ref = url.replace("https://github.com/", "").replace("/pull/", "#");
-			const items = f.reviewer.items.filter((item) =>
-				item.links.some((link) => link.kind === "pr" && link.ref === ref),
-			);
-			return JSON.stringify({ ok: true, result: { ...f.reviewer, items } });
-		}
-		if (args.slice(0, 2).join(" ") === "orchestration worker-show") {
-			const id = args[args.indexOf("--dispatch") + 1];
-			if (!f.workers.has(id)) throw new Error("PRIVATE");
-			return JSON.stringify({ ok: true, result: f.workers.get(id) });
 		}
 		throw new Error("PRIVATE unknown command");
 	};
@@ -215,7 +188,7 @@ test("one shared read per round, including PRs on the same head; no prose or raw
 	const paths = f.calls.map((call) => call.at(-1));
 	assert.equal(paths.length, new Set(paths).size);
 	assert.equal(f.calls.filter((call) => call.includes("graphql")).length, 2);
-	assert.equal(paths.filter((path) => path.includes("/comments?")).length, 2);
+	assert.equal(paths.filter((path) => path.includes("/comments?")).length, 0);
 	assert.ok(paths.some((path) => path.includes("deploy-pilot.yml")));
 	for (const [bin, command, ...args] of f.calls) {
 		assert.equal(bin, "gh");
@@ -223,7 +196,7 @@ test("one shared read per round, including PRs on the same head; no prose or raw
 		if (args.includes("graphql")) {
 			const query = args[args.indexOf("-f") + 1];
 			assert.match(query, /^query=query\(/);
-			assert.match(query, /lastEditedAt/);
+			assert.doesNotMatch(query, /\bbody\b|lastEditedAt/);
 			assert.match(query, /pageInfo \{ hasNextPage endCursor \}/);
 			assert.doesNotMatch(query, /\bmutation\b/i);
 			assert.ok(args.includes("--paginate") && args.includes("--slurp"));
@@ -505,7 +478,7 @@ test("an external approval cannot cancel a trusted request; trusted native state
 		approved.events.map((e) => e.type),
 		["review-updated"],
 	);
-	assert.equal(approved.sessions[0].workspace, "review-8");
+	assert.deepEqual(approved.sessions, []);
 });
 
 test("losing trust in a native request is not an approval or a dismissal", (t) => {
@@ -521,7 +494,9 @@ test("losing trust in a native request is not an approval or a dismissal", (t) =
 	f.routes["pulls/8/reviews"].push(review(2, sha));
 	assert.equal(f.next().sessions[0].workspace, "dev-1");
 	f.routes["pulls/8/reviews"][1].state = "DISMISSED";
-	assert.equal(f.next().sessions[0].workspace, "review-8");
+	const dismissed = f.next();
+	assert.deepEqual(dismissed.sessions, []);
+	assert.equal(dismissed.events[0].type, "review-updated");
 });
 
 test("a fork run on the same SHA cannot wake or hold a trusted PR", (t) => {
@@ -566,808 +541,79 @@ Head: ${head}
 <!-- agent-review:end -->`,
 });
 
-for (const source of ["comment", "review"]) {
-	test(`external, Bot and edited ${source} blocks cannot start or cancel rework or hold the PR`, (t) => {
-		const f = reviewFixture(t);
-		const rows =
-			f.routes[source === "comment" ? "issues/8/comments" : "pulls/8/reviews"];
-		const add = (verdict, fields) => {
-			const id = rows.length + 1;
-			const row = comment(id, verdict);
-			rows.push({
-				...(source === "comment"
-					? row
-					: { ...review(id, sha, "COMMENTED"), body: row.body }),
-				...fields,
-			});
-		};
-		const ignored = [
-			{
-				author_association: "CONTRIBUTOR",
-				user: { type: "User", id: 18, login: "author" },
-			},
-			{ author_association: "NONE", user: { type: "User", id: "17" } },
-			{ author_association: "OWNER", user: { type: "Bot", id: 17 } },
-			{ author_association: "MEMBER", user: null },
-			source === "comment"
-				? { updated_at: new Date(start + interval).toISOString() }
-				: { lastEditedAt: new Date(start + interval).toISOString() },
-		];
-		for (const fields of ignored) {
-			add("BLOCK", fields);
-			add("BLOCK", { ...fields, body: "<!-- agent-review:start -->" });
-		}
-		const quiet = f.next();
-		assert.deepEqual(quiet.held, []);
-		assert.deepEqual(quiet.events, []);
-		assert.deepEqual(quiet.sessions, []);
-		add("BLOCK", { author_association: "OWNER" });
-		for (const fields of ignored) add("PASS", fields);
-		const blocked = f.next();
-		assert.deepEqual(blocked.held, []);
-		assert.deepEqual(
-			blocked.sessions.map((s) => s.workspace),
-			["dev-1"],
-		);
-		add("PASS", { author_association: "MEMBER" });
-		assert.deepEqual(readGitHubRound(f).pulls[8].changes, []);
-		assert.deepEqual(f.next().sessions, []);
-	});
-
-	test(`a PR author's unchanged ${source} is trusted by immutable User ID despite a different login`, (t) => {
-		const f = reviewFixture(t);
-		const block = comment(1, "BLOCK");
-		const row = {
-			...(source === "comment"
-				? block
-				: { ...review(1, sha, "COMMENTED"), body: block.body }),
-			author_association: "NONE",
-			user: { id: 17, type: "User", login: "renamed" },
-		};
-		f.routes[
-			source === "comment" ? "issues/8/comments" : "pulls/8/reviews"
-		].push(row);
-		assert.deepEqual(
-			f.next().sessions.map((s) => s.workspace),
-			["dev-1"],
-		);
-	});
-}
-
-test("a trusted reviewer can quote the marker inline before the real verdict", (t) => {
-	const f = reviewFixture(t);
-	const row = comment(1, "BLOCK");
-	row.body = `See \`<!-- agent-review\` in the diff.\n\n${row.body}`;
-	f.routes["issues/8/comments"].push(row);
-	const result = f.next();
-	assert.deepEqual(result.held, []);
-	assert.deepEqual(
-		result.sessions.map((s) => s.workspace),
-		["dev-1"],
-	);
-});
-
-test("a current-head BLOCK in a PR comment proposes rework once, including across a shared round", (t) => {
-	const f = reviewFixture(t);
-	f.routes["issues/8/comments"] = [
-		comment(1, "BLOCK"),
-		comment(2, "PASS", "b".repeat(40)),
-	];
-	const facts = readGitHubRound(f);
-	const reads = f.calls.length;
-	const result = f.next();
-	assert.equal(f.calls.slice(reads).filter(([bin]) => bin === "gh").length, 0);
-	assert.doesNotMatch(JSON.stringify([facts, result]), /PRIVATE|agent-review:/);
-	assert.deepEqual(
-		result.events.map((e) => e.type),
-		["changes-requested"],
-	);
-	assert.deepEqual(
-		result.sessions.map((s) => [s.workspace, s.pr, s.head]),
-		[["dev-1", 8, sha]],
-	);
-	assert.deepEqual(f.next().events, []);
-	const nextHead = "c".repeat(40);
-	f.routes[open][0].head.sha = nextHead;
-	f.routes[ci(nextHead)] = [];
-	f.routes["issues/8/comments"][0] = {
-		...comment(1, "BLOCK", nextHead),
-		updated_at: new Date(f.now).toISOString(),
-	};
-	assert.deepEqual(
-		f.next().events.map((e) => e.type),
-		["pr-head"],
-	);
-	f.routes["issues/8/comments"].push(comment(3, "BLOCK", nextHead));
-	assert.deepEqual(
-		f.next().events.map((e) => [e.type, e.head]),
-		[["changes-requested", nextHead]],
-	);
-});
-
-test("no block, old-head BLOCK and current-head PASS never request rework", (t) => {
-	const f = reviewFixture(t);
-	const comments = f.routes["issues/8/comments"];
-	for (const row of [
-		{ ...comment(1), body: `**BLOCK** Head: ${sha}` },
-		comment(2, "BLOCK", "b".repeat(40)),
-		comment(3, "PASS"),
-	]) {
-		comments.push(row);
-		const result = f.next();
-		assert.deepEqual(result.held, []);
-		assert.deepEqual(result.events, []);
-		assert.deepEqual(result.sessions, []);
-	}
-});
-
-test("the latest verdict on the same head wins even out of order and cancels queued rework", (t) => {
-	const f = reviewFixture(t);
-	const comments = f.routes["issues/8/comments"];
-	comments.push(comment(3, "PASS"), comment(2, "BLOCK"));
-	assert.deepEqual(f.next().events, []);
-	fillDevelopers(f, remote, 5);
-	fillDevelopers(f, "local", 10);
-	comments.push(comment(4, "BLOCK"));
-	assert.equal(f.next().sessions[0].placement, "queue");
-	comments.unshift({
-		...comment(5, "PASS"),
-		created_at: comment(4).created_at,
-		updated_at: comment(4).updated_at,
-	});
-	assert.deepEqual(f.next().sessions, []);
-	assert.deepEqual(f.next().sessions, []);
-});
-
-test("malformed verdicts hold only the affected PR and recover without replaying other work", (t) => {
-	const f = reviewFixture(t);
-	f.routes[children].push(issue(2));
-	f.routes[open].push(pull(9, 2));
-	f.routes["pulls/9/reviews"] = [];
-	f.routes["issues/9/comments"] = [comment(7, "BLOCK")];
-	const good = comment(1, "BLOCK");
-	for (const [i, body] of [
-		comment(1, "REJECT").body,
-		comment(1, "BLOCK", sha.slice(0, 7)).body,
-		good.body.replace("Verdict: BLOCK", "Verdict: BLOCK\nVerdict: PASS"),
-		good.body.replace("<!-- agent-review:end -->", ""),
-		`${good.body}\n${good.body}`,
-	].entries()) {
-		f.routes["issues/8/comments"] = [{ ...good, body }];
-		const result = f.next();
-		assert.deepEqual(result.held, [
-			{ item: "pr:8", issue: 1, reason: "invalid-review-block" },
-		]);
-		assert.deepEqual(
-			result.sessions.map((s) => s.workspace),
-			i === 0 ? ["dev-2"] : [],
-		);
-		assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
-	}
-	f.routes["issues/8/comments"] = [good, comment(good.id, "PASS")];
-	assert.deepEqual(f.next().held, [
-		{ item: "pr:8", issue: 1, reason: "conflict" },
-	]);
-	f.routes["issues/8/comments"] = [good];
-	assert.deepEqual(
-		f.next().sessions.map((s) => s.workspace),
-		["dev-1"],
-	);
-});
-
-test("a structured review body also counts and PASS cannot override native CHANGES_REQUESTED", (t) => {
+test("old verdicts and their missing or malformed markers cannot dispatch, block or clear work", (t) => {
 	const f = reviewFixture(t);
 	const reviews = f.routes["pulls/8/reviews"];
-	reviews.push({
-		...review(1, "b".repeat(40), "COMMENTED"),
-		id: 6_000_000_001,
-		body: comment(1, "BLOCK").body,
-	});
-	assert.deepEqual(f.next().held, [
-		{ item: "pr:8", issue: 1, reason: "conflict" },
-	]);
-	reviews[0].commit_id = sha;
-	const result = f.next();
-	assert.equal(result.events[0].type, "changes-requested");
-	assert.deepEqual(result.events[0].changes, ["review:6000000001"]);
-	f.routes["issues/8/comments"].push(comment(2, "PASS"));
-	assert.deepEqual(f.next().sessions, []);
-	reviews.push(review(2, sha));
-	const native = f.next();
-	assert.deepEqual(
-		native.events.map((e) => e.type),
-		["changes-requested"],
+	f.routes["issues/8/comments"].push(comment(2, "BLOCK"));
+	reviews.push(
+		{ ...review(3, sha, "COMMENTED"), body: comment(3, "BLOCK").body },
+		{ ...review(4, sha, "COMMENTED"), body: "<!-- agent-review:start -->" },
 	);
-	assert.equal(native.sessions[0].workspace, "dev-1");
+	const quiet = f.next();
+	assert.deepEqual(quiet.events, []);
+	assert.deepEqual(quiet.sessions, []);
+	assert.deepEqual(quiet.held, []);
+	reviews.push(review(5, sha));
+	f.routes["issues/8/comments"].push(comment(6, "PASS"));
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.workspace),
+		["dev-1"],
+	);
+	assert.deepEqual(f.next().events, []);
+	assert.ok(
+		!f.calls.some((call) =>
+			call.some((arg) => /issues\/8\/comments/.test(arg)),
+		),
+	);
 });
 
-test("a BLOCK during review is handed to development only after the reviewer leaves", (t) => {
+test("a cached independent verdict and old reservations never replay work or hide native requests", (t) => {
 	const f = reviewFixture(t);
-	f.agents.local = [agent("review-8")];
-	f.routes["issues/8/comments"].push(comment(1, "BLOCK"));
+	corrupt(
+		f,
+		({ pulls }) =>
+			Object.assign(pulls[8], {
+				reviewChat: "old",
+				reviewReserved: true,
+				reviewWorker: { dispatch: "old" },
+				queued: true,
+				handoff: true,
+				changes: ["comment:3"],
+			}),
+		"snapshot",
+	);
+	readGitHubRound(f);
+	corrupt(f, ({ pulls }) => {
+		pulls[8].changes = ["comment:3", "review:6"];
+	});
+	const old = f.next();
+	assert.deepEqual(old.sessions, []);
+	assert.deepEqual(old.events, []);
+	assert.deepEqual(old.held, []);
+	f.routes["pulls/8/reviews"] = [review(7, sha)];
+	readGitHubRound(f);
+	corrupt(f, ({ pulls }) => {
+		pulls[8].changes.push("review:8");
+	});
+	const update = f.next();
+	assert.deepEqual(update.events[0].changes, [7]);
+	assert.deepEqual(
+		update.sessions.map((s) => s.workspace),
+		["dev-1"],
+	);
+	assert.deepEqual(f.next().events, []);
+});
+
+test("a native rework request stays with its active developer and is never replayed", (t) => {
+	const f = reviewFixture(t);
+	f.agents.local.push(agent("dev-1-in-flight"));
+	f.routes["pulls/8/reviews"] = [review(7, sha)];
 	assert.deepEqual(f.next().sessions, []);
 	f.agents.local = [];
-	assert.deepEqual(
-		f.next().sessions.map((s) => s.workspace),
-		["dev-1"],
-	);
 	assert.deepEqual(f.next().sessions, []);
 });
 
-const chatId = "10000000-0000-4000-8000-000000000008";
-function openReviews(t, ...numbers) {
-	const f = fixture(t);
-	f.next();
-	for (const [i, number] of numbers.entries()) {
-		f.routes[children].push(issue(i + 1));
-		f.routes[open].push(pull(number, i + 1));
-		f.routes[`pulls/${number}/reviews`] = [];
-	}
-	return f;
-}
-
-function linkReview(f, number, id = chatId) {
-	const { botId, botName: name } = f.reviewer;
-	const ref = `AgoraIO-Extensions/agent-infra#${number}`;
-	const url = `https://github.com/AgoraIO-Extensions/agent-infra/pull/${number}`;
-	const item = {
-		owner: { botId, name },
-		assignee: { kind: "bot", botId, name },
-		chat: { kind: "chat", id, title: "PRIVATE" },
-		status: "waiting",
-		closedAt: null,
-		links: [{ kind: "pr", ref, pr: { number, ref, url } }],
-		description: "PRIVATE",
-	};
-	f.reviewer.items.push(item);
-	f.reviewChats.push({ id, closed: false });
-	f.agents.local.push({
-		...agent(name, "done"),
-		repo: undefined,
-		kind: "chat",
-		agent: "dsh",
-		orcaSessionId: id,
-	});
-	return item;
-}
-
-const dispatchId = (n) => `ctx_${String(n).padStart(12, "0")}`;
-function worker(f, number, id = dispatchId(number), parent = null) {
-	const record = {
-		dispatch: {
-			id,
-			status: "completed",
-			runId: "run_123456789abc",
-			followUpOf: parent,
-			followedBy: null,
-		},
-		worker: {
-			dispatchId: id,
-			startOptions: { agent: "dsh" },
-			worktreeId: `repo::/agent-infra/review-${number}`,
-		},
-		observation: { note: "PRIVATE" },
-	};
-	f.workers.set(id, record);
-	return record;
-}
-
-function linkWorker(f, number, kind = "home") {
-	const item = linkReview(f, number);
-	item.number = number + 100;
-	item.chat.kind = kind;
-	item.links.push({ kind: "dispatch", ref: dispatchId(number) });
-	f.agents.local.at(-1).agent = "codex";
-	if (f.reviewChats.length > 1) {
-		f.reviewChats.pop();
-		f.agents.local.pop();
-	}
-	worker(f, number);
-	return item;
-}
-
-for (const kind of ["home", "chat"]) {
-	test(`a shared ${kind} routes each PR to its own review worker, including follow-ups`, (t) => {
-		const f = openReviews(t, 8, 9);
-		const [a, b] = f.routes[open];
-		const proposals = f.next();
-		assert.deepEqual(
-			proposals.sessions.map((s) => [
-				s.pr,
-				s.kind,
-				s.bot,
-				Object.hasOwn(s, "chat"),
-			]),
-			[
-				[8, "worker", "独立评审", false],
-				[9, "worker", "独立评审", false],
-			],
-		);
-		const first = linkWorker(f, 8, kind);
-		linkWorker(f, 9, kind);
-		const registered = f.next();
-		assert.deepEqual(registered.held, []);
-		assert.deepEqual(registered.events, []);
-		assert.deepEqual(registered.sessions, []);
-		f.workers.get(dispatchId(8)).dispatch.followedBy = dispatchId(18);
-		worker(f, 8, dispatchId(18), dispatchId(8));
-		a.head.sha = "b".repeat(40);
-		b.head.sha = "c".repeat(40);
-		f.routes[ci(a.head.sha)] = f.routes[ci(b.head.sha)] = [];
-		const updated = f.next();
-		assert.deepEqual(updated.held, []);
-		assert.deepEqual(updated.sessions, []);
-		assert.deepEqual(
-			updated.events.map((e) => [
-				e.type,
-				e.pr,
-				e.head,
-				e.bot,
-				e.chat,
-				e.item,
-				e.dispatch,
-			]),
-			[
-				["pr-head", 8, a.head.sha, "独立评审", chatId, 108, dispatchId(18)],
-				["pr-head", 9, b.head.sha, "独立评审", chatId, 109, dispatchId(9)],
-			],
-		);
-		assert.doesNotMatch(JSON.stringify(updated), /PRIVATE/);
-		// Orca may only link the original Dispatch, or also link its successor.
-		first.links.unshift({ kind: "dispatch", ref: dispatchId(18) });
-		const quiet = f.next();
-		assert.deepEqual(quiet.events, []);
-		assert.deepEqual(quiet.held, []);
-		assert.deepEqual(quiet.sessions, []);
-	});
-}
-
-test("a missing or conflicting worker holds only that PR and preserves the pending head", (t) => {
-	const f = openReviews(t, 8, 9);
-	const item = linkWorker(f, 8);
-	linkWorker(f, 9);
-	f.next();
-	const head = "b".repeat(40);
-	for (const pr of f.routes[open]) pr.head.sha = head;
-	f.routes[ci(head)] = [];
-	const unaffected = [];
-	function hold() {
-		const result = f.next();
-		assert.deepEqual(
-			result.held.map((h) => h.item),
-			["pr:8"],
-		);
-		assert.deepEqual(result.sessions, []);
-		assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
-		unaffected.push(...result.events.map((e) => e.pr));
-	}
-	const link = item.links.pop();
-	hold();
-	item.links.push(link);
-	item.number += 2;
-	hold();
-	item.number -= 2;
-	link.ref = "PRIVATE";
-	hold();
-	assert.ok(!f.calls.some((call) => call.includes("PRIVATE")));
-	link.ref = dispatchId(8);
-	f.workers.delete(link.ref);
-	hold();
-	const record = worker(f, 8);
-	record.dispatch.status = "failed";
-	hold();
-	record.dispatch.status = "completed";
-	record.dispatch.followUpOf = link.ref;
-	hold();
-	record.dispatch.followUpOf = null;
-	record.worker.startOptions.agent = "codex";
-	hold();
-	record.worker.startOptions.agent = "dsh";
-	record.dispatch.followedBy = dispatchId(18);
-	const next = worker(f, 80, dispatchId(18), link.ref);
-	hold();
-	next.worker.worktreeId = record.worker.worktreeId;
-	next.dispatch.followedBy = link.ref;
-	hold();
-	next.dispatch.followedBy = null;
-	next.dispatch.followUpOf = null;
-	hold();
-	next.dispatch.followUpOf = link.ref;
-	next.dispatch.runId = "run_fedcba987654";
-	hold();
-	next.dispatch.runId = record.dispatch.runId;
-	assert.deepEqual(unaffected, [9]);
-	assert.deepEqual(
-		f.next().events.map((e) => [e.type, e.pr, e.head, e.dispatch]),
-		[["pr-head", 8, head, dispatchId(18)]],
-	);
-	assert.deepEqual(f.next().events, []);
-});
-
-test("a shared Item or Dispatch is not a shared coordinator", (t) => {
-	const f = openReviews(t, 8, 9);
-	const a = linkWorker(f, 8);
-	const b = linkWorker(f, 9);
-	for (const key of ["number", "links"]) {
-		const original = b[key];
-		b[key] = key === "number" ? a.number : [b.links[0], a.links[1]];
-		const result = f.next();
-		assert.deepEqual(
-			result.held.map((h) => h.item),
-			["pr:8", "pr:9"],
-		);
-		assert.deepEqual(result.sessions, []);
-		b[key] = original;
-	}
-	assert.deepEqual(f.next().held, []);
-});
-
-test("only the exact live review worker may share the reservation with its coordinator", (t) => {
-	const f = openReviews(t, 8);
-	const [pr] = f.routes[open];
-	linkWorker(f, 8);
-	const record = f.workers.get(dispatchId(8));
-	record.dispatch.status = "dispatched";
-	const live = {
-		...agent("review-8"),
-		agent: "dsh",
-		orcaSessionId: "worker-8",
-		worktreeId: record.worker.worktreeId,
-	};
-	record.terminalResource = { endpointIncarnation: "structured:worker-8" };
-	f.agents.local.push(live);
-	const opened = f.next();
-	assert.deepEqual(opened.held, []);
-	assert.deepEqual(opened.sessions, []);
-	pr.head.sha = "b".repeat(40);
-	f.routes[ci(pr.head.sha)] = [];
-	live.orcaSessionId = "another";
-	assert.equal(f.next().held[0].reason, "review-chat-conflict");
-	live.orcaSessionId = "worker-8";
-	f.agents[remote].push(agent("review-8"));
-	assert.equal(f.next().held[0].reason, "review-chat-conflict");
-	f.agents[remote] = [];
-	const updated = f.next();
-	assert.deepEqual(updated.sessions, []);
-	assert.deepEqual(
-		updated.events.map((e) => e.dispatch),
-		[dispatchId(8)],
-	);
-	assert.deepEqual(f.next().events, []);
-});
-
-test("a legacy checkpoint upgrades in the same chat without losing a blocked head", (t) => {
-	const f = openReviews(t, 8);
-	const item = linkReview(f, 8);
-	f.next();
-	f.routes["issues/8/comments"] = [comment(3, "BLOCK")];
-	assert.equal(f.next().sessions[0].workspace, "dev-1");
-	const [pr] = f.routes[open];
-	pr.head.sha = "b".repeat(40);
-	f.routes[ci(pr.head.sha)] = [];
-	item.number = 108;
-	item.links.push({ kind: "dispatch", ref: dispatchId(8) });
-	f.agents.local[0].agent = "codex";
-	assert.equal(f.next().held[0].reason, "review-chat-unreadable");
-	worker(f, 8);
-	const updated = f.next();
-	assert.deepEqual(updated.sessions, []);
-	assert.deepEqual(
-		updated.events.map((e) => [e.chat, e.item, e.dispatch, e.head]),
-		[[chatId, 108, dispatchId(8), pr.head.sha]],
-	);
-	assert.deepEqual(f.next().events, []);
-});
-
-test("an open dsh chat with a done turn keeps its PR across a GitHub BLOCK and a new head", (t) => {
-	const f = openReviews(t, 8);
-	const [pr] = f.routes[open];
-	linkReview(f, 8);
-	const opened = f.next();
-	assert.deepEqual(opened.sessions, []);
-	assert.deepEqual(opened.held, []);
-	const calls = f.calls.filter(([, command]) => command === "bot");
-	assert.equal(calls.length, 1);
-	assert.equal(
-		calls[0].slice(1).join(" "),
-		"bot item list --bot 独立评审 --all --link https://github.com/AgoraIO-Extensions/agent-infra/pull/8 --environment local --json",
-	);
-	f.routes[ci(sha)] = [workflow(1)];
-	assert.deepEqual(f.next().events, []);
-	f.routes["issues/8/comments"] = [comment(3, "BLOCK")];
-	assert.deepEqual(
-		f.next().sessions.map((s) => s.workspace),
-		["dev-1"],
-	);
-	pr.head.sha = "b".repeat(40);
-	f.routes[ci(pr.head.sha)] = [];
-	const updated = f.next();
-	assert.deepEqual(updated.sessions, []);
-	assert.deepEqual(
-		updated.events.map((e) => [e.type, e.issue, e.pr, e.head, e.bot, e.chat]),
-		[["pr-head", 1, 8, pr.head.sha, "独立评审", chatId]],
-	);
-	assert.doesNotMatch(JSON.stringify(updated), /PRIVATE/);
-	assert.deepEqual(f.next().events, []);
-	pr.draft = true;
-	pr.head.sha = "c".repeat(40);
-	f.routes[ci(pr.head.sha)] = [];
-	assert.deepEqual(f.next().events, []);
-	pr.draft = false;
-	assert.deepEqual(
-		f.next().events.map((e) => [e.head, e.chat]),
-		[[pr.head.sha, chatId]],
-	);
-});
-
-for (const [status, cache] of [
-	["in_progress", "present"],
-	["needs_you", "present"],
-	["waiting", "null"],
-	["in_progress", "null"],
-	["needs_you", "absent"],
-	["planned", "absent"],
-]) {
-	test(`open review item ${status} with ${cache} PR snapshot reuses its chat once per head`, (t) => {
-		const f = openReviews(t, 8);
-		const item = linkReview(f, 8);
-		item.status = status;
-		if (cache === "null") item.links[0].pr = null;
-		if (cache === "absent") delete item.links[0].pr;
-		const opened = f.next();
-		assert.deepEqual(opened.held, []);
-		assert.deepEqual(opened.sessions, []);
-		assert.deepEqual(opened.events, []);
-		const head = "b".repeat(40);
-		f.routes[open][0].head.sha = head;
-		f.routes[ci(head)] = [];
-		const updated = f.next();
-		assert.deepEqual(updated.held, []);
-		assert.deepEqual(updated.sessions, []);
-		assert.deepEqual(
-			updated.events.map((e) => [e.type, e.pr, e.head, e.bot, e.chat]),
-			[["pr-head", 8, head, "独立评审", chatId]],
-		);
-		const repeated = f.next();
-		assert.deepEqual(repeated.events, []);
-		assert.deepEqual(repeated.sessions, []);
-	});
-}
-
-test("a chat first seen during BLOCK remains reserved when its link disappears at the next head", (t) => {
-	const f = openReviews(t, 8);
-	const [pr] = f.routes[open];
-	pr.labels = [{ name: "agent:kiro" }];
-	const item = linkReview(f, 8);
-	f.routes["issues/8/comments"] = [comment(3, "BLOCK")];
-	assert.deepEqual(
-		f.next().sessions.map((s) => s.workspace),
-		["dev-1"],
-	);
-	pr.head.sha = "b".repeat(40);
-	f.routes[ci(pr.head.sha)] = [];
-	f.reviewer.items = [];
-	const missing = f.next();
-	assert.deepEqual(missing.sessions, []);
-	assert.deepEqual(missing.held, [
-		{ item: "pr:8", issue: 1, reason: "review-chat-missing" },
-	]);
-	f.reviewer.items = [item];
-	assert.deepEqual(
-		f.next().events.map((e) => [e.type, e.head, e.chat]),
-		[["pr-head", pr.head.sha, chatId]],
-	);
-	assert.deepEqual(f.next().events, []);
-});
-
-test("a review source failure cannot suppress GitHub rework or assign dsh to review its own PR", (t) => {
-	const f = openReviews(t, 8, 9);
-	f.routes["issues/8/comments"] = [comment(1, "BLOCK")];
-	f.routes[open][1].labels = [{ name: "agent:dsh" }];
-	linkReview(f, 9);
-	const local = f.agents.local;
-	delete f.agents.local;
-	const rework = f.next();
-	assert.deepEqual(
-		rework.sessions.map((s) => [s.workspace, s.placement]),
-		[["dev-1", remote]],
-	);
-	f.agents.local = local;
-	const conflict = f.next();
-	assert.deepEqual(conflict.held, [
-		{ item: "pr:9", issue: 2, reason: "review-chat-conflict" },
-	]);
-	assert.deepEqual(conflict.sessions, []);
-	assert.deepEqual(conflict.events, []);
-});
-
-test("only a unique open review item can route a new head; bad records hold that PR until recovery", (t) => {
-	const f = openReviews(t, 8);
-	const item = linkReview(f, 8);
-	f.next();
-	const head = "b".repeat(40);
-	f.routes[open][0].head.sha = head;
-	f.routes[ci(head)] = [];
-	f.routes[children].push(issue(2));
-	f.routes[open].push(pull(9, 2));
-	f.routes["pulls/9/reviews"] = [];
-	const link = item.links[0];
-	// Inject bad results even when the caller used the correct --link filter.
-	const run = f.run;
-	f.run = (bin, args) =>
-		args[0] === "bot" && args.includes(link.pr.url)
-			? JSON.stringify({ ok: true, result: f.reviewer })
-			: run(bin, args);
-	const unaffected = [];
-	function expectHold(reason, ...items) {
-		f.reviewer.items = items;
-		const result = f.next();
-		assert.deepEqual(result.held, [
-			{ item: "pr:8", issue: 1, reason: `review-chat-${reason}` },
-		]);
-		assert.equal(
-			result.events.some((e) => e.pr === 8),
-			false,
-		);
-		unaffected.push(...result.sessions.map((s) => s.pr));
-		assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
-	}
-	for (const status of ["done", "canceled"]) {
-		expectHold("closed", { ...item, status, closedAt: start });
-		expectHold("closed", { ...item, status, links: [{ ...link, pr: null }] });
-	}
-	expectHold("missing");
-	expectHold("conflict", item, item);
-	for (const patch of [
-		{ owner: { ...item.owner, botId: "other" } },
-		{ owner: { ...item.owner, name: "独立评审助手" } },
-		{ assignee: { ...item.assignee, name: "独立评审助手" } },
-		{ links: [{ ...link, ref: undefined }] },
-		{ links: [{ kind: "pr", pr: null }] },
-		{ links: [{ ...link, ref: `${link.ref}0`, pr: null }] },
-		{ links: [{ ...link, kind: "url" }] },
-		{ links: [link, { ...link, pr: null }] },
-		{ links: [{ ...link, ref: "other/agent-infra#8" }] },
-		{ links: [{ ...link, ref: "other/agent-infra#8", pr: null }] },
-		{ links: [{ ...link, pr: { ...link.pr, ref: "other/agent-infra#8" } }] },
-		{ links: [{ ...link, pr: { ...link.pr, url: `${link.pr.url}0` } }] },
-		{ links: [{ ...link, pr: { ...link.pr, number: 80 } }] },
-		{ chat: { ...item.chat, kind: "home" } },
-		{ chat: { ...item.chat, id: "20000000-0000-4000-8000-000000000008" } },
-	])
-		expectHold("conflict", { ...item, ...patch });
-	for (const status of ["unknown", "in-progress", "needs-you"])
-		expectHold("unreadable", { ...item, status });
-	const [chat] = f.reviewChats;
-	chat.closed = true;
-	expectHold("missing", item);
-	chat.closed = false;
-	f.agents.local[0].agent = "codex";
-	expectHold("missing", item);
-	f.agents.local[0].agent = "dsh";
-	f.agents.local[0].workspace = "独立评审助手";
-	expectHold("missing", item);
-	f.agents.local[0].workspace = "独立评审";
-	assert.deepEqual(unaffected, [9]);
-	f.reviewer.items = [
-		{ ...item, status: "needs_you", links: [{ ...link, pr: null }] },
-	];
-	const recovered = f.next();
-	assert.deepEqual(
-		recovered.events.map((e) => [e.pr, e.head, e.chat]),
-		[[8, head, chatId]],
-	);
-	assert.deepEqual(recovered.sessions, []);
-	assert.deepEqual(f.next().events, []);
-});
-
-test("an unconfirmed chat is never recreated on CI, rework or a new head", (t) => {
-	const f = openReviews(t, 8);
-	// An unrelated item, identical titles and prefix matches are not links.
-	const unrelated = linkReview(f, 80);
-	unrelated.chat.title = "agent-infra PR #8";
-	f.agents.local.push(agent("review-80"), agent("review-8.other"));
-	const opened = f.next();
-	assert.deepEqual(
-		opened.sessions.map((s) => [s.bot, s.kind, Object.hasOwn(s, "chat")]),
-		[["独立评审", "worker", false]],
-	);
-	f.routes[ci(sha)] = [workflow(1)];
-	assert.deepEqual(f.next().sessions, []);
-	f.routes["pulls/8/reviews"].push(review(1, sha));
-	assert.equal(f.next().sessions[0].workspace, "dev-1");
-	const head = "b".repeat(40);
-	f.routes[open][0].head.sha = head;
-	f.routes[ci(head)] = [];
-	const unconfirmed = f.next();
-	assert.deepEqual(unconfirmed.sessions, []);
-	assert.equal(unconfirmed.held[0].reason, "review-chat-missing");
-	const id = "10000000-0000-4000-8000-000000000009";
-	linkReview(f, 8, id);
-	assert.deepEqual(
-		f.next().events.map((e) => [e.type, e.chat]),
-		[["pr-head", id]],
-	);
-	assert.deepEqual(f.next().events, []);
-});
-
-test("one legacy chat cannot own two PRs or compete with a live legacy reviewer", (t) => {
-	const f = openReviews(t, 8, 9);
-	f.routes[children].push(issue(3));
-	linkReview(f, 8);
-	linkReview(f, 9);
-	f.agents.local.pop();
-	f.reviewChats.pop();
-	const shared = f.next();
-	assert.deepEqual(
-		shared.held.map((h) => h.item),
-		["pr:8", "pr:9"],
-	);
-	assert.deepEqual(
-		shared.sessions.map((s) => s.workspace),
-		["dev-3"],
-	);
-	f.reviewer.items.pop();
-	f.agents[remote].push(agent("review-8"), agent("review-9"));
-	const legacy = f.next();
-	assert.deepEqual(legacy.held, [
-		{ item: "pr:8", issue: 1, reason: "review-chat-conflict" },
-	]);
-	assert.deepEqual(legacy.sessions, []);
-});
-
-test("a closed first record disappearing cannot authorize a replacement after a deferred handoff", (t) => {
-	const f = openReviews(t, 8);
-	f.agents[remote] = [agent("dev-1")];
-	assert.deepEqual(f.next().sessions, []);
-	const item = linkReview(f, 8);
-	item.closedAt = start;
-	item.status = "done";
-	assert.equal(f.next().held[0].reason, "review-chat-closed");
-	f.agents[remote] = [];
-	f.reviewer.items = [];
-	const missing = f.next();
-	assert.deepEqual(missing.sessions, []);
-	assert.equal(missing.held[0].reason, "review-chat-missing");
-});
-
-test("incomplete bot reads isolate the affected PR without exposing messages or replaying the other PR", (t) => {
-	const f = openReviews(t, 8, 9);
-	const run = f.run;
-	let broken = true;
-	f.run = (bin, args) => {
-		if (
-			args[0] !== "bot" ||
-			!args.includes("https://github.com/AgoraIO-Extensions/agent-infra/pull/8")
-		)
-			return run(bin, args);
-		if (broken) throw new Error("PRIVATE");
-		return JSON.stringify({
-			ok: true,
-			result: { ...f.reviewer, nextCursor: "PRIVATE" },
-		});
-	};
-	for (const expected of [[9], []]) {
-		const result = f.next();
-		assert.deepEqual(result.held, [
-			{ item: "pr:8", issue: 1, reason: "review-chat-unreadable" },
-		]);
-		assert.deepEqual(
-			result.sessions.map((s) => s.pr),
-			expected,
-		);
-		assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
-		broken = false;
-	}
-	f.run = run;
-	assert.deepEqual(
-		f.next().sessions.map((s) => s.pr),
-		[8],
-	);
-	assert.deepEqual(f.next().events, []);
-});
-
-test("opening, updating, requesting changes and reviewing again use the current head and separate models", (t) => {
+test("PR events follow the current head without a review worker for any implementation model", (t) => {
 	const f = fixture(t);
 	f.routes[children] = [issue(6017)];
 	f.next();
@@ -1380,11 +626,8 @@ test("opening, updating, requesting changes and reviewing again use the current 
 		opened.events.map((e) => e.type),
 		["pr-opened"],
 	);
-	assert.deepEqual(
-		opened.sessions.map((s) => [s.workspace, s.agent, s.head, s.placement]),
-		[["review-6024", "dsh", sha, "local"]],
-	);
-	linkReview(f, 6024);
+	assert.deepEqual(opened.sessions, []);
+	assert.equal(opened.events[0].head, sha);
 	assert.equal(f.next().events.length, 0);
 	const newHead = "b".repeat(40);
 	pr.head.sha = newHead;
@@ -1396,7 +639,7 @@ test("opening, updating, requesting changes and reviewing again use the current 
 		["pr-head"],
 	);
 	assert.equal(updated.events[0].head, newHead);
-	assert.equal(updated.events[0].chat, chatId);
+	assert.equal(updated.events[0].chat, undefined);
 	assert.deepEqual(updated.sessions, []);
 	reviews.push(review(2, newHead), review(3, newHead, "COMMENTED"));
 	const rework = f.next();
@@ -1412,8 +655,8 @@ test("opening, updating, requesting changes and reviewing again use the current 
 	reviews.push(review(4, newHead, "APPROVED"));
 	const resumed = f.next();
 	assert.deepEqual(
-		resumed.events.map((e) => [e.type, e.chat]),
-		[["review-updated", chatId]],
+		resumed.events.map((e) => e.type),
+		["review-updated"],
 	);
 	assert.deepEqual(resumed.sessions, []);
 	f.routes[children].push(issue(6021), issue(6022));
@@ -1424,16 +667,19 @@ test("opening, updating, requesting changes and reviewing again use the current 
 	f.routes["pulls/6026/reviews"] = [];
 	f.routes[open].push({ ...pull(6027, 6022), labels: [{ name: "agent:dsh" }] });
 	f.routes["pulls/6027/reviews"] = [];
+	const others = f.next();
 	assert.deepEqual(
-		f.next().sessions.map((s) => [s.workspace, s.agent, s.bot, s.kind]),
-		[
-			["review-6026", "dsh", "独立评审", "worker"],
-			["review-6027", "codex", undefined, "worker"],
-		],
+		others.events.map((e) => e.pr),
+		[6026, 6027],
+	);
+	assert.deepEqual(others.sessions, []);
+	assert.deepEqual(others.held, []);
+	assert.ok(
+		f.calls.every(([bin, command]) => bin === "gh" || command === "agent"),
 	);
 });
 
-test("an active owner takes PR and CI changes without another session; hand off after development ends", (t) => {
+test("PR and CI changes never schedule a handoff after development ends", (t) => {
 	const f = fixture(t);
 	f.next();
 	f.routes[children] = [issue(6017)];
@@ -1442,10 +688,7 @@ test("an active owner takes PR and CI changes without another session; hand off 
 	f.agents[remote] = [agent("dev-6017-coordinate")];
 	assert.deepEqual(f.next().sessions, []);
 	f.agents[remote] = [];
-	assert.deepEqual(
-		f.next().sessions.map((s) => s.workspace),
-		["review-6024"],
-	);
+	assert.deepEqual(f.next().sessions, []);
 	f.agents.local = [agent("review-6024", "idle")];
 	f.routes[ci(sha)] = [workflow(9)];
 	assert.equal(f.next().sessions.length, 0);
@@ -1460,10 +703,10 @@ test("an active owner takes PR and CI changes without another session; hand off 
 		ciChange.events[0].ci.map((r) => [r.id, r.attempt, r.status]),
 		[[9, 2, "in_progress"]],
 	);
-	assert.equal(ciChange.sessions[0].workspace, "review-6024");
+	assert.deepEqual(ciChange.sessions, []);
 });
 
-test("draft PRs suppress duplicate development and do not start review until ready", (t) => {
+test("draft PRs suppress duplicate development and only emit the open event when ready", (t) => {
 	const f = fixture(t);
 	f.next();
 	f.routes[children] = [issue(6017)];
@@ -1471,7 +714,9 @@ test("draft PRs suppress duplicate development and do not start review until rea
 	f.routes["pulls/6024/reviews"] = [];
 	assert.equal(f.next().sessions.length, 0);
 	f.routes[open][0].draft = false;
-	assert.equal(f.next().sessions[0].workspace, "review-6024");
+	const ready = f.next();
+	assert.equal(ready.events[0].type, "pr-opened");
+	assert.deepEqual(ready.sessions, []);
 });
 
 const merged = (number, primary, at = start + interval) => ({
@@ -1649,11 +894,16 @@ test("missing, stale or conflicting shared fields freeze only affected items, th
 	assert.ok(result.held.every((h) => h.reason));
 	assert.equal(f.calls.slice(reads).filter((c) => c[0] === "gh").length, 0);
 	const recovery = f.next();
+	assert.deepEqual(
+		recovery.events
+			.filter((e) => e.type === "pr-opened")
+			.map((e) => e.pr)
+			.sort(),
+		[8, 9],
+	);
 	assert.deepEqual(recovery.sessions.map((s) => s.workspace).sort(), [
 		"dev-1",
 		"dev-2",
-		"review-8",
-		"review-9",
 	]);
 	assert.equal(f.next().events.length, 0);
 });
@@ -1758,8 +1008,7 @@ function cliFixture(t) {
 		bin(
 			"orca",
 			`case "$1 $2" in
-  "bot item") printf '%s' '${JSON.stringify({ ok: true, result: f.reviewer })}' ;;
-  "agent list") printf '%s' '${JSON.stringify({ ok: true, result: { agents: f.openAgents("local"), truncated: false } })}' ;;
+  "agent list") printf '%s' '${JSON.stringify({ ok: true, result: { agents: f.agents.local, truncated: false } })}' ;;
   *) exit 2 ;;
 esac`,
 		);
@@ -1936,8 +1185,11 @@ test("multiple pending results for the same workspace cannot create duplicate wo
 	f.routes["pulls/8/reviews"] = [review(3, sha)];
 	f.routes["pulls/9/reviews"] = [review(4, sha)];
 	const result = f.next();
-	assert.ok(result.sessions.length <= 1);
-	assert.ok(result.held.some((h) => h.reason === "conflict"));
+	assert.deepEqual(result.sessions, []);
+	assert.deepEqual(result.held, [
+		{ item: "pr:8", issue: 1, reason: "conflict" },
+		{ item: "pr:9", issue: 1, reason: "conflict" },
+	]);
 });
 
 test("precheck CLI wakes on each supported PR and pilot transition using the published round", async (t) => {
@@ -1953,21 +1205,17 @@ test("precheck CLI wakes on each supported PR and pilot transition using the pub
 		if (workspace) assert.equal(sessions[0].workspace, workspace);
 		else {
 			assert.deepEqual(sessions, []);
-			assert.equal(events[0].chat, chatId);
+			assert.equal(events[0].chat, undefined);
 		}
 		f.now += interval;
 	}
 	const pr = pull(6004, 6001);
 	f.routes[open] = [pr];
 	f.routes["pulls/6004/reviews"] = [];
-	await expectEvent("pr-opened", "review-6004");
-	linkReview(f, 6004);
-	f.publishOrca();
+	await expectEvent("pr-opened");
 	pr.head.sha = "b".repeat(40);
 	f.routes[ci(pr.head.sha)] = [];
 	await expectEvent("pr-head");
-	f.routes["issues/6004/comments"] = [comment(8, "BLOCK", pr.head.sha)];
-	await expectEvent("changes-requested", "dev-6001");
 	f.routes["pulls/6004/reviews"] = [review(8, pr.head.sha)];
 	await expectEvent("changes-requested", "dev-6001");
 	f.routes[open] = [];

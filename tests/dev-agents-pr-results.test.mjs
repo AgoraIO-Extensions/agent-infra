@@ -363,7 +363,7 @@ test("a check without exact job evidence and an independent cancellation are pre
 	assert.equal(h.wakes(OWNER).length, 1);
 });
 
-test("handling a CI success does not consume the independent review action or another PR", async (t) => {
+test("handling a CI success leaves no review reminder and still reports another PR", async (t) => {
 	const { h, call, native, pull, check, world } = fixture(t);
 	native.conclusion = "success";
 	pull.checkResults = [check()];
@@ -383,10 +383,9 @@ test("handling a CI success does not consume the independent review action or an
 	);
 	await h.round(at(BASE + 1000));
 	const notices = h.notices(OWNER);
-	assert.equal(notices.length, 2);
-	assert.match(
-		notices.find((notice) => notice.key === "pr-43").text,
-		/独立评审/,
+	assert.deepEqual(
+		notices.map((notice) => notice.key),
+		["pr-45"],
 	);
 	assert.match(
 		notices.find((notice) => notice.key === "pr-45").text,

@@ -4,7 +4,6 @@ import { pathToFileURL } from "node:url";
 const PRIMARY_ISSUE_KEYWORD = /^\s*(?:(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)|refs)\s+#(\d+)\b/gim;
 const PROVENANCE_BLOCK = /<!--\s*agent-provenance:start\s*-->\s*([\s\S]*?)\s*<!--\s*agent-provenance:end\s*-->/g;
 const CLAIM_BLOCK = /<!--\s*agent-claim:start\s*-->\s*([\s\S]*?)\s*<!--\s*agent-claim:end\s*-->/g;
-const REVIEW_BLOCK = /(?:^|\n)[ \t]*<!--\s*agent-review:start\s*-->[ \t]*\r?\n([^\r\n]+\r?\n[^\r\n]+)\r?\n[ \t]*<!--\s*agent-review:end\s*-->\s*$/g;
 const COMMENT_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
 function labelNames(labels = []) {
@@ -33,20 +32,7 @@ export function extractAgentSessionId(body) {
   return typeof session === "string" && session.length > 0 ? session : null;
 }
 
-// Ordinary discussion has no verdict. An attempted but broken footer is ambiguous.
-export function parseReviewBlock(body) {
-  const markers = String(body ?? "").match(/^[ \t]*<!--\s*agent-review\b/gim);
-  if (!markers) return null;
-  const values = parseKeyValueBlock(body, REVIEW_BLOCK);
-  if (
-    markers.length !== 2 ||
-    !["BLOCK", "PASS"].includes(values?.Verdict) ||
-    !/^[0-9a-f]{40}$/.test(values?.Head ?? "")
-  ) throw new Error("invalid-review-block");
-  return { verdict: values.Verdict, head: values.Head };
-}
-
-// Shared by Issue handoffs and PR verdicts. Keep the reason for Issue Gate diagnostics.
+// Shared by Issue handoffs and native PR reviews. Keep the reason for Issue Gate diagnostics.
 export function commentRejectionReason(subject, comment) {
   const author = subject?.user;
   const commenter = comment?.user;
