@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { attach, mount } from "./support/pilot-control-boundary.mjs";
 import { fixture } from "./support/pilot-control-fixture.mjs";
 import {
@@ -18,9 +19,7 @@ import {
 const { initialControl } = await import(
 	"../deploy/ack/runners/pilot-initial.ts"
 );
-const { pilotDigest, pilotNamespace, pilotOidcUser } = await import(
-	"../deploy/ack/pilot-version.ts"
-);
+const { pilotDigest } = await import("../deploy/ack/pilot-version.ts");
 const { approvalName, journalName, controlClient } = await import(
 	"../deploy/ack/runners/pilot-control.ts"
 );
@@ -28,7 +27,7 @@ const { pilotRegistration } = await import(
 	"../deploy/ack/runners/pilot-registration.ts"
 );
 const { measure } = await import("../deploy/ack/runners/pilot-measure.ts");
-const { fourEntryAccess, fourEntryRules } = await import(
+const { fourEntryAccess } = await import(
 	"../deploy/ack/runners/four-entry-access.ts"
 );
 const { custody, approvedVersion, checkedHistory } = await import(
@@ -623,7 +622,102 @@ test("zero inventory and permanently barred name, independently witnessed first 
 	}
 });
 
-// Use the simulated live Role for material SARs. Keep the real custody query.
+// Fixed fixture grants, independent of retained() and fourEntryRules().
+const pilotOidcUser =
+	"github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production";
+const pilotNamespace = "agent-infra-deployer";
+const business = "agent-infra";
+const logs = "agent-infra-deploy-logs";
+const postgres = "agent-infra-postgres-0";
+const publication = "agent-infra-template-publication-authority";
+const materialPatch = [
+	"production-secret-baseline",
+	"production-preflight-results",
+];
+const materialRead = ["production-deployer", ...materialPatch];
+const expectedRules = [
+	{
+		apiGroups: [""],
+		resources: ["secrets"],
+		resourceNames: materialRead,
+		verbs: ["get"],
+	},
+	{
+		apiGroups: [""],
+		resources: ["secrets"],
+		resourceNames: materialPatch,
+		verbs: ["patch"],
+	},
+];
+// An absent name here denotes the exact unnamed review, never a wildcard.
+const retainedGrants = [
+	...["get", "list", "create", "update", "delete"].map((verb) => ({
+		namespace: business,
+		resource: "secrets",
+		verb,
+	})),
+	...["get", "update"].map((verb) => ({
+		namespace: business,
+		resource: "secrets",
+		verb,
+		name: publication,
+	})),
+	{ namespace: business, resource: "pods", verb: "get", name: postgres },
+	{
+		namespace: business,
+		resource: "pods",
+		verb: "create",
+		name: postgres,
+		subresource: "exec",
+	},
+	{ namespace: business, resource: "pods", verb: "get", subresource: "log" },
+	{ namespace: business, resource: "pods", verb: "list" },
+	{ namespace: business, resource: "events", verb: "list" },
+	{ namespace: business, group: "apps", resource: "deployments", verb: "list" },
+	{ namespace: business, group: "batch", resource: "jobs", verb: "list" },
+	{ namespace: "agent-infra-helm-history", resource: "secrets", verb: "list" },
+	...["get", "list", "create", "patch", "delete"].map((verb) => ({
+		namespace: logs,
+		resource: "secrets",
+		verb,
+	})),
+];
+
+function permitsFour(spec, narrowed) {
+	const a = spec?.resourceAttributes;
+	if (
+		!a ||
+		!isDeepStrictEqual(spec, {
+			user: pilotOidcUser,
+			groups: ["system:authenticated"],
+			resourceAttributes: a,
+		})
+	)
+		return false;
+	if (a.namespace !== pilotNamespace)
+		return retainedGrants.some((grant) => isDeepStrictEqual(a, grant));
+	// The initial unscoped Secret Role loses list and unrestricted get/patch.
+	const { verb, name } = a;
+	if (
+		!isDeepStrictEqual(a, {
+			namespace: pilotNamespace,
+			resource: "secrets",
+			verb,
+			...(name && { name }),
+		})
+	)
+		return false;
+	if (!narrowed)
+		return (
+			["get", "list", "patch"].includes(verb) &&
+			(name === undefined || typeof name === "string")
+		);
+	return (
+		(verb === "get" && materialRead.includes(name)) ||
+		(verb === "patch" && materialPatch.includes(name))
+	);
+}
+
 function fourTarget(control, reserve, witness) {
 	const apiGroup = "rbac.authorization.k8s.io";
 	const metadata = (name) => ({
@@ -672,22 +766,30 @@ function fourTarget(control, reserve, witness) {
 		legacyLogs: [],
 	}));
 	const ok = (value) => ({ status: 0, stdout: JSON.stringify(value) });
-	function kubectl([command, kind, name, ...args], input, counts) {
+	const namespaces = new Map([
+		[pilotNamespace, control.namespaceUid],
+		[business, "prod"],
+		[logs, "logs"],
+	]);
+	function kubectl(argv, input, counts) {
 		counts.requests++;
+		const [command, kind, name] = argv;
 		if (command === "get") {
-			if (kind === "rolebindings")
+			const materialScope = ["-n", pilotNamespace, "-o", "json"];
+			if (kind === "rolebindings") {
+				assert.deepEqual(argv, ["get", "rolebindings", ...materialScope]);
 				return ok({ kind: "RoleBindingList", items: [link] });
-			if (kind === "role") return ok(role);
-			assert.equal(kind, "namespace");
-			const uid = {
-				[pilotNamespace]: control.namespaceUid,
-				"agent-infra": "prod",
-				"agent-infra-deploy-logs": "logs",
-			}[name];
+			}
+			if (kind === "role") {
+				assert.deepEqual(argv, ["get", "role", "materials", ...materialScope]);
+				return ok(role);
+			}
+			assert.deepEqual(argv, ["get", "namespace", name, "-o", "json"]);
+			assert.ok(namespaces.has(name));
 			return ok({
 				metadata: {
 					name,
-					uid,
+					uid: namespaces.get(name),
 					labels: {
 						"agent-infra.agora.io/role": "deploy-executor-logs",
 						"agent-infra.agora.io/log-owner": "production-deployer",
@@ -697,33 +799,139 @@ function fourTarget(control, reserve, witness) {
 		}
 		const body = JSON.parse(input);
 		if (command === "create") {
+			assert.deepEqual(argv, [
+				"create",
+				"--raw",
+				"/apis/authorization.k8s.io/v1/subjectaccessreviews",
+				"-f",
+				"-",
+			]);
+			assert.equal(body.apiVersion, "authorization.k8s.io/v1");
 			assert.equal(body.kind, "SubjectAccessReview");
-			const { user, resourceAttributes: a } = body.spec;
-			const allowed =
-				user === pilotOidcUser &&
-				a.verb !== "impersonate" &&
-				(a.namespace !== pilotNamespace ||
-					(a.resource === "secrets" &&
-						role.rules.some(
-							(r) =>
-								r.verbs.includes(a.verb) &&
-								(!r.resourceNames || r.resourceNames.includes(a.name)),
-						)));
+			const allowed = permitsFour(
+				body.spec,
+				role.metadata.resourceVersion !== "1",
+			);
 			return ok({ ...body, status: { allowed } });
 		}
-		assert.equal(command, "replace");
-		assert.deepEqual(body.metadata, role.metadata);
-		assert.deepEqual(body.rules, fourEntryRules([]));
-		if (args.includes("--dry-run=server")) {
+		const replace = ["replace", "-f", "-", "-o", "json"];
+		assert.deepEqual(body, { ...role, rules: expectedRules });
+		assert.equal(role.metadata.resourceVersion, "1");
+		if (isDeepStrictEqual(argv, [...replace, "--dry-run=server"])) {
 			counts.dry++;
 			return ok(body);
 		}
+		assert.deepEqual(argv, replace);
 		counts.writes++;
 		role = { ...body, metadata: { ...body.metadata, resourceVersion: "2" } };
 		return ok(role);
 	}
 	return { plans, kubectl };
 }
+
+test("four-entry target rejects unrelated reviews and reads", () => {
+	const target = fourTarget({ subjects: {}, namespaceUid: "material" }, {}, {});
+	const counts = { requests: 0, writes: 0, dry: 0 };
+	const review = (resourceAttributes, identity = {}) => {
+		const spec = {
+			user: pilotOidcUser,
+			groups: ["system:authenticated"],
+			resourceAttributes,
+			...identity,
+		};
+		const result = target.kubectl(
+			[
+				"create",
+				"--raw",
+				"/apis/authorization.k8s.io/v1/subjectaccessreviews",
+				"-f",
+				"-",
+			],
+			JSON.stringify({
+				apiVersion: "authorization.k8s.io/v1",
+				kind: "SubjectAccessReview",
+				spec,
+			}),
+			counts,
+		);
+		return JSON.parse(result.stdout).status.allowed;
+	};
+	const list = {
+		namespace: "agent-infra",
+		group: "apps",
+		resource: "deployments",
+		verb: "list",
+	};
+	const exec = {
+		namespace: "agent-infra",
+		resource: "pods",
+		verb: "create",
+		subresource: "exec",
+		name: "agent-infra-postgres-0",
+	};
+	assert.equal(review(list), true);
+	assert.equal(review(exec), true);
+	for (const wrong of [
+		{ ...list, namespace: "unrelated" },
+		{ ...list, namespace: undefined },
+		{ ...list, group: "batch" },
+		{ ...list, resource: "jobs" },
+		{ ...list, verb: "get" },
+		{ ...list, name: "other" },
+		{ ...exec, name: "other" },
+		{ ...exec, subresource: "log" },
+		{ ...exec, subresource: undefined },
+		{ resource: "namespaces", name: "unrelated", verb: "get" },
+		{
+			namespace: "agent-infra-deployer",
+			resource: "secrets",
+			verb: "get",
+			group: "apps",
+		},
+		{
+			namespace: "agent-infra-deployer",
+			resource: "secrets",
+			verb: "get",
+			subresource: "status",
+		},
+	])
+		assert.equal(review(wrong), false, JSON.stringify(wrong));
+	assert.equal(review(list, { user: "other" }), false);
+	assert.equal(
+		review(list, { groups: ["system:authenticated", "extra"] }),
+		false,
+	);
+	const get = (...args) =>
+		target.kubectl(["get", ...args, "-o", "json"], undefined, counts);
+	assert.equal(
+		JSON.parse(get("namespace", "agent-infra").stdout).metadata.uid,
+		"prod",
+	);
+	assert.throws(() => get("namespace", "unrelated"));
+	assert.throws(() => get("role", "other", "-n", "agent-infra-deployer"));
+	assert.throws(() => get("rolebindings", "-n", "unrelated"));
+	const material = {
+		namespace: "agent-infra-deployer",
+		resource: "secrets",
+		verb: "get",
+		name: "other",
+	};
+	assert.equal(review(material), true);
+	const role = JSON.parse(
+		get("role", "materials", "-n", "agent-infra-deployer").stdout,
+	);
+	target.kubectl(
+		["replace", "-f", "-", "-o", "json"],
+		JSON.stringify({ ...role, rules: expectedRules }),
+		counts,
+	);
+	assert.equal(review(material), false);
+	assert.equal(review({ ...material, name: "production-deployer" }), true);
+	assert.equal(
+		review({ ...material, name: "production-deployer", verb: "patch" }),
+		false,
+	);
+});
 
 function approveFour(f, approval, reserve, plans) {
 	const { operation, version, notBefore, expires } = reserve;
