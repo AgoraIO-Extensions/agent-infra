@@ -9,12 +9,18 @@ on:
       release:
         required: true
         type: string
+      first_daily:
+        type: string
+        default: ''
+      first_install:
+        type: boolean
+        default: false
 permissions: {}
 jobs:
   candidate:
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: ${{ inputs.first_install && 30 || 240 }}
     permissions:
       actions: write
       contents: read
@@ -26,15 +32,40 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Admit release from its verified manifests
+        id: admit
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_RELEASE: ${{ inputs.release }}
           RELEASE_TARGET: ${{ inputs.target }}
+          FIRST_INSTALL: ${{ inputs.first_install }}
+          FIRST_DAILY: ${{ inputs.first_daily }}
         run: node deploy/release/release-candidate.mjs
+      - name: Check first p3 upload window
+        id: window
+        if: success() && inputs.first_install
+        env:
+          CANDIDATE_RELEASE: ${{ inputs.release }}
+          RELEASE_TARGET: ${{ inputs.target }}
+          FIRST_INSTALL: ${{ inputs.first_install }}
+          FIRST_DAILY: ${{ inputs.first_daily }}
+          FIRST_UPLOAD_BEFORE: ${{ steps.admit.outputs.first_upload_before }}
+        run: node deploy/release/release-candidate.mjs upload
       - name: Upload Release Candidate
-        if: ${{ always() }}
+        id: uploaded
+        if: ${{ always() && ((inputs.first_install && success() && steps.window.outcome == 'success') || (!inputs.first_install && (inputs.target != 'p3' || steps.admit.outputs.ordinary == 'true'))) }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: release-candidate-${{ inputs.target }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-candidate.json
           if-no-files-found: error
+      - name: Confirm first p3 Daily ${{ inputs.first_daily }}
+        if: success() && inputs.first_install
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RELEASE: ${{ inputs.release }}
+          RELEASE_TARGET: ${{ inputs.target }}
+          FIRST_INSTALL: ${{ inputs.first_install }}
+          FIRST_DAILY: ${{ inputs.first_daily }}
+          UPLOADED_CANDIDATE_ID: ${{ steps.uploaded.outputs.artifact-id }}
+          UPLOADED_CANDIDATE_DIGEST: ${{ steps.uploaded.outputs.artifact-digest }}
+        run: node deploy/release/release-candidate.mjs confirm

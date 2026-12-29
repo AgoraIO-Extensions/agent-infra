@@ -1,18 +1,117 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, verify } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isAsyncFunction } from "node:util/types";
-import { p3Application, p3Deadline, p3Declaration } from "./preview-p3-sequence.ts";
+import { p3Application, p3Deadline, p3Declaration, p3SequenceRequest } from "./preview-p3-sequence.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const api = `https://api.github.com/repos/${repository}`;
 const path = ".github/p3-remaining-6045.json";
 export const interruptedPath = ".github/p3-measurement-6045.json";
 export const measurementPath = ".github/p3-next-measurement-6045.json";
+export const firstSubmitPath = ".github/p3-first-submit-6045.json";
+// Historical #6181. A hosted checkout has its squash in the main chain;
+// it need not have the (different) original PR commit. This tree, PR and
+// Gate identify the sealed measurement, never a new dispatch.
+const measured = Object.freeze({
+	pr: 6181, base: "d9398cdebe9604dd261b4523387702c3802538e9",
+	reviewedHead: "f1fcbb61aae8f1501b0be1d455b3d65b2935df82",
+	merge: "0a905be3136871a78e735b236cd98471e159cca1",
+	tree: "2f9126a31da9f0e6c9416b6d3e33a98b91091d52",
+	gateId: 162067441387, completedAt: Date.parse("2026-12-28T22:00:31Z"), mergedAt: Date.parse("2026-12-28T22:06:41Z"),
+});
+const reservation = Object.freeze({ purpose: "6045-p3-first-submit", measurement: measured.merge,
+	reservedAt: 1798500626183, evidence: 8167967873 });
+const authorization = Buffer.from(JSON.stringify(reservation, null, 2) + "\n");
+const prepareMinutes = 180;
+const candidateMinutes = 30;
+const publishLead = 255;
+const originalPrepareMinutes = 360;
+const minute = 60_000;
+// B is the original Daily validator. C is the later protected #6188 squash.
+// Pin B only after independent verification of the ordinary #6184 merge,
+// its entire change and effective required checks (including rerun history).
+const transition = Object.freeze({ reviewed: "73b2979c8056d6a5e5cefa82d70e5e45a5125c77", tree: "a734eda16d9489914a57a94720492e44ecd5c607" });
+const previousHead = Object.freeze({ sha: "f8faba8817b8a786b042ef6d239ffa88b93bcdc2", tree: "08fc1b4175ca441d8c33912c9e91cfe250381f8c" });
+// R is immutable. Q only corrects provenance and bounds admission of
+// this installation. R's combined merge diff cannot prove either side.
+const preserved = Object.freeze({ sha: "22cd3f0bf459be14906a99c3fe905e7e7ecf7230", tree: "fb4cb374d0216820ce3fe9ac6abbbd04ce58b0be" });
+const corrected = Object.freeze({ sha: "0d0a56449c1b44bf30a19496ffb491967d5be817", tree: "7fa064ed5985401b10ae7ac59f3746c1e98a6545" });
+const upstreamHead = Object.freeze({
+	sha: "b212f7727e380cb641adfc0837f54c4ff7bd6fd3", tree: "a746d590c972865d8f23341b1f55ef3c5cfe7539",
+	reviewed: "c4db242e98722af9aa67c11566ff2cbfab2bab31",
+});
+const upstreamFiles = new Map([
+	["deploy/ack/runners/PILOT-INPUT.md", "M"],
+	["deploy/ack/runners/pilot-main-history.ts", "A"],
+	["deploy/ack/runners/pilot-sync.ts", "A"],
+	["deploy/ack/runners/pilot-version-source.ts", "M"],
+	["tests/ack-pilot-sync.test.mjs", "A"],
+	["tests/support/pilot-sync-fixture.mjs", "A"],
+]);
+const correctionFiles = [
+	".github/scripts/verify-workflow-policy.mjs",
+	".github/workflows/deploy-preview.yml",
+	".github/workflows/release-admission.yml",
+	"deploy/ack/preview-p3-scope.ts",
+	"deploy/ack/preview-release.ts",
+	"deploy/release/release-candidate.mjs",
+	"scripts/dev-agents/p3-release.mjs",
+	"tests/dev-agents-p3-release.test.mjs",
+	"tests/preview-p3-scope.test.mjs",
+	"tests/support/p3-executor-history.mjs",
+	"tests/support/p3-reviewed-scope.mjs",
+];
+// U must retain Q's local release program byte for byte.
+const followupFiles = correctionFiles.filter(name => name !== "scripts/dev-agents/p3-release.mjs");
+// Independently pinned issuer, publisher and installer, and the protected
+// #6184 squash. An absent statement or detached signature cannot authorize use.
+const ratified = Object.freeze({ base: "aac49d20ff401fd992bb14bc7be84daacd5d1e82", spki: "MCowBQYDK2VwAyEAwwLDvY0zQ4avJq5oXEmjWO4sr3w3Vicz56BEjCYUo1g=", body: '{"purpose":"6045-p3-first-submit-remaining-v1","repository":"AgoraIO-Extensions/agent-infra","pr":6185,"measurement":"0a905be3136871a78e735b236cd98471e159cca1","reservedAt":1798500626183,"evidence":8167967873,"application":"510c6e9f731700ef4689ea7ead376f42ce6974b6","prepared":{"run":51381248649,"attempt":1},"deliveryStep":28,"originalIssuedAt":1798492033124,"sameUnusedAllocation":true,"templates":[{"templateId":"codex","count":1},{"templateId":"claude","count":1},{"templateId":"opencode","count":1},{"templateId":"pi","count":1}],"issuedAt":1798527400532,"validFrom":1798527400532,"expiresAt":1798603380000,"stopNewAt":1798592580000,"closeoutMs":3600000}', signature: "aXXrdM4qX6gwIBjGQ4/X6jbppNOIAaxKTSw01VLov/DWQr0uS51HAbn4zrzkCHPrF5d+AVnoTAnpFgVY+fZjAw==", releaseSpki: "MCowBQYDK2VwAyEA5dfpRL7D9nC2jIpLxy3vvxZU1YQjCu/b9wgvpBXvBP0=", networkSpki: "MCowBQYDK2VwAyEA6YnANg4JggBBFivXKoC3t79FOi4JAP+tnyKhafbtWL0=" });
+function submissionBase(base: unknown) {
+	return base === upstreamHead.sha && commit(ratified.base) &&
+		![transition.reviewed, measured.merge, previousHead.sha, preserved.sha, corrected.sha, upstreamHead.sha,
+			upstreamHead.reviewed].includes(ratified.base);
+}
+
+// The historical PR comparison never selects the execution parent.
+function submissionComparison(oid: unknown) {
+	return submissionBase(upstreamHead.sha) && (oid === measured.merge || oid === upstreamHead.sha);
+}
+
+// Immutable Q blobs. The permit has its own canonical four-value encoding.
+// Of C..E only the ten follow-up paths can differ from Q. The two carried
+// programs are also unchanged relative to the original head H.
+const carried = new Set(["scripts/dev-agents/p3-caller.mjs", "tests/support/p3-reviewed-consumer.mjs"]);
+const correctedBlobs = new Map([
+	[".github/scripts/verify-workflow-policy.mjs", "f18c21defb7b28cc714c32e424955c979a681fdb"],
+	[".github/workflows/deploy-preview.yml", "474ccaa440747265c934c1e8ef902f46995f290f"],
+	[".github/workflows/release-admission.yml", "20c59c9919894c99fd203df5c1edbc41f43c19f5"],
+	["deploy/ack/networkpolicy-probe.mjs", "0b2b2262def236e3a8b2e1497042cc0928d6dae4"],
+	["deploy/ack/preview-configuration-package.ts", "3e4b89265da8dfb631dc4be5ef4db7fd0e678676"],
+	["deploy/ack/preview-deploy-materials.ts", "986baf184e1659a0464c165b1aa4636c9c44db7e"],
+	["deploy/ack/preview-deploy.ts", "1c60b90a52e61027ea2bbaed288c7f6459fe827b"],
+	["deploy/ack/preview-deployment-inputs.ts", "f4b5431c9b6d3cf1e7e90b6beb9c1dea3fd6bf42"],
+	["deploy/ack/preview-initial-evidence.ts", "fb310fec9e50ea9fec90a9588dc9c5d3abd214f5"],
+	["deploy/ack/preview-initial-measurement.ts", "64793a629f7c0259c7a299a23cbd8cc954d6f9c0"],
+	["deploy/ack/preview-initial-network.ts", "f5292c016da1ddebfb315ea147e18363e5ab27c5"],
+	["deploy/ack/preview-p3-history.ts", "86cf4f6a3d2cf758b430648489db4dd72f606a4a"],
+	["deploy/ack/preview-p3-post-install.ts", "5a73add3bab2404daaf45f61083e5be41b68b757"],
+	["deploy/ack/preview-p3-scope.ts", "38aab18d15a55924d9cb305a841aec64bfbfe785"],
+	["deploy/ack/preview-release.ts", "827e2cc1036297262d481785bb295e4f3a1a60bd"],
+	["deploy/release/release-candidate.mjs", "9d0424dc1716ecc4447a865b7224d36aa8b58967"],
+	["scripts/dev-agents/p3-caller.mjs", "ed984e1df2d15fe7e3f6f9cf163b9e576652f8e6"],
+	["scripts/dev-agents/p3-release.mjs", "002c2b0857b20f0d469fdf74f3dd6b4af7cd9591"],
+	["tests/dev-agents-p3-release.test.mjs", "42800c1b286d38c1688c84301ed9ea69b5221efb"],
+	["tests/preview-p3-scope.test.mjs", "1cde8b8d7e49728c0777cbae2f14e19cc5fe6012"],
+	["tests/support/p3-executor-history.mjs", "f6cf8ce1fd6090622c73a4aec0112cb9043b5969"],
+	["tests/support/p3-reviewed-consumer.mjs", "e1c57c4e2957a06a7622f93905ef58064e080f5a"],
+	["tests/support/p3-reviewed-scope.mjs", "dae9459abc500151ac43c9aa79831531d23baa96"],
+]);
+const submitFiles = [firstSubmitPath, ...correctedBlobs.keys()];
 // Immutable public history. Neither stopped executor can authorize a step;
 // only the first one is the origin of the registered acquisition.
 const creation = Object.freeze({
@@ -46,7 +145,7 @@ const actions = [
 ] as const;
 export type P3Action = typeof actions[number];
 type Get = (path: string) => any;
-type Addition = { blob: string; bytes: Buffer; previous?: Buffer; interrupted?: Buffer };
+type Addition = { blob: string; bytes: Buffer; previous?: Buffer; interrupted?: Buffer; firstSubmit?: string };
 type VerifyLocal = (base: unknown, head: string, pr: number, mergedAt: number) => Addition;
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
 const commit = (value: unknown) => typeof value === "string" && /^[a-f0-9]{40}$/u.test(value);
@@ -107,6 +206,98 @@ function localRoot(executorSha: string, end: number, executor: boolean) {
 	return { git, text, history, checkHead };
 }
 
+// Check the two ordered merges R and U, Q, and the exact squash independently.
+function verifySubmissionHistory(text: ReturnType<typeof localRoot>["text"], base: string, merge: string, head: string) {
+	const previous = previousHead.sha;
+	const original = preserved.sha;
+	const parentsAndTree = (sha: string) => text("rev-parse", sha + "^@", sha + "^{tree}");
+	const validator = ratified.base;
+	assert(submissionBase(base) && parentsAndTree(base) === validator + "\n" + upstreamHead.tree + "\n" &&
+		parentsAndTree(validator) === measured.merge + "\n" + transition.tree + "\n" &&
+		parentsAndTree(previous) === measured.merge + "\n" + previousHead.tree + "\n" &&
+		parentsAndTree(original) === validator + "\n" + previous + "\n" + preserved.tree + "\n" &&
+		parentsAndTree(corrected.sha) === original + "\n" + corrected.tree + "\n");
+	const tree = text("rev-parse", merge + "^{tree}");
+	assert(parentsAndTree(merge) === base + "\n" + tree && parentsAndTree(head) === base + "\n" + corrected.sha + "\n" + tree);
+	const additions = (sha: string) => text("rev-list", "--full-history", "--max-count=4", sha, "--", firstSubmitPath);
+	const retained = original + "\n" + previous + "\n";
+	assert(additions(validator) === "" && additions(base) === "" && additions(previous) === previous + "\n" &&
+		additions(merge) === merge + "\n" && additions(original) === retained &&
+		additions(corrected.sha) === retained && additions(head) === head + "\n" + retained);
+	assert(text("rev-list", "--max-count=2", head, "--", firstSubmitPath) === previous + "\n");
+	const diff = (from: string, to: string) => {
+		const parts = text("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
+			"--ignore-submodules=none", "--raw", "--no-abbrev", "-z", from, to, "--").split("\0");
+		assert(parts.pop() === "" && parts.length % 2 === 0);
+		const entries = new Map<string, string>();
+		for (let i = 0; i < parts.length; i += 2) {
+			const name = parts[i + 1]!;
+			assert(name && !entries.has(name));
+			entries.set(name, parts[i]!);
+		}
+		return entries;
+	};
+	const net = diff(base, merge);
+	assert(isDeepStrictEqual([...net.keys()], submitFiles) && isDeepStrictEqual(diff(base, head), net));
+	const supplement = diff(previous, head);
+	const initial = diff(measured.merge, validator);
+	const pilot = diff(validator, base);
+	assert(initial.size === 25 && isDeepStrictEqual([...pilot.keys()], [...upstreamFiles.keys()]));
+	for (const [name, row] of pilot) {
+		assert(!initial.has(name) && (upstreamFiles.get(name) === "M"
+			? /^:100644 100644 [a-f0-9]{40} [a-f0-9]{40} M$/u.test(row)
+			: /^:000000 100644 0{40} [a-f0-9]{40} A$/u.test(row)));
+	}
+	const upstream = new Map([...initial, ...pilot]);
+	assert(![...upstream.keys()].some(name => net.has(name)) && supplement.size === 52 &&
+		isDeepStrictEqual(diff(validator, head), new Map([...pilot, ...net])) &&
+		isDeepStrictEqual(diff(measured.merge, head), new Map([...upstream, ...net])));
+	// The six inherited records must include the same modes and both object IDs.
+	const ownChanges = (from: string, files: string[]) => {
+		const rows = diff(from, head);
+		for (const [name, entry] of pilot) {
+			assert(rows.get(name) === entry);
+			rows.delete(name);
+		}
+		assert(isDeepStrictEqual([...rows.keys()], files));
+		return rows;
+	};
+	const prior = diff(original, corrected.sha);
+	const update = ownChanges(corrected.sha, followupFiles);
+	const correction = ownChanges(original, correctionFiles);
+	assert(isDeepStrictEqual([...prior.keys()], correctionFiles));
+	// Join by pathname and by the intermediate blob, not just the number of changes.
+	for (const [name, row] of prior) {
+		const [, from, through] = /^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M$/u.exec(row) ?? [];
+		assert(from && through && from !== through);
+		const combined = correction.get(name)!;
+		assert(combined.startsWith(":100644 100644 " + from + " "));
+		if (update.has(name)) {
+			const to = combined.split(" ")[3];
+			assert(to !== through && to !== from && update.get(name) === ":100644 100644 " + through + " " + to + " M");
+		} else assert(combined === row);
+	}
+	for (const [name, entry] of upstream) {
+		assert(supplement.get(name) === entry);
+		supplement.delete(name);
+	}
+	const modified = /^:100644 100644 [a-f0-9]{40} ([a-f0-9]{40}) M$/u;
+	for (const [name, row] of net) {
+		if (name === firstSubmitPath) {
+			assert(row === ":000000 100644 " + "0".repeat(40) + " " + gitBlob(authorization) + " A");
+		} else {
+			const oid = modified.exec(row)?.[1];
+			assert(oid);
+			if (correction.has(name)) assert(modified.exec(correction.get(name)!)?.[1] === oid);
+			if (!carried.has(name)) {
+				assert(modified.exec(supplement.get(name) ?? "")?.[1] === oid);
+				supplement.delete(name);
+			}
+		}
+	}
+	assert(supplement.size === 0);
+}
+
 function localAddition({ git, text, history }: ReturnType<typeof localRoot>, merge: string, bytes: Buffer,
 	file: typeof path | typeof measurementPath | PostInstallPath = path) {
 	const parent = text("rev-parse", merge + "^@").trim();
@@ -116,6 +307,7 @@ function localAddition({ git, text, history }: ReturnType<typeof localRoot>, mer
 		text("cat-file", "-t", originalMerge + ":" + originalPath) === "blob\n");
 	const blob = gitBlob(bytes);
 	const prior = file === measurementPath ? historicalFiles() : undefined;
+	const first = prior && submissionBase(parent);
 	if (prior) {
 		for (const [origin, name, contents] of [
 			[creation, path, prior.previous], [interruption, interruptedPath, prior.interrupted],
@@ -125,12 +317,18 @@ function localAddition({ git, text, history }: ReturnType<typeof localRoot>, mer
 				git("cat-file", "blob", origin.merge + ":" + name).equals(contents));
 		}
 	}
+	if (first) {
+		assert(text("rev-parse", measured.merge + "^@", measured.merge + "^{tree}") === measured.base + "\n" + measured.tree + "\n" &&
+			git("cat-file", "blob", measured.merge + ":" + measurementPath).equals(bytes) &&
+			git("cat-file", "blob", merge + ":" + firstSubmitPath).equals(authorization));
+	}
 	const singleAddition = (head: string) => {
 		assert(text("cat-file", "-t", head) === "commit\n");
-		assert(history(head, file) === head && history(head, originalPath) === originalMerge);
+		assert(history(head, file) === (first ? measured.merge : head) && history(head, originalPath) === originalMerge);
 		if (prior) assert(history(head, path) === creation.merge && history(head, interruptedPath) === interruption.merge &&
-			text("rev-parse", head + "^@") === parent + "\n" && text("ls-tree", "-z", head, "--", path, interruptedPath) ===
+			(first || text("rev-parse", head + "^@") === parent + "\n") && text("ls-tree", "-z", head, "--", path, interruptedPath) ===
 			text("ls-tree", "-z", interruption.merge, "--", path, interruptedPath));
+		if (first) return;
 		assert(text("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
 			"--ignore-submodules=none", "--raw", "--no-abbrev", "-z", parent, head, "--") ===
 			`:000000 100644 ${"0".repeat(40)} ${blob} A\0${file}\0`);
@@ -139,11 +337,12 @@ function localAddition({ git, text, history }: ReturnType<typeof localRoot>, mer
 	assert(git("cat-file", "blob", blob).equals(bytes));
 	// The live PR supplies both anchors. A squash checkout need not contain
 	// the reviewed head. Its absence must stop this command, never fetch it.
-	return (base: unknown, head: string) => {
-		assert(base === parent);
+	return (comparison: unknown, head: string) => {
+		assert(first ? submissionComparison(comparison) : comparison === parent);
 		singleAddition(head);
+		if (first) verifySubmissionHistory(text, parent, merge, head);
 		assert(text("merge-base", "--all", head, merge) === parent + "\n");
-		return { blob, bytes, ...prior };
+		return { blob, bytes, ...prior, ...(first && { firstSubmit: gitBlob(authorization) }) };
 	};
 }
 
@@ -212,12 +411,56 @@ function publicMeasurement(get: Get, merge: string, base: string, head: string):
 		previous: publicContent(get, path, creation.merge), interrupted: publicContent(get, interruptedPath, interruption.merge) };
 }
 
+// U has ordered parents C and Q. Only E's single-parent diff against C
+// describes the full submission. B remains the Daily validator and an ancestor.
+function publicSubmission(get: Get, merge: string, head: string): Addition {
+	const history = (file: string) => only(get(`commits?sha=${merge}&path=${file}&per_page=2`));
+	const stopped = history(interruptedPath);
+	const original = history(measurementPath);
+	assert(stopped.sha === interruption.merge && only(stopped.parents).sha === interruption.base &&
+		original.sha === measured.merge && only(original.parents).sha === measured.base && original.commit.tree.sha === measured.tree);
+	const addition = history(firstSubmitPath);
+	const reviewed = get(`commits/${head}`);
+	const executed = get("commits/" + merge);
+	const base = only(addition.parents).sha;
+	assert(submissionBase(base) && head !== merge && addition.sha === merge && reviewed.sha === head && executed.sha === merge &&
+		only(executed.parents).sha === base && Array.isArray(reviewed.parents) && reviewed.parents.length === 2 &&
+		reviewed.parents[0].sha === base && reviewed.parents[1].sha === corrected.sha &&
+		commit(reviewed.commit.tree.sha) && ![corrected.tree, preserved.tree].includes(reviewed.commit.tree.sha) &&
+		reviewed.commit.tree.sha === addition.commit.tree.sha &&
+		executed.commit.tree.sha === reviewed.commit.tree.sha &&
+		Array.isArray(executed.files) && executed.files.length === submitFiles.length);
+	for (const name of submitFiles) {
+		const file = only(executed.files.filter((entry: any) => entry.filename === name));
+		// A merge's combined file list cannot prove the change against either
+		// parent. Use the single-parent execution with the identical tree.
+		assert(commit(file.sha) && !Object.hasOwn(file, "previous_filename") && (name === firstSubmitPath
+			? file.status === "added" && file.sha === gitBlob(authorization)
+			: file.status === "modified" && (file.sha !== correctedBlobs.get(name)) === followupFiles.includes(name)));
+	}
+	assert(publicContent(get, firstSubmitPath, head).equals(authorization));
+	const bytes = publicContent(get, measurementPath, measured.merge);
+	return { bytes, blob: gitBlob(bytes), firstSubmit: gitBlob(authorization),
+		previous: publicContent(get, path, creation.merge), interrupted: publicContent(get, interruptedPath, interruption.merge) };
+}
+
+function checkGateLink(pr: any, links: unknown, first: boolean) {
+	const link = only(links);
+	assert(link.number === pr.number && link.url === `${api}/pulls/${pr.number}` && link.head.sha === pr.head.sha &&
+		link.base.ref === "main" && link.base.sha === pr.base.sha);
+	if (first) assert(link.head.repo.url === api && link.base.repo.url === api);
+}
+
 function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
 	const pr = only(get(`commits/${merge}/pulls?per_page=2`));
 	const reviewedHead: string = pr.head.sha;
 	assert(positive(pr.number) && pr.state === "closed" && pr.merge_commit_sha === merge &&
 		pr.base.ref === "main" && pr.base.repo.full_name === repository &&
 		pr.head.repo.full_name === repository && commit(reviewedHead));
+	const first = pr.number === 6185;
+	if (first) assert(submissionComparison(pr.base.sha) && reviewedHead !== merge &&
+		![merge, reviewedHead].some(id => [measured.merge, measured.reviewedHead, previousHead.sha, transition.reviewed,
+			preserved.sha, corrected.sha, ratified.base, upstreamHead.sha, upstreamHead.reviewed].includes(id)));
 	const mergedAt = timestamp(pr.merged_at);
 	const local = verifyLocal?.(pr.base.sha, reviewedHead, pr.number, mergedAt);
 	if (verifyLocal) assert(local);
@@ -228,7 +471,24 @@ function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
 	assert(checks.total_count === 1 && positive(gate.id) && gate.head_sha === reviewedHead && gate.name === "PR Gate" &&
 		gate.app.id === 15368 && gate.status === "completed" && gate.conclusion === "success" &&
 		completedAt <= mergedAt);
-	return { pr, reviewedHead, mergedAt, local, gate, completedAt };
+	// Check the native comparison again on every precheck/Prepare reread.
+	// An empty association can occur after merge. A partial reply cannot
+	// stand in for an empty list, or override the PR's own comparison.
+	if (first) {
+		assert(Array.isArray(gate.pull_requests));
+		if (gate.pull_requests.length) checkGateLink(pr, gate.pull_requests, true);
+	}
+	return { pr, reviewedHead, mergedAt, local, gate, completedAt, first };
+}
+
+// Bind the PR's own comparison even when the Gate no longer lists any
+// PRs. Only this correction extends the historical nine-field identifier.
+function reviewIdentity(review: ReturnType<typeof checkedReview>, file: string, merge: string, blob: string) {
+	const { pr, reviewedHead, gate, completedAt, mergedAt, first } = review;
+	const fields = [repository, file, String(pr.number), reviewedHead, String(gate.id), String(completedAt),
+		merge, String(mergedAt), blob];
+	if (first) fields.push(pr.base.sha);
+	return digest(fields);
 }
 
 // A later edit, deletion or re-addition cannot start another window. Only
@@ -239,32 +499,36 @@ function reviewedAddition(get: Get, executorSha: string, action: P3Action, verif
 	// Intake retains the original public histories and file reads even
 	// when the publisher also has the full local object store.
 	const publicProof = !verifyLocal || action === "acquire";
-	let measured = false;
+	let isMeasurement = false;
 	if (publicProof) {
 		const history = (file: string) => only(get(`commits?sha=${executorSha}&path=${file}&per_page=2`)).sha;
 		const prior = history(path);
-		measured = prior !== merge;
-		assert((!measured || (prior === creation.merge && action !== "acquire")) && history(originalPath) === originalMerge);
+		isMeasurement = prior !== merge;
+		assert((!isMeasurement || (prior === creation.merge && action !== "acquire")) && history(originalPath) === originalMerge);
 	}
-	const { pr, reviewedHead, mergedAt, local, gate, completedAt } = checkedReview(get, merge, verifyLocal);
-	const { blob, bytes, previous, interrupted }: Addition = !publicProof ? local! : measured
-		? publicMeasurement(get, merge, pr.base.sha, reviewedHead) : publicFiles(get, pr.number, reviewedHead, executorSha);
+	const review = checkedReview(get, merge, verifyLocal);
+	const { pr, reviewedHead, mergedAt, local, gate, completedAt, first } = review;
+	assert(first || !submissionBase(pr.base.sha));
+	const addition: Addition = !publicProof ? local! : first
+		? publicSubmission(get, merge, reviewedHead) : isMeasurement
+			? publicMeasurement(get, merge, pr.base.sha, reviewedHead) : publicFiles(get, pr.number, reviewedHead, executorSha);
+	const { blob, bytes, previous, interrupted, firstSubmit } = addition;
+	assert(!!firstSubmit === first);
+	if (first) assert((!publicProof || isMeasurement) && previous && interrupted && actions.indexOf(action) >= actions.indexOf("deploy") &&
+		mergedAt >= reservation.reservedAt && completedAt >= reservation.reservedAt &&
+		gate.id !== measured.gateId);
 	if (local && publicProof) assert(local.blob === blob && local.bytes.equals(bytes));
 	if (previous) {
 		assert(interrupted && pr.number !== 6175 && completedAt >= interruption.mergedAt);
 		for (const retired of [creation, interruption]) assert(pr.number !== retired.pr &&
 			![merge, reviewedHead].some(sha => sha === retired.reviewedHead || sha === retired.merge) && gate.id !== retired.gateId);
-		if (gate.pull_requests?.length) {
-			const link = only(gate.pull_requests);
-			assert(link.number === pr.number && link.url === `${api}/pulls/${pr.number}` && link.head.sha === reviewedHead &&
-				link.base.ref === "main" && link.base.sha === pr.base.sha);
-		}
+		if (!first && gate.pull_requests?.length) checkGateLink(pr, gate.pull_requests, false);
 	}
 	// Public provenance only. Each executor instance must verify its own
 	// original before comparing this identifier across the existing handoff.
-	const reviewId = digest([repository, previous ? measurementPath : path, String(pr.number), reviewedHead, String(gate.id),
-		String(completedAt), merge, String(mergedAt), blob]);
-	return { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous, interrupted };
+	const reviewId = reviewIdentity(review, firstSubmit ? firstSubmitPath : previous ? measurementPath : path,
+		merge, firstSubmit ?? blob);
+	return { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous, interrupted, firstSubmit, prNumber: pr.number as number };
 }
 
 // The local submitter supplies its original synchronous repository GET and
@@ -303,7 +567,7 @@ function remaining(bytes: Buffer) {
 	return expected;
 }
 
-function retiredReview(anchor: typeof creation | typeof interruption, file: string, contents: Buffer) {
+function retiredReview(anchor: typeof creation | typeof interruption | typeof measured, file: string, contents: Buffer) {
 	const blob = gitBlob(contents);
 	const reviewId = digest([repository, file, String(anchor.pr), anchor.reviewedHead, String(anchor.gateId),
 		String(anchor.completedAt), anchor.merge, String(anchor.mergedAt), blob]);
@@ -362,6 +626,70 @@ function scopeTerms(bytes: Buffer, first: number, mergedAt: number, previous?: B
 		start, expiresAt, closeoutMs, deadline, applyDeadline, ...(historical && { creation: historical, interruption: stopped, requestedStart }) } };
 }
 
+function canonicalBytes(encoded: string, size: number) {
+	const bytes = Buffer.from(encoded, "base64");
+	assert(bytes.length === size && encoded === bytes.toString("base64"));
+	return bytes;
+}
+
+function statementKey(pin: string) {
+	const spki = canonicalBytes(pin, 44);
+	const key = createPublicKey({ key: spki, format: "der", type: "spki" });
+	assert(key.asymmetricKeyType === "ed25519" && key.export({ format: "der", type: "spki" }).equals(spki));
+	return key;
+}
+function verifyStatement(pin: string, body: string, signature: string) {
+	assert(verify(null, Buffer.from(body, "utf8"), statementKey(pin), canonicalBytes(signature, 64)));
+}
+
+// This version covers BOTH the uninterrupted, same-project, same-version,
+// same-delivery pull-only authority and the original payer's four unspent
+// shares. The original holder verifies those facts separately before signing.
+// No key in a statement, comment, workflow input or handoff is trusted.
+function remainingAuthority(mergedAt: number, previousStop: number, closeout: number) {
+	assert(new Set([ratified.spki, ratified.releaseSpki, ratified.networkSpki]).size === 3);
+	statementKey(ratified.releaseSpki);
+	statementKey(ratified.networkSpki);
+	verifyStatement(ratified.spki, ratified.body, ratified.signature);
+	const { originalIssuedAt, issuedAt, validFrom, expiresAt, stopNewAt } = JSON.parse(ratified.body);
+	const expected = {
+		purpose: "6045-p3-first-submit-remaining-v1", repository, pr: 6185,
+		measurement: measured.merge, reservedAt: reservation.reservedAt, evidence: reservation.evidence,
+		application: p3Application, prepared: { run: 51381248649, attempt: 1 }, deliveryStep: 28,
+		originalIssuedAt, sameUnusedAllocation: true, templates: templates.map(templateId => ({ templateId, count: 1 })),
+		issuedAt, validFrom, expiresAt, stopNewAt, closeoutMs: closeout,
+	};
+	assert(ratified.body === JSON.stringify(expected) && closeout === 3_600_000 &&
+		[originalIssuedAt, issuedAt, validFrom, expiresAt, stopNewAt].every(at => positive(at) && String(at).length === 13) &&
+		originalIssuedAt <= reservation.reservedAt && reservation.reservedAt < issuedAt && issuedAt <= mergedAt &&
+		issuedAt <= validFrom && validFrom <= previousStop && validFrom < stopNewAt && stopNewAt < expiresAt &&
+		expiresAt - validFrom <= 86_400_000);
+	return { originalIssuedAt, validFrom, expiresAt, stopNewAt };
+}
+
+function executionTerms(bytes: Buffer, first: number, mergedAt: number, previous: Buffer | undefined,
+	interrupted: Buffer | undefined, submission: boolean) {
+	const original = scopeTerms(bytes, first, submission ? measured.mergedAt : mergedAt, previous, interrupted);
+	if (!submission) return { ...original, measurement: undefined };
+	const { terms, beforeFinal } = original;
+	assert(first >= actions.indexOf("deploy") && terms.interruption && terms.requestedStart && previous && interrupted);
+	const initial = scopeTerms(bytes, actions.indexOf("reserve"), measured.mergedAt, previous, interrupted);
+	checkSchedule(initial.terms, initial.beforeFinal, reservation.reservedAt);
+	const { originalIssuedAt, validFrom, expiresAt, stopNewAt } = remainingAuthority(mergedAt, terms.applyDeadline, terms.closeoutMs);
+	const measurement = Object.freeze({ ...retiredReview(measured, measurementPath, bytes),
+		reservedAt: reservation.reservedAt, start: terms.start, requestedStart: terms.requestedStart,
+		previousStop: terms.applyDeadline, originalIssuedAt, mergedAt });
+	// Never change the reservation or take this credit again after Prepare.
+	assert(JSON.parse(bytes.toString()).workMs.prepare === 600 * minute);
+	const saved = first <= actions.indexOf("prepare") ? (600 - prepareMinutes - candidateMinutes) * minute : 0;
+	const start = Math.max(mergedAt, validFrom);
+	const deadline = expiresAt - (terms.expiresAt - terms.deadline) + saved;
+	const applyDeadline = Math.min(stopNewAt, expiresAt - (terms.expiresAt - terms.applyDeadline));
+	assert(start < applyDeadline);
+	return { beforeFinal: beforeFinal - saved, measurement, terms: { ...terms, start, deadline, applyDeadline, expiresAt } };
+}
+
+const submissionLead = new WeakMap<object, number>();
 // A later stage uses the same authenticated object and the same absolute
 // suffix as the admission check. Only the two protected continuations
 // below can defer that check until they have verified their originals.
@@ -370,9 +698,13 @@ function readScope(get: Get, executorSha: string, action: P3Action, now: number,
 	try {
 		const first = actions.indexOf(action);
 		assert(first >= 0 && positive(now));
-		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous, interrupted } = reviewedAddition(get, executorSha, action, verifyLocal);
-		const { terms, beforeFinal } = scopeTerms(bytes, first, mergedAt, previous, interrupted);
-		const scope = Object.freeze({ action, merge, blob, reviewedHead, reviewId, executorSha, sourceSha: p3Application, ...terms });
+		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous, interrupted, firstSubmit, prNumber } =
+			reviewedAddition(get, executorSha, action, verifyLocal);
+		const { terms, beforeFinal, measurement } = executionTerms(bytes, first, mergedAt, previous, interrupted, !!firstSubmit);
+		const scope = Object.freeze({ action, merge, blob: firstSubmit ?? blob, reviewedHead, reviewId, executorSha,
+			sourceSha: p3Application, ...terms, start: Math.max(terms.start, mergedAt),
+			...(measurement && { measurement, submissionPr: prNumber }) });
+		if (action === "deploy" && measurement) submissionLead.set(scope,beforeFinal);
 		if (continuation) assert(action === continuation);
 		else checkSchedule(scope, beforeFinal, now);
 		return { scope, beforeFinal, bytes };
@@ -382,39 +714,739 @@ function readScope(get: Get, executorSha: string, action: P3Action, now: number,
 // Bind even shallow hosted checkouts to the exact old blob authenticated
 // at the fixed creation merge, in addition to the current reviewed file.
 function verifyCheckout(addition: ReturnType<typeof checkoutAddition>, scope: P3Scope) {
-	assert(gitBlob(addition.bytes) === scope.blob &&
+	if (scope.measurement) assert(readFileSync(localFile(firstSubmitPath)).equals(authorization) &&
+		gitBlob(authorization) === scope.blob);
+	assert(gitBlob(addition.bytes) === (scope.measurement?.blob ?? scope.blob) &&
 		(addition.previous ? gitBlob(addition.previous) === scope.creation?.blob &&
 				gitBlob(addition.interrupted) === scope.interruption?.blob : !scope.creation && !scope.interruption));
+}
+
+// This receipt belongs to the one POST made by the original publisher.
+// The signing key never enters a hosted job. The recorder may only copy
+// the three lines. Neither its identity nor the text can select a key.
+const workflow = ".github/workflows/deploy-preview.yml";
+const ref = "refs/heads/main";
+const networkTitle = "P3-First-Submit-Network-v2";
+const renewalTitle = "P3-First-Submit-Receipt-v2";
+const millis = (v: number) => positive(v) && String(v).length === 13;
+export type FirstNetworkRecord = { networkEvidenceId: number; networkEvidence: string };
+
+// Only the installation holder is competent to attest the measurements.
+// The signer's canonical text predates creation of the record, so the
+// native ID is bound outside the text by the holder and publisher.
+export function verifyFirstNetwork(scope: P3Scope, raw: string, now: number) {
+	assert(scope.measurement && scope.submissionPr === 6185 && scope.executorSha === scope.merge &&
+		typeof raw === "string" && Buffer.byteLength(raw) < 2048);
+	const [title, body, signature, ...extra] = raw.split("\n");
+	assert(title === networkTitle && body && signature && !extra.length);
+	verifyStatement(ratified.networkSpki, body, signature);
+	const { p, observedAt, expiresAt, checkedAt, until, versionSignature } = JSON.parse(body);
+	// p is the pre-merge permission comment, not the later network record.
+	// Both the canonical source-version record and its envelope cover it.
+	assert(positive(p));
+	const expected = {
+		purpose: "6045-p3-first-submit-network-v2", repository, pr: 6185,
+		measurement: measured.merge, reservedAt: reservation.reservedAt, evidence: reservation.evidence,
+		executor: scope.executorSha, reviewedHead: scope.reviewedHead, reviewId: scope.reviewId, p,
+		application: p3Application, prepared: { run: 51381248649, attempt: 1 }, round: 1,
+		observedAt, expiresAt, checkedAt, until, sameInstallation: true, sameVersions: true,
+		originalDataRetained: true, configurationRvAdvanced: true, materialSourceUnchanged: true,
+		samePackage: true, sameInputs: true, sameOriginalEvidence: true, nodes: 4, fullCoverage: true,
+		recovered: true, retired: true, sameEvidence: true, versionSignature,
+	};
+	assert(typeof versionSignature === "string" && canonicalBytes(versionSignature,64) && versionSignature !== signature &&
+		body === JSON.stringify(expected) && [observedAt, expiresAt, checkedAt, until, now].every(millis) &&
+		scope.start <= observedAt && observedAt <= checkedAt && checkedAt <= now && now < until &&
+		until <= Math.min(expiresAt, scope.applyDeadline) && expiresAt - observedAt <= 86_400_000);
+	return expected;
+}
+
+
+// This is the only copy of the installation holder's evidence available
+// to the writer. Never use the public statement as a replacement for it.
+// Literal bytes: uint32be(header length), compact UTF-8 header, V1, sig64.
+// The header describes the sealed package and the source BEFORE its CAS.
+export type FirstNetworkInput = {
+	encoded: string;
+	source: { uid: string; resourceVersion: string };
+	configuration: { installationId: string; namespaceUid?: string; version: string; packageSha256: string };
+};
+
+function openFirstSeal(scope: P3Scope, input: FirstNetworkInput) {
+	const { encoded, source, configuration } = input;
+	assert(scope.measurement && scope.submissionPr === 6185 && scope.executorSha === scope.merge &&
+		typeof encoded === "string" && encoded.length <= 1398104);
+	const bytes = Buffer.from(encoded,"base64");
+	assert(bytes.length <= 1024 * 1024 && bytes.length > 68 && bytes.toString("base64") === encoded);
+	const end = 4 + bytes.readUInt32BE(0);
+	assert(end > 4 && end <= 2052 && end < bytes.length - 64);
+	const signed = bytes.subarray(0,-64);
+	assert(verify(null,signed,statementKey(ratified.networkSpki),bytes.subarray(-64)));
+	const header = signed.subarray(4,end);
+	const { resourceVersion, nonce } = JSON.parse(header.toString("utf8"));
+	const { installationId,namespaceUid,version,packageSha256 } = configuration;
+	assert(typeof nonce === "string" && canonicalBytes(nonce,32) && uuid(source.uid) &&
+		typeof resourceVersion === "string" && /^[1-9]\d{0,30}$/u.test(resourceVersion) &&
+		version === scope.configurationVersion && namespaceUid && installationId &&
+		typeof packageSha256 === "string" && /^[a-f0-9]{64}$/u.test(packageSha256));
+	const expected = {
+		purpose: "6045-p3-first-submit-seal-v1", measurement: measured.merge, reservedAt: reservation.reservedAt,
+		executor: scope.executorSha, installationId, namespaceUid, configurationVersion: version,
+		materialVersion: scope.materialVersion, packageSha256, uid: source.uid, resourceVersion, nonce,
+	};
+	assert(Buffer.from(JSON.stringify(expected)).equals(header));
+	return { original:{uid:source.uid,resourceVersion}, nonce, bytes:signed.subarray(end) };
+}
+
+// Only the installing domain ever observes RV0 as the current version.
+// In the other domains a fresh response must carry RV1, never RV0.
+export function firstNetworkBeforeUpdate(scope: P3Scope, input: FirstNetworkInput) {
+	try {
+		const sealed = openFirstSeal(scope,input);
+		assert(isDeepStrictEqual(sealed.original,input.source));
+		return sealed.bytes;
+	} catch { throw new Error(invalid); }
+}
+
+// A complete source can be checked before the signed first POST exists.
+// This is not approval to publish: the authenticated RV1 still has to match.
+export function inspectFirstNetwork(scope: P3Scope, input: FirstNetworkInput) {
+	try {
+		const sealed = openFirstSeal(scope,input);
+		assert(typeof input.source.resourceVersion === "string" && /^[1-9]\d{0,30}$/u.test(input.source.resourceVersion) &&
+			sealed.original.resourceVersion !== input.source.resourceVersion);
+		return { bytes:sealed.bytes,original:sealed.original };
+	} catch { throw new Error(invalid); }
+}
+
+export function firstNetworkAfterUpdate(scope: P3Scope, input: FirstNetworkInput, raw: string, now: number) {
+	try {
+		const { versionSignature, ...record } = verifyFirstNetwork(scope,raw,now);
+		const { original, nonce, bytes } = openFirstSeal(scope,input);
+		const {uid,resourceVersion} = input.source;
+		assert(typeof resourceVersion === "string" && /^[1-9]\d{0,30}$/u.test(resourceVersion) &&
+			original.resourceVersion !== resourceVersion && isDeepStrictEqual(input.source,{uid,resourceVersion}));
+		verifyStatement(ratified.networkSpki, JSON.stringify({
+			purpose:"6045-p3-first-submit-source-version-v1",record,uid,resourceVersion,nonce,
+		}),versionSignature);
+		return { original, bytes, record };
+	} catch { throw new Error(invalid); }
+}
+
+function checkRecord(row: any, checkedAt: number, until: number, now: number) {
+	const created = timestamp(row.created_at);
+	assert(row.updated_at === row.created_at && created % 1000 === 0 &&
+		created >= (Math.floor(checkedAt / 1000) + 1) * 1000 && created <= now && created < until);
+	return created;
+}
+
+// Always walk to a short answer, including when the known ID was first.
+function reviewedRecords(scope: P3Scope, get: Get, now: () => number) {
+	assert(scope.measurement);
+	const since = scope.measurement.mergedAt - 1000;
+	const route = "issues/6045/comments?since=" + encodeURIComponent(new Date(since).toISOString()) + "&per_page=20&page=";
+	let last = 0;
+	let network, receipt;
+	for (let page = 1; page <= 5; page++) {
+		const rows = get(route + page);
+		assert(Array.isArray(rows) && rows.length <= 20);
+		for (const row of rows) {
+			assert(positive(row.id) && row.id > last && row.issue_url === api + "/issues/6045" &&
+				row.url === api + "/issues/comments/" + row.id && typeof row.body === "string");
+			last = row.id;
+			const updated = timestamp(row.updated_at);
+			assert(updated > since && updated >= timestamp(row.created_at) && updated <= now());
+			if (row.body.includes("P3-First-Submit-Network")) {
+				assert(!network && !receipt);
+				network = row;
+			}
+			if (row.body.includes("P3-First-Submit-Receipt")) {
+				assert(!receipt);
+				receipt = row;
+			}
+		}
+		if (rows.length < 20) return { network, receipt };
+	}
+	throw new Error(invalid);
+}
+
+export function checkFirstNetworkRecord(scope: P3Scope, locked: FirstNetworkRecord, get: Get, now: () => number) {
+	const { networkEvidenceId: id, networkEvidence: raw } = locked;
+	assert(positive(id));
+	const { network, receipt } = reviewedRecords(scope, get, now);
+	assert(!receipt && network?.id === id && network.body === raw);
+	const original = get("issues/comments/" + id);
+	assert(original.id === id && original.issue_url === network.issue_url && original.body === raw &&
+		original.url === network.url && original.created_at === network.created_at && original.updated_at === network.updated_at);
+	const signed = verifyFirstNetwork(scope, raw, now());
+	const created = checkRecord(original, signed.checkedAt, signed.until, now());
+	const check = () => {
+		const time = now();
+		assert(time >= created && time < signed.until);
+		if (scope.action === "deploy") {
+			const lead = submissionLead.get(scope);
+			assert(lead !== undefined);
+			checkSchedule(scope,lead,time,signed.until);
+		}
+	};
+	check();
+	return { checkedAt: signed.checkedAt, observedAt: signed.observedAt, expiresAt: signed.expiresAt, created, until:signed.until,check };
+}
+
+function releaseRecord(scope: P3Scope, actorId: number, run: number, raw: string, now: number, network: FirstNetworkRecord) {
+	assert(scope.measurement && scope.submissionPr === 6185 && scope.executorSha === scope.merge &&
+		ratified.releaseSpki !== ratified.spki && typeof raw === "string" && Buffer.byteLength(raw) < 4096);
+	const [title, body, signature, ...extra] = raw.split("\n");
+	assert(title === renewalTitle && body && signature && !extra.length && positive(network.networkEvidenceId));
+	verifyStatement(ratified.releaseSpki, body, signature);
+	const { checkedAt, until } = JSON.parse(body);
+	const expected = {
+		purpose: "6045-p3-first-submit-receipt-v2", repository, workflow, ref, pr: 6185,
+		measurement: measured.merge, reservedAt: reservation.reservedAt, evidence: reservation.evidence,
+		application: p3Application, reviewedHead: scope.reviewedHead, executor: scope.executorSha,
+		reviewId: scope.reviewId, slot: "p3", command: "deploy", branch: "main", browserDeclarationSha256: p3Declaration,
+		actorId, run, attempt: 1, checkedAt, until,
+		networkEvidenceId: network.networkEvidenceId,
+	};
+	const signed = verifyFirstNetwork(scope, network.networkEvidence, now);
+	assert(signed.checkedAt < checkedAt && until <= signed.until);
+	assert(body === JSON.stringify(expected) && positive(actorId) && positive(run) && run > 51381248649);
+	assert([checkedAt,until].every(millis) && scope.start <= checkedAt && checkedAt <= now &&
+		now < until && until <= scope.applyDeadline);
+	return expected;
+}
+
+function verifyReceipt(scope: P3Scope, env: NodeJS.ProcessEnv, raw: string, network: FirstNetworkRecord) {
+	const actorId = Number(env.GITHUB_ACTOR_ID);
+	const run = Number(env.GITHUB_RUN_ID);
+	assert(env.GITHUB_ACTOR_ID === String(actorId) && env.GITHUB_RUN_ID === String(run) && env.GITHUB_RUN_ATTEMPT === "1" &&
+		env.GITHUB_EVENT_NAME === "workflow_dispatch" && env.GITHUB_REPOSITORY === repository &&
+		env.GITHUB_REF === ref && env.GITHUB_REF_PROTECTED === "true" && env.GITHUB_SHA === scope.executorSha &&
+		env.GITHUB_WORKFLOW_REF === repository + "/" + workflow + "@" + ref &&
+		p3SequenceRequest(JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs, env.GITHUB_RUN_ATTEMPT));
+	return releaseRecord(scope,actorId,run,raw,Date.now(),network);
+}
+
+// A historical inspection has no current window. It may match the prior
+// registration only, and never authorizes another publication or patch.
+export function previousNetworkSource(scope: P3Scope, actorId: number, run: number, completedAt: number,
+	raw: string, network: FirstNetworkRecord, input: FirstNetworkInput) {
+	try {
+		const at = JSON.parse(raw.split("\n")[1]!).checkedAt;
+		assert(millis(at) && at < completedAt && completedAt <= Date.now());
+		releaseRecord(scope,actorId,run,raw,at,network);
+		return firstNetworkAfterUpdate(scope,input,network.networkEvidence,at).original;
+	} catch { throw new Error(invalid); }
+}
+
+// Apply reads the target itself. Each protected child subsequently opens
+// the same original and checks it against its own native event and scope.
+export function bindFirstReceipt(scope: P3Scope, env: NodeJS.ProcessEnv, original: () => string, evidence: () => FirstNetworkRecord) {
+	try {
+		const budget = current.get(scope);
+		assert(budget && scope.measurement);
+		const raw = original();
+		const locked = evidence();
+		const { until } = verifyReceipt(scope, env, raw, locked);
+		const prior = budget.receipt;
+		prior?.check();
+		assert(!prior || (prior.until === until && prior.original === raw && isDeepStrictEqual(prior.network, locked)));
+		budget.receipt = { until, original: raw, network: locked, check() {
+			try {
+				assert(original() === raw && isDeepStrictEqual(evidence(),locked));
+				verifyReceipt(scope, env, raw, locked);
+			} catch { throw new Error(invalid); }
+		} };
+		return raw;
+	} catch { throw new Error(invalid); }
+}
+
+// Search only the original issue, from one second before the authenticated
+// merge. GitHub filters by update time but orders by ID. A full page is
+// never proof of absence, even when a candidate has already been seen.
+function receiptPageScan(scope: P3Scope, env: NodeJS.ProcessEnv, end: number,
+	observed: ((record: FirstNetworkRecord) => void) | undefined, quota: PublicQuota, following: () => number) {
+	const { get } = publicReader(end, quota.receiptPages ?? 1, { quota, following, paged: true });
+	const { network, receipt } = reviewedRecords(scope, get, () => Date.now());
+	// The network record predates dispatch and cannot appear during the
+	// wait. Only precheck can wait for the first publisher receipt.
+	assert(network);
+	const attested = verifyFirstNetwork(scope, network.body, Date.now());
+	const certified = checkRecord(network, attested.checkedAt, attested.until, Date.now());
+	const evidence: FirstNetworkRecord = { networkEvidenceId: network.id, networkEvidence: network.body };
+	observed?.(evidence);
+	if (!receipt) {
+		assert(observed);
+		return;
+	}
+	const { checkedAt, until, run, actorId } = verifyReceipt(scope, env, receipt.body, evidence);
+	const recordedAt = checkRecord(receipt, checkedAt, until, Date.now());
+	assert(certified <= checkedAt);
+	return { id: receipt.id as number, raw: receipt.body as string, checkedAt, recordedAt, until, run, actorId, evidence };
+}
+
+function recheckSubmission(scope: P3Scope, end: number, quota: PublicQuota, following?: () => number) {
+	const { get, checkMain } = publicReader(Math.min(end, performance.now() + 20_000), 3, { quota, following });
+	const review = checkedReview(get, scope.executorSha);
+	assert(review.first && review.reviewedHead === scope.reviewedHead && review.mergedAt === scope.measurement?.mergedAt &&
+		scope.reviewId === reviewIdentity(review, firstSubmitPath, scope.executorSha, scope.blob));
+	checkMain(scope.executorSha);
+	assert(performance.now() < end);
+}
+
+// The ten minute job limit also covers checkout and setup. Never renew it
+// on a scan, a missing receipt, or re-reading the held sources. A single
+// complete scan is bounded separately from the three executor reads.
+export function firstSubmissionReceipt(scope: P3Scope, env: NodeJS.ProcessEnv, until: number, recheckSource?: () => void,
+	input?: FirstNetworkInput & { observedAt: number }) {
+	try {
+		assert(scope.measurement && current.has(scope) && input &&
+			(scope.action === "precheck" ? !!recheckSource : scope.action === "publish" && !recheckSource));
+		const budget = current.get(scope)!;
+		const { quota } = budget;
+		assert(quota);
+		const limit = Math.min(scope.deadline, Math.min(scope.applyDeadline, until) - budget.beforeFinal);
+		const end = performance.now() + Math.min(limit - Date.now(), 600_000 - process.uptime() * 1000);
+		const left = () => Math.min(end - performance.now(), limit - Date.now());
+		let fixed: FirstNetworkRecord | undefined;
+		const compare = (record: FirstNetworkRecord) => {
+			assert(!fixed || isDeepStrictEqual(record,fixed));
+			const {record:signed} = firstNetworkAfterUpdate(scope,input,record.networkEvidence,Date.now());
+			assert(signed.observedAt === input.observedAt && signed.expiresAt === until);
+			reviewedP3Window(scope,signed.until);
+			fixed = record;
+		};
+		const scan = (reserve: number) => {
+			reviewedP3Window(scope, until);
+			const time = Math.min(25_000, left() - reserve);
+			assert(time > 0);
+			return receiptPageScan(scope, env, performance.now() + time, compare, quota,
+				() => 3 + (reserve === 65_000 ? quota.receiptPages ?? 1 : 0));
+		};
+		// A missing marker in a complete answer is the ONLY wait case.
+		// Allow time for readbacks, a second scan, PR/Gate/main and output.
+		let receipt = scan(recheckSource ? 65_000 : 0);
+		while (!receipt && recheckSource) {
+			// Another wait now implies another complete scan before the final one.
+			requirePublicReads(quota, 2 * (quota.receiptPages ?? 1) + 3);
+			assert(left() > 95_000);
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10_000);
+			receipt = scan(65_000);
+		}
+		assert(receipt && isDeepStrictEqual(fixed,receipt.evidence));
+		if (recheckSource) {
+			requirePublicReads(quota, (quota.receiptPages ?? 1) + 3);
+			recheckSource();
+			assert(isDeepStrictEqual(scan(21_000), receipt));
+			recheckSubmission(scope, end - 1000, quota);
+		} else {
+			// The existing final window.check() runs after the full source
+			// reread and immediately before the sole conditional PATCH. Never
+			// pass a token, accept a caller's flag, or read the ZIP here.
+			const original = receipt;
+			const publishBy = Math.min(limit, receipt.until - budget.beforeFinal);
+			assert(!budget.candidate && budget.beforeFinal === 255 * 60_000);
+			budget.candidate = () => {
+				const stop = Math.min(end, performance.now() + Math.min(20_000,publishBy - Date.now()));
+				assert(performance.now() < stop);
+				const { get } = publicReader(stop, 3, { quota, single: true });
+				const time = candidateTimeline(get, scope.executorSha, original.run, publishBy, true);
+				assert(original.recordedAt <= time.preparation.precheckEnd);
+				assert(performance.now() < stop && left() > 0 && Date.now() < publishBy);
+			};
+		}
+		assert(left() > (recheckSource ? 1000 : 0));
+		return bindFirstReceipt(scope, env, () => receipt.raw, () => receipt.evidence);
+	} catch { throw new Error(invalid); }
+}
+
+export function currentNetworkRecord(scope: P3Scope) {
+	const held = current.get(scope)?.receipt;
+	assert(held,invalid);
+	held.check();
+	return held.network;
+}
+
+// Include every status. With a total of one, exactly one complete page and the named
+// original must agree; an additional page or attempt is already a conflict.
+function verifyParentRun(scope: P3Scope, env: NodeJS.ProcessEnv, get: Get, remaining: () => number, limit: number,
+	quota: PublicQuota, following: () => number) {
+	const left = () => Math.min(limit - Date.now(), remaining());
+	assert(left() > 0);
+	const receipt = receiptPageScan(scope, env, performance.now() + Math.min(25_000, left()), undefined, quota,
+		() => 3 + following());
+	assert(receipt && left() > 0);
+	const runPath = "actions/runs/" + receipt.run;
+	const original = get(runPath);
+	const check = (run: any) => {
+		assert(run.id === receipt.run && run.run_attempt === 1 && run.actor.id === receipt.actorId &&
+			run.triggering_actor.id === receipt.actorId && run.event === "workflow_dispatch" &&
+			run.repository.full_name === repository && run.head_repository.full_name === repository &&
+			run.head_sha === scope.executorSha && run.head_branch === "main" && run.path === workflow &&
+			run.status === "in_progress" && run.conclusion === null && positive(run.workflow_id) &&
+			run.workflow_id === original.workflow_id && run.url === api + "/" + runPath &&
+			scope.measurement && timestamp(run.created_at) >= scope.measurement.mergedAt &&
+			timestamp(run.created_at) <= receipt.checkedAt);
+	};
+	check(original);
+	assert(left() > 0);
+	const route = "actions/workflows/deploy-preview.yml/runs?head_sha=" + scope.executorSha + "&per_page=100&page=1";
+	const list = get(route);
+	assert(list.total_count === 1);
+	check(only(list.workflow_runs));
+	assert(original.created_at === list.workflow_runs[0].created_at && left() > 0);
+	recheckSubmission(scope, performance.now() + left(), quota, following);
+	assert(left() > 0);
+	const repeated = get(route);
+	assert(repeated.total_count === 1 && repeated.workflow_runs[0]?.created_at === original.created_at);
+	check(only(repeated.workflow_runs));
+	assert(left() > 0 && Date.now() < receipt.until);
+	return receipt;
+}
+
+// These three identifiers are independent of the run making the deployment.
+// The ZIP and daily.json are read only by Candidate. No token, ZIP or private
+// input passes to the publishing job.
+const dailyRun = 52499396546;
+const dailyName = "daily-gate-" + p3Application + "-1";
+const confirmation = "Confirm first p3 Daily ";
+function firstDaily(get: Get) {
+	const path = "actions/runs/" + dailyRun;
+	const run = get(path);
+	assert(run.id === dailyRun && run.run_attempt === 1 && run.head_sha === ratified.base &&
+		run.head_branch === "main" && run.event === "workflow_dispatch" &&
+		run.path === ".github/workflows/daily-gate.yml" && run.display_title === "main | daily-gate | " + p3Application &&
+		run.repository.full_name === repository && run.head_repository.full_name === repository &&
+		run.status === "completed" && run.conclusion === "success" && positive(run.workflow_id));
+	const finished = timestamp(run.updated_at);
+	const listed = get(path + "/artifacts?name=" + dailyName + "&per_page=2");
+	const item = only(listed.artifacts);
+	assert(listed.total_count === 1 && positive(item.id) && item.name === dailyName && item.expired === false &&
+		positive(item.size_in_bytes) && item.size_in_bytes <= 64 * 1024 && item.workflow_run.id === dailyRun &&
+		item.workflow_run.head_sha === ratified.base && item.workflow_run.head_branch === "main" &&
+		typeof item.digest === "string" && /^sha256:[a-f0-9]{64}$/u.test(item.digest) &&
+		timestamp(item.created_at) <= finished && finished <= Date.now() && Date.now() < timestamp(item.expires_at));
+	return { finished, daily: {
+		run: dailyRun, attempt: 1, validatorSha: ratified.base, artifact: item.id as number, digest: item.digest as string,
+	} };
+}
+
+// Read all current comments, including later pages containing a second
+// approval. A previous head's approval cannot select this head's artifact.
+function firstPermit(scope: P3Scope, proof: ReturnType<typeof firstDaily>, end: number, quota: PublicQuota,
+	following: () => number) {
+	assert(scope.measurement);
+	const { get } = publicReader(Math.min(end, performance.now() + 20_000), quota.permitPages ?? 1, { quota, following, paged: true });
+	const line = "P3-First-Submit: PASS " + scope.reviewedHead;
+	const expected = "Daily-Artifact: " + dailyRun + "/1 " + proof.daily.artifact + " " + proof.daily.digest;
+	let last = 0;
+	let permit: number | undefined;
+	for (let page = 1; ; page++) {
+		const rows = get("issues/6185/comments?per_page=100&page=" + page);
+		for (const row of rows) {
+			assert(positive(row.id) && row.id > last && row.issue_url === api + "/issues/6185" &&
+				row.url === api + "/issues/comments/" + row.id && typeof row.body === "string");
+			last = row.id;
+			const lines = row.body.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n") as string[];
+			if (!lines.includes(line)) continue;
+			const created = timestamp(row.created_at);
+			assert(permit === undefined && row.user.id === 9312526 && row.user.login === "LichKing-2234" &&
+				row.user.type === "User" && row.created_at === row.updated_at &&
+				row.html_url === "https://github.com/" + repository + "/pull/6185#issuecomment-" + row.id &&
+				created > proof.finished && created > reservation.reservedAt && created < scope.measurement.mergedAt &&
+				lines.at(-1) === line && lines.at(-2) === expected &&
+				lines.filter(s => /^P3-(Software|First-Submit):/u.test(s)).length === 1 &&
+				lines.filter(s => /^Daily-Artifact:/u.test(s)).length === 1);
+			permit = row.id;
+		}
+		if (rows.length < 100) break;
+	}
+	assert(permit && performance.now() < end);
+	return permit;
+}
+
+type FirstAnswer = ReturnType<typeof verifyParentRun>;
+function admission(scope: P3Scope, receipt: FirstAnswer, get: Get, remaining: () => number, quota: PublicQuota,
+	following: () => number, preparation: Preparation) {
+	assert(scope.measurement);
+	requirePublicReads(quota, (quota.permitPages ?? 1) + following());
+	const evidence = verifyFirstNetwork(scope, receipt.evidence.networkEvidence, Date.now());
+	const proof = firstDaily(get);
+	const permitCommentId = firstPermit(scope, proof, performance.now() + remaining(), quota, following);
+	assert(permitCommentId === evidence.p && remaining() > 0 && Date.now() < receipt.until);
+	return {
+		measurement: measured.merge, reservedAt: reservation.reservedAt, executor: scope.executorSha,
+		reviewId: scope.reviewId, permitCommentId, networkEvidenceId: receipt.evidence.networkEvidenceId, receiptId: receipt.id,
+		until: Math.min(receipt.until, evidence.until, evidence.expiresAt, scope.applyDeadline), daily: proof.daily, preparation,
+	};
+}
+
+// A workflow_dispatch of this exact executor has a bounded, fixed job graph.
+// Never page around an ambiguity or replace a lost response with a retry.
+function attemptJobs(get: Get, executor: string, run: number) {
+	const route = "actions/runs/" + run + "/attempts/1/jobs?per_page=100";
+	const page = get(route);
+	assert(positive(page.total_count) && Array.isArray(page.jobs) && page.jobs.length === Math.min(page.total_count,100));
+	const jobs = [...page.jobs];
+	for (let index = 2; jobs.length < page.total_count; index++) {
+		const next = get(route + "&page=" + index);
+		assert(next.total_count === page.total_count && Array.isArray(next.jobs) &&
+			next.jobs.length === Math.min(page.total_count - jobs.length,100));
+		jobs.push(...next.jobs);
+	}
+	assert(page.total_count === jobs.length &&
+		new Set(jobs.map(job => job.id)).size === jobs.length &&
+		jobs.every(job => positive(job.id) && job.run_id === run && job.run_attempt === 1 && job.head_sha === executor));
+	return jobs;
+}
+
+function succeeded(row: any) {
+	assert(row.status === "completed" && row.conclusion === "success");
+	const start = timestamp(row.started_at);
+	const finish = timestamp(row.completed_at);
+	assert(start <= finish && finish <= Date.now());
+	return { start, finish };
+}
+
+function successfulSteps(job: any, names: string[]) {
+	const { start, finish } = succeeded(job);
+	assert(Array.isArray(job.steps));
+	let previous = start;
+	let number = 0;
+	for (const name of names) {
+		const step = only(job.steps.filter((entry: any) => entry.name === name));
+		const time = succeeded(step);
+		assert(positive(step.number) && step.number > number && previous <= time.start && time.finish <= finish);
+		previous = time.finish;
+		number = step.number;
+	}
+	return { start, finish };
+}
+
+// Freeze, checkpoint recovery and Resolve independently obtain the same
+// two jobs. Only their native identities and original times cross processes.
+function prepareStart(jobs: any[], active: boolean) {
+	const precheck = only(jobs.filter(job => job.name === "precheck_browser_site"));
+	const prepare = only(jobs.filter(job => job.name === "prepare"));
+	const precheckEnd = successfulSteps(precheck, ["Check the selected browser site before preparing images"]).finish;
+	const start = timestamp(prepare.started_at);
+	assert(precheckEnd <= start && start <= Date.now());
+	if (active) assert(prepare.status === "in_progress" && prepare.conclusion === null && prepare.completed_at === null);
+	return { precheckJob: precheck.id as number, prepareJob: prepare.id as number, precheckEnd, prepareStart: start };
+}
+
+type Preparation = ReturnType<typeof prepareStart>;
+
+// Success and failure are exclusive. A failed Prepare can only reconcile
+// its original child until u + 360, never from the dispatch or failure time.
+function prepareDeadline({ precheckEnd: s, prepareStart: u }: Preparation, publishBy: number) {
+	const lead = prepareMinutes + candidateMinutes;
+	const reconciliation = lead + publishLead;
+	assert(s < publishBy - lead * minute && u >= s && u - s < (reconciliation - originalPrepareMinutes) * minute &&
+		u + originalPrepareMinutes * minute < Math.min(s + reconciliation * minute, publishBy + publishLead * minute));
+	return Math.min(s + prepareMinutes * minute, publishBy - candidateMinutes * minute);
+}
+
+function candidateTimeline(get: Get, executor: string, run: number, publishBy: number, complete: boolean) {
+	const jobs = attemptJobs(get, executor, run);
+	const preparation = prepareStart(jobs, false);
+	const prepare = only(jobs.filter(job => job.id === preparation.prepareJob));
+	const candidate = only(jobs.filter(job => job.name === "candidate / candidate"));
+	const prepared = successfulSteps(prepare, ["Freeze parent source", "Upload parent source receipt",
+		"Resolve preview images", "Upload resolved preview release"]);
+	const deadline = Math.min(publishBy, prepared.finish + candidateMinutes * minute);
+	assert(prepared.finish < prepareDeadline(preparation, publishBy) && prepared.finish <= timestamp(candidate.started_at) &&
+		timestamp(candidate.started_at) <= Date.now() && timestamp(candidate.started_at) < deadline);
+	if (!complete) {
+		assert(candidate.status === "in_progress" && candidate.conclusion === null && candidate.completed_at === null &&
+			Date.now() < deadline);
+	} else {
+		const { daily } = firstDaily(get);
+		const label = confirmation + daily.artifact + " " + daily.digest;
+		assert(only(candidate.steps.filter((row: any) => row.name.startsWith(confirmation))).name === label);
+		const checked = successfulSteps(candidate, ["Admit release from its verified manifests",
+			"Check first p3 upload window", "Upload Release Candidate", label]);
+		assert(checked.finish < deadline && Date.now() < publishBy);
+	}
+	return { preparation, prepareEnd: prepared.finish, deadline };
+}
+
+// The protected caller's projection can only narrow admission. Rebuild its
+// full public binding from E, the original two attestations and native run.
+export function firstCandidateWindow(env: NodeJS.ProcessEnv, get: Get, remaining: () => number, limit: (end: number) => void) {
+	const executor = env.GITHUB_SHA!;
+	const run = Number(env.GITHUB_RUN_ID);
+	assert(positive(run) && String(run) === env.GITHUB_RUN_ID && env.GITHUB_RUN_ATTEMPT === "1" && commit(executor));
+	const timeline = candidateTimeline(get, executor, run, Infinity, false);
+	limit(timeline.deadline);
+	const { scope, beforeFinal } = readScope(get, executor, "publish", Date.now());
+	assert(scope.measurement && beforeFinal === 255 * 60_000);
+	limit(Math.min(scope.deadline, scope.applyDeadline - beforeFinal));
+	const quota: PublicQuota = {};
+	const receipt = verifyParentRun(scope, env, get, remaining, scope.deadline, quota, () => 1);
+	const publishBy = Math.min(scope.deadline, receipt.until - beforeFinal);
+	const deadline = Math.min(timeline.deadline, publishBy);
+	limit(deadline);
+	assert(receipt.recordedAt <= timeline.preparation.precheckEnd &&
+		timeline.prepareEnd < prepareDeadline(timeline.preparation, publishBy) && Date.now() < deadline);
+	const expected = admission(scope, receipt, get, remaining, quota, () => 0, timeline.preparation);
+	assert(remaining() > 0 && Date.now() < deadline);
+	return { deadline, expected };
+}
+
+// Only Prepare owns contents:read here. The grant is never used for a PR,
+// check, branch, issue, redirect, caller-selected path or alternate host.
+// These are the original eleven reads, in order, with no fallback or cache.
+function prepareContents(executor: string, env: NodeJS.ProcessEnv, end: number, quota: PublicQuota, following: () => number) {
+	assert(commit(executor) && env.GITHUB_SHA === executor && env.GITHUB_REPOSITORY === repository &&
+		env.GITHUB_RUN_ATTEMPT === "1" && env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
+		env.GITHUB_REF === ref && env.GITHUB_REF_PROTECTED === "true" &&
+		env.GITHUB_WORKFLOW_REF === repository + "/" + workflow + "@" + ref);
+	const token = env.GH_TOKEN;
+	assert(token && /^[!-~]+$/u.test(token));
+	const anonymous = publicReader(end, 3, { quota, following });
+	const history = (name: string) => "commits?sha=" + executor + "&path=" + name + "&per_page=2";
+	const paths = [history(path), history(originalPath)];
+	let head: string | undefined;
+	let left: number | undefined;
+	let capacity: number | undefined;
+	let count = 0;
+	const get: Get = route => {
+		if (route === "commits/" + executor + "/pulls?per_page=2") {
+			assert(!head && count === 2);
+			const rows = anonymous.get(route);
+			const pr = only(rows);
+			assert(pr.number === 6185 && commit(pr.head.sha));
+			head = pr.head.sha;
+			paths.push(history(interruptedPath), history(measurementPath), history(firstSubmitPath),
+				"commits/" + head, "commits/" + executor, "contents/" + firstSubmitPath + "?ref=" + head,
+				"contents/" + measurementPath + "?ref=" + measured.merge, "contents/" + path + "?ref=" + creation.merge,
+				"contents/" + interruptedPath + "?ref=" + interruption.merge);
+			return rows;
+		}
+		if (head && route === "commits/" + head + "/check-runs?check_name=PR%20Gate&filter=all&per_page=2")
+			return anonymous.get(route);
+		const timeout = Math.min(5000, Math.floor(end - performance.now()));
+		assert(timeout > 0 && route === paths[count]);
+		const output = execFileSync("/usr/bin/curl", ["-q", "--fail", "--silent", "--proto", "=https", "--tlsv1.2",
+			"--header", "@-", "--write-out",
+			"\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}|%header{link}",
+			api + "/" + route], {
+			input: "Authorization: Bearer " + token + "\n", env: {}, encoding: "utf8", timeout,
+			killSignal: "SIGKILL", maxBuffer: 512 * 1024, stdio: ["pipe", "pipe", "ignore"],
+		});
+		const at = output.lastIndexOf("\n");
+		const status = /^200 core ([1-9]\d*) (0|[1-9]\d*)\|$/u.exec(output.slice(at + 1));
+		assert(at > 0 && status && performance.now() < end);
+		capacity ??= Number(status[1]);
+		const available = Number(status[2]);
+		assert(positive(capacity) && capacity > 60 && Number(status[1]) === capacity &&
+			Number.isSafeInteger(available) && available < capacity);
+		left = left === undefined ? available : Math.min(left - 1, available);
+		count++;
+		assert(left >= 11 - count);
+		return JSON.parse(output.slice(0, at));
+	};
+	return { get, checkMain(sha: string) {
+		assert(sha === executor && count === 11 && performance.now() < end);
+		return anonymous.checkMain(sha);
+	} };
 }
 
 // Freeze and Resolve run separately. The parent verifies each source,
 // dispatch and uploaded receipt before it can advance to the next check.
 // A different reviewed allocation has no proven subdivisions.
-export function reviewedPrepareClock(executorSha: string, version: string, review: string, until: number) {
+export function reviewedPrepareClock(executorSha: string, version: string, review: string, until: number, env: NodeJS.ProcessEnv,
+	phase: "freeze" | "restore" | "resolve" = "freeze") {
 	try {
 		const start = Date.now();
-		const { get, checkMain } = publicReader(performance.now() + 20_000);
+		const end = performance.now() + 20_000;
+		const quota: PublicQuota = {};
+		const firstDelivery = present(firstSubmitPath);
+		// Each process accounts for its own remaining calls. A restored
+		// checkpoint has no selection to dispatch. Resolve always checks
+		// the parent and the permit again before emitting the release.
+		let parents = phase === "restore" ? 1 : 2;
+		let permits = phase === "resolve" ? 2 : 1;
+		const pending = (runs = parents, grants = permits) =>
+			runs * (3 + (quota.receiptPages ?? 1)) + grants * (quota.permitPages ?? 1);
+		const { get, checkMain } = firstDelivery ? prepareContents(executorSha, env, end, quota, pending) : publicReader(end);
 		const { scope, beforeFinal, bytes } = readScope(get, executorSha, "prepare", start, undefined, "prepare");
+		assert(!!scope.measurement === firstDelivery);
 		const addition = checkoutAddition();
 		verifyCheckout(addition, scope);
 		assert(addition.bytes.equals(bytes) &&
 			scope.configurationVersion === version && scope.reviewId === review);
 		checkMain(executorSha);
 		const allocated = JSON.parse(bytes.toString()).workMs.prepare === 600 * 60_000;
+		let first: FirstAnswer | undefined;
+		let preparation: Preparation | undefined;
+		let workEnd = Infinity;
+		let monotonicEnd = Infinity;
+		const left = () => Math.min(workEnd - Date.now(), monotonicEnd - performance.now());
+		const publishBy = (receipt: FirstAnswer) => Math.min(scope.deadline + (prepareMinutes + candidateMinutes) * minute,
+			Math.min(until, receipt.until, scope.applyDeadline) - publishLead * minute);
+		const parent = (env: NodeJS.ProcessEnv, read: Get, remaining: () => number, atOutput = false) => {
+			if (!scope.measurement) return;
+			try {
+				// An intermediate check cannot spend Resolve's final round.
+				const later = phase === "resolve" && !atOutput ? 1 : Math.max(0, parents - 1);
+				const verified = verifyParentRun(scope, env, read, remaining, Math.min(scope.applyDeadline, until), quota,
+					() => pending(later));
+				assert(verifyFirstNetwork(scope,verified.evidence.networkEvidence,Date.now()).expiresAt === until);
+				assert(!first || isDeepStrictEqual(first, verified));
+				const jobs = attemptJobs(read, executorSha, verified.run);
+				const frame = prepareStart(jobs, true);
+				assert(verified.recordedAt <= frame.precheckEnd && frame.prepareStart <= start &&
+					(!preparation || isDeepStrictEqual(preparation, frame)));
+				// The last ten minutes cover upload and the native terminal answer.
+				// Re-reading jobs or beginning a new substep cannot extend W.
+				workEnd = Math.min(workEnd, prepareDeadline(frame, publishBy(verified)) - 10 * minute);
+				monotonicEnd = Math.min(monotonicEnd, performance.now() + workEnd - Date.now());
+				assert(remaining() > 0 && left() > 0);
+				preparation = frame;
+				first = verified;
+				parents = later;
+			} catch { throw new Error(invalid); }
+		};
 		const check = (minutes: number, time: number) => {
+			if (scope.measurement) requirePublicReads(quota, pending());
+			if (first) assert(Date.now() < first.until && left() > 0, invalid);
 			const done = allocated ? minutes * 60_000 : 0;
-			checkSchedule({ ...scope, deadline: scope.deadline + done }, beforeFinal - done, time, until);
+			checkSchedule({ ...scope, deadline: scope.deadline + done }, beforeFinal - done, time,
+				Math.min(until,first?.until ?? until));
 		};
 		const entry = (minutes: number) => {
 			check(minutes, start);
 			check(minutes, Date.now());
 		};
 		return Object.freeze({
+			firstDelivery,
+			parent,
+			left,
+			candidate: (get: Get, remaining: () => number) => {
+				if (!scope.measurement) return;
+				assert(first && preparation && left() > 0, invalid);
+				const later = Math.max(0, permits - 1);
+				const result = admission(scope, first, get, remaining, quota, () => pending(parents, later), preparation);
+				assert(left() > 0, invalid);
+				permits = later;
+				return result;
+			},
 			freeze: () => entry(0),
-			dispatch: () => check(10, Date.now()),
+			dispatch: () => {
+				check(10, Date.now());
+				if (!scope.measurement) return;
+				assert(first && preparation && phase === "freeze", invalid);
+				const now = Date.now();
+				const stop = preparation.prepareStart + originalPrepareMinutes * minute;
+				assert(now >= preparation.prepareStart && now < stop && stop < Math.min(first.until, until,
+					scope.applyDeadline, publishBy(first) + publishLead * minute) &&
+					now < prepareDeadline(preparation, publishBy(first)), invalid);
+			},
 			freezeOutput: () => check(39, Date.now()),
 			resolve: () => entry(45),
-			resolveOutput: () => check(350, Date.now()),
+			resolveOutput: () => check(firstDelivery ? 170 : 350, Date.now()),
 		});
 	} catch { throw new Error(invalid); }
 }
@@ -424,22 +1456,30 @@ export function reviewedPrepareClock(executorSha: string, version: string, revie
 function archiveAddition(executorSha: string, action: "precheck" | "publish" | "apply",
 	addition: ReturnType<typeof checkoutAddition>, start: number, end: number): VerifyLocal {
 	const { file, bytes, previous, interrupted } = addition;
-	return (base, head, pr, mergedAt) => {
-		assert(commit(base) && base !== head && base !== executorSha && head !== executorSha);
-		const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), mergedAt, previous, interrupted);
+	return (comparison, head, pr, mergedAt) => {
+		assert(commit(comparison) && comparison !== head && comparison !== executorSha && head !== executorSha);
+		const first = pr === 6185 && submissionComparison(comparison);
+		const { terms, beforeFinal } = executionTerms(bytes, actions.indexOf(action), mergedAt, previous, interrupted, first);
+		assert(start >= mergedAt);
 		checkSchedule(terms, beforeFinal, start);
 		checkSchedule(terms, beforeFinal, Date.now());
 		assert(performance.now() < end);
 		const { supplyApplyHistory } = createRequire(import.meta.url)("./preview-p3-history.ts");
 		assert(typeof supplyApplyHistory === "function" && !isAsyncFunction(supplyApplyHistory) && performance.now() < end);
 		checkSchedule(terms, beforeFinal, Date.now());
-		assert(supplyApplyHistory(executorSha, head, pr, end) === undefined && performance.now() < end);
+		assert(supplyApplyHistory(executorSha, head, pr, end, first) === undefined && performance.now() < end);
 		checkSchedule(terms, beforeFinal, Date.now());
-		return localAddition(localRoot(executorSha, end, true), executorSha, bytes, file)(base, head);
+		return localAddition(localRoot(executorSha, end, true), executorSha, bytes, file)(comparison, head);
 	};
 }
 
-const current = new WeakMap<object, { remaining: number; beforeFinal: number; checkCaller?: () => void; taskDeadline?: number }>();
+const probeReservations = new WeakMap<object, string>();
+export function firstProbeReservation(scope: P3Scope) {
+	const value = probeReservations.get(scope);
+	assert(value && scope.measurement, invalid);
+	return value;
+}
+const current = new WeakMap<object, { remaining: number; beforeFinal: number; quota?: PublicQuota; checkCaller?: () => void; taskDeadline?: number; candidate?: () => void; receipt?: { until: number; original: string; network: FirstNetworkRecord; check: () => void } }>();
 const liveReads = 3; // Associated PR, all matching gates, protected main.
 const probeReads = liveReads + 1; // The original publisher's own identity.
 const publisherActions = ["acquire", "probe", "retire-deny", "retire-recovery", "seal"];
@@ -454,6 +1494,18 @@ type PublisherReads = {
 	get: (route: string) => PublisherBalance & { value: unknown };
 };
 
+// E starts with the still-unused deploy suffix. A fresh measurement adds
+// only the three interleaved allocations. No later stage, old acquisition,
+// seal, supply or elapsed sample can be used as credit for a live probe.
+function independentTerms(bytes: Buffer, action: P3Action, mergedAt: number, previous?: Buffer, interrupted?: Buffer) {
+	assert(previous && interrupted && ["probe", "retire-deny", "retire-recovery", "seal"].includes(action));
+	const { terms, measurement, beforeFinal } = executionTerms(bytes, actions.indexOf("deploy"), mergedAt, previous, interrupted, true);
+	const { workMs } = remaining(previous);
+	assert(workMs.probe === 3_600_000 && workMs["retire-deny"] === 600_000 && workMs["retire-recovery"] === 600_000);
+	const lead = action === "seal" ? 0 : workMs.probe + workMs["retire-deny"] + workMs["retire-recovery"];
+	return { terms: { ...terms, deadline: terms.deadline - lead, measurement }, beforeFinal: beforeFinal + lead };
+}
+
 // Called inside the publisher process. Like readReviewedP3Scope, a read
 // through this function never opens a window in the calling process.
 export function readPublisherP3Scope(reader: PublisherReads, executorSha: string, action: P3Action,
@@ -461,14 +1513,25 @@ export function readPublisherP3Scope(reader: PublisherReads, executorSha: string
 	assert(publisherActions.includes(action));
 	const start = Date.now();
 	const root = localRoot(executorSha, end, false);
-	const { bytes, previous, interrupted, file } = checkoutAddition();
-	const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), 0, previous, interrupted);
-	assert(terms.bindingSha256 === caller.bindingSha256);
-	const taskDeadline = Math.min(terms.expiresAt, caller.expiresAt ?? terms.expiresAt) - (terms.expiresAt - terms.deadline);
+	const addition = checkoutAddition();
+	const { bytes, previous, interrupted, file } = addition;
+	const independent = file === measurementPath && submissionBase(root.text("rev-parse", executorSha + "^@").trim());
+	const old = scopeTerms(bytes, actions.indexOf(independent ? "deploy" : action), 0, previous, interrupted);
+	assert(old.terms.bindingSha256 === caller.bindingSha256);
+	// Before native PR provenance is known, check the independent upper
+	// bounds only. Neither the local time nor the reservation is a merge.
+	if (independent) assert(action !== "acquire" && start >= caller.start &&
+		(caller.expiresAt === null || start < caller.expiresAt));
+	let schedule: typeof old | undefined = independent ? undefined : old;
+	const deadline = (terms: typeof old.terms) =>
+		Math.min(terms.expiresAt, caller.expiresAt ?? terms.expiresAt) - (terms.expiresAt - terms.deadline);
 	const check = () => {
 		const now = Date.now();
-		checkSchedule(terms, beforeFinal, now);
-		assert(now < taskDeadline && performance.now() < end);
+		assert(performance.now() < end && (caller.expiresAt === null || now < caller.expiresAt));
+		if (schedule) {
+			checkSchedule(schedule.terms, schedule.beforeFinal, now);
+			assert(now < deadline(schedule.terms));
+		}
 	};
 	check();
 	const local = localAddition(root, executorSha, bytes, file);
@@ -497,8 +1560,19 @@ export function readPublisherP3Scope(reader: PublisherReads, executorSha: string
 		charge(response);
 		return response.value;
 	};
-	const { scope } = readScope(read, executorSha, action, start, local);
-	assert(scope.blob === gitBlob(bytes) && scope.start >= caller.start);
+	const { scope: reviewed } = readScope(read, executorSha, independent ? "deploy" : action, start, local);
+	assert(!!reviewed.measurement === independent && reviewed.start >= caller.start);
+	let scope = reviewed;
+	if (reviewed.measurement) {
+		const projected = independentTerms(bytes, action, reviewed.measurement.mergedAt, previous, interrupted);
+		assert(reviewed.submissionPr === 6185 && isDeepStrictEqual(reviewed.measurement, projected.terms.measurement));
+		schedule = projected;
+		scope = Object.freeze({ ...reviewed, action, deadline: projected.terms.deadline });
+		verifyCheckout(addition, scope);
+		checkSchedule(scope, projected.beforeFinal, start);
+	} else assert(scope.blob === gitBlob(bytes));
+	assert(schedule && start < deadline(schedule.terms));
+	const taskDeadline = deadline(schedule.terms);
 	const branch = read("branches/main");
 	assert(count === reads && branch.name === "main" && branch.protected === true && branch.commit.sha === executorSha);
 	root.checkHead();
@@ -528,14 +1602,24 @@ function publisherScope(executorSha: string, action: P3Action, end: number) {
 	assert(scope.executorSha === executorSha && scope.action === action && positive(taskDeadline) &&
 		taskDeadline <= scope.deadline && /^[a-f0-9]{64}$/u.test(stamp) &&
 		Number.isSafeInteger(remaining) && remaining >= 0 && performance.now() < end);
-	const { bytes, previous, interrupted } = checkoutAddition();
-	const { beforeFinal, terms } = scopeTerms(bytes, actions.indexOf(action), scope.start, previous, interrupted);
+	const addition = checkoutAddition();
+	const { bytes, previous, interrupted } = addition;
+	const { beforeFinal, terms } = scope.measurement
+		? independentTerms(bytes, action, scope.measurement.mergedAt, previous, interrupted)
+		: scopeTerms(bytes, actions.indexOf(action), scope.start, previous, interrupted);
 	if (previous || scope.creation) assert(isDeepStrictEqual(terms.creation, scope.creation) &&
 		Object.entries(terms).every(([key, value]) => isDeepStrictEqual(Reflect.get(scope, key), value)));
-	assert(gitBlob(bytes) === scope.blob && Date.now() < taskDeadline);
+	if (scope.measurement) {
+		assert(scope.submissionPr === 6185 && scope.merge === executorSha &&
+			typeof result.reservation === "string" && /^[a-f0-9]{64}$/u.test(result.reservation));
+		probeReservations.set(scope,result.reservation);
+	}
+	verifyCheckout(addition,scope);
+	assert(Date.now() < taskDeadline && performance.now() < end);
 	checkSchedule(scope, beforeFinal, Date.now());
 	const checkCaller = () => {
-		try { assert(JSON.parse(run("probe-current", performance.now() + 20_000)) === stamp); }
+		const stop = performance.now() + 20_000;
+		try { assert(JSON.parse(run("probe-current", stop)) === stamp && performance.now() < stop); }
 		catch { throw new Error(invalid); }
 	};
 	current.set(scope, { remaining: action === "acquire" ? -1 : remaining, beforeFinal, checkCaller, taskDeadline });
@@ -573,41 +1657,84 @@ function requiredReads(action: P3Action, progress?: P3ApplyProgress) {
 	return (applyChecks.length - at) * liveReads;
 }
 
-function publicReader(end: number, required?: number) {
+type PublicQuota = { left?: number; receiptPages?: number; permitPages?: number };
+function requirePublicReads(quota: PublicQuota, count: number) {
+	assert(quota.left !== undefined && quota.left >= count, invalid);
+}
+function publicReader(end: number, required?: number, options: {
+	quota?: PublicQuota; following?: () => number; firstFollowing?: number; paged?: boolean; single?: boolean;
+} = {}) {
 	const footer = required !== undefined
 		? "\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}"
 		: "\n%{http_code}";
-	let remaining = -1;
+	const quota = options.quota ?? {};
+	let following = options.following ?? (() => 0);
 	let reads = 0;
 	const get: Get = route => {
 		const timeout = Math.min(5000, Math.floor(end - performance.now()));
 		assert(timeout > 0);
+		const links = options.paged || options.single;
+		if (quota.left !== undefined) requirePublicReads(quota, Math.max(1, (required ?? 1) - reads) + following());
 		const output = execFileSync("/usr/bin/curl", ["-q", "--fail", "--silent", "--proto", "=https", "--tlsv1.2",
-			"--write-out", footer, `${api}/${route}`], {
+			"--write-out", links ? footer + "|%header{link}" : footer, `${api}/${route}`], {
 			env: {}, timeout, killSignal: "SIGKILL", encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 512 * 1024,
 		});
 		const at = output.lastIndexOf("\n");
 		assert(at > 0 && performance.now() < end);
-		const status = output.slice(at + 1);
+		const response = output.slice(at + 1);
+		const value = JSON.parse(output.slice(0, at));
+		const split = links ? response.indexOf("|") : response.length;
+		assert(split > 0);
+		const status = response.slice(0, split);
+		const jobs = options.single && route.includes("/attempts/1/jobs?");
+		if (options.single && !jobs) assert(split === response.length - 1);
+		if (options.paged || jobs) {
+			const pageSize = route.startsWith("issues/6045/comments?") ? 20 : 100;
+			const link = response.slice(split + 1);
+			const relations = link ? link.split(",").map(field => {
+				const part = /^\s*<[^<>]+>;\s*rel="(first|prev|next|last)"\s*$/u.exec(field);
+				assert(part);
+				return part[1];
+			}) : [];
+			assert(new Set(relations).size === relations.length);
+			if (jobs) {
+				const page = Number(new URLSearchParams(route.split("?")[1]).get("page") ?? 1);
+				const more = value.total_count > page * pageSize;
+				assert(positive(page) && positive(value.total_count) && relations.includes("next") === more);
+				required = Math.ceil(value.total_count / pageSize) + 2; // Daily and its artifact
+			} else {
+				assert(Array.isArray(value) && value.length <= pageSize && (!relations.includes("next") || value.length === pageSize));
+				// A full page requires another read, even without a Link.
+				// Charge that page to this scan and every remaining scan
+				// of the same issue, without caching a single response.
+				const key = pageSize === 20 ? "receiptPages" : "permitPages";
+				const pages = reads + 1 + Number(value.length === pageSize);
+				quota[key] = Math.max(quota[key] ?? 1, pages);
+				required = value.length === pageSize ? quota[key] : pages;
+			}
+		}
 		if (required !== undefined) {
 			// Only the current response can lower the remaining allowance.
 			// No quota request, 304 credit, reset wait or cross-command cache.
 			const budget = /^200 core 60 (0|[1-9]\d?)$/u.exec(status);
 			assert(budget && Number(budget[1]) < 60);
 			const available = Number(budget[1]);
-			remaining = reads === 0 ? available : Math.min(remaining - 1, available);
+			quota.left = quota.left === undefined ? available : Math.min(quota.left - 1, available);
+			if (reads === 0 && options.firstFollowing && value?.[0]?.number === 6185)
+				following = () => options.firstFollowing!;
 			reads++;
 			// The response already accounts for this GET. Include the rest
 			// of this round and every mandatory round still in this job.
-			assert(remaining >= required - reads);
+			requirePublicReads(quota, Math.max(0, required - reads) + following());
 		} else assert(status === "200");
-		return JSON.parse(output.slice(0, at));
+		assert(performance.now() < end);
+		return value;
 	};
 	function checkMain(executorSha: string) {
 		const branch = get("branches/main");
 		assert(branch.name === "main" && branch.protected === true && branch.commit.sha === executorSha);
 		assert(required === undefined || (reads === liveReads && performance.now() < end));
-		return remaining;
+		return quota.left ?? -1;
 	}
 	return { get, checkMain };
 }
@@ -718,7 +1845,10 @@ export function currentP3Scope(executorSha: string, action: P3Action, progress?:
 		const verifyLocal = action === "apply" || action === "precheck" || action === "publish"
 			? archiveAddition(executorSha, action, addition, start, end) :
 			executor ? localAddition(localRoot(executorSha, end, true), executorSha, tree, addition.file) : undefined;
-		const { get, checkMain } = publicReader(end, verifyLocal ? required : undefined);
+		const quota: PublicQuota = {};
+		const { get, checkMain } = publicReader(end, verifyLocal ? required : undefined, {
+			quota, firstFollowing: action === "precheck" ? 5 : action === "publish" ? 4 : 0,
+		});
 		if (proof) {
 			assert(action === "model" && progress && "templateId" in progress && verifyLocal);
 			const { scope, beforeFinal, bytes } = readScope(get, executorSha, action, start, verifyLocal, "model");
@@ -748,7 +1878,7 @@ export function currentP3Scope(executorSha: string, action: P3Action, progress?:
 		checkMain(executorSha);
 		checkSchedule(scope, beforeFinal, Date.now());
 		assert(!verifyLocal || performance.now() < end);
-		current.set(scope, { remaining: -1, beforeFinal });
+		current.set(scope, { remaining: -1, beforeFinal, quota });
 		return scope;
 	} catch { throw new Error(invalid); }
 }
@@ -766,18 +1896,52 @@ export function reviewedP3Window(scope: P3Scope, until = scope.applyDeadline) {
 	// Neither the pending nor the final render can renew Apply's original cap.
 	const budget = current.get(scope);
 	assert(budget, invalid);
-	const deadline = Math.min(scope.deadline, scope.applyDeadline, until, budget.taskDeadline ?? scope.deadline);
+	// The installer waiting for a first handoff must enforce the same absolute
+	// suffix bound even after the child has exited. No new clock is opened.
+	const deadline = Math.min(scope.deadline, scope.applyDeadline, until, budget.taskDeadline ?? scope.deadline,
+		budget.receipt?.until ?? scope.applyDeadline,
+		probeReservations.has(scope) ? Math.min(until,scope.applyDeadline) - budget.beforeFinal : Infinity);
 	const check = () => {
-		checkSchedule(scope, budget.beforeFinal, Date.now(), until);
+		budget.receipt?.check();
+		checkSchedule(scope, budget.beforeFinal, Date.now(), Math.min(until,budget.receipt?.until ?? scope.applyDeadline));
+		if (budget.candidate) {
+			try {
+				budget.candidate();
+				checkSchedule(scope, budget.beforeFinal, Date.now(), Math.min(until,budget.receipt!.until));
+			} catch { throw new Error(invalid); }
+		}
 		if (budget.checkCaller) {
 			assert(Date.now() < deadline, invalid);
 			budget.checkCaller();
-			checkSchedule(scope, budget.beforeFinal, Date.now(), until);
+			checkSchedule(scope, budget.beforeFinal, Date.now(), Math.min(until,budget.receipt?.until ?? scope.applyDeadline));
 			assert(Date.now() < deadline, invalid);
 		}
 	};
 	check();
 	return Object.freeze({ deadline, check, reviewId: scope.reviewId });
+}
+
+// A matching old projection is history only. The current authority comes
+// from this process's authenticated executing tree, never a supplied flag.
+export function trialUseUntil(scope: P3Scope | undefined, issued: {
+	configurationVersion: string; materialVersion: string; clusterUid: string; namespaceUid: string; installationId: string;
+	templateId: string; validFrom: number; expiresAt: number;
+}) {
+	const { validFrom, expiresAt } = issued;
+	const now = Date.now();
+	assert(positive(validFrom) && positive(expiresAt) && validFrom < expiresAt, invalid);
+	const origin = scope?.measurement;
+	if (!scope || !origin) {
+		assert(validFrom <= now && now < expiresAt, invalid);
+		return expiresAt;
+	}
+	assert(current.has(scope) && (scope.action === "apply" || scope.action === "model") &&
+		issued.configurationVersion === scope.configurationVersion && issued.materialVersion === scope.materialVersion &&
+		templates.includes(issued.templateId) && origin.originalIssuedAt <= validFrom && origin.requestedStart <= validFrom &&
+		validFrom <= origin.reservedAt && origin.reservedAt < expiresAt && expiresAt <= origin.previousStop &&
+		scope.start <= now && now < scope.applyDeadline, invalid);
+	checkP3Installation(scope, issued.clusterUid, issued.namespaceUid, issued.installationId);
+	return scope.applyDeadline;
 }
 
 export function checkP3Installation(scope: P3Scope, clusterUid: string, namespaceUid: string, installationId: string) {

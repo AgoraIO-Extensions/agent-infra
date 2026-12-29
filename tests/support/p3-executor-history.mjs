@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import child from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const exec = child.execFileSync;
@@ -43,7 +43,44 @@ function createHistory(dir, f, archive) {
 	};
 	fs.mkdirSync(join(source, "deploy/ack"), { recursive: true });
 	fs.writeFileSync(join(source, "deploy/ack/app"), "app");
+	if (f.withGate) {
+		const gate = "deploy/ack/networkpolicy-enforcement.mjs";
+		fs.copyFileSync(join(root, gate), join(source, gate));
+	}
 	const app = commit("app");
+	let attrsOld;
+	let attrsNew;
+	const modifiedPilot = [
+		"deploy/ack/runners/PILOT-INPUT.md",
+		"deploy/ack/runners/pilot-version-source.ts",
+	];
+	const addedPilot = [
+		"deploy/ack/runners/pilot-main-history.ts",
+		"deploy/ack/runners/pilot-sync.ts",
+		"tests/ack-pilot-sync.test.mjs",
+		"tests/support/pilot-sync-fixture.mjs",
+	];
+	const writePilot = () => {
+		for (const file of [...modifiedPilot, ...addedPilot])
+			fs.writeFileSync(join(source, file), "pilot " + file);
+	};
+	const changes = [
+		".agents/skills/deliver/SKILL.md",
+		...Array.from({ length: 24 }, (_, i) => "upstream-" + i),
+	];
+	if (f.submission) {
+		fs.mkdirSync(join(source, "deploy/ack/runners"), { recursive: true });
+		for (const file of modifiedPilot)
+			fs.writeFileSync(join(source, file), "previous " + file);
+		const attrs = fs.readFileSync(join(root, ".gitattributes"));
+		fs.writeFileSync(join(source, ".gitattributes"), attrs.subarray(0, 52));
+		attrsOld = commit("old attributes");
+		fs.writeFileSync(join(source, ".gitattributes"), attrs);
+		attrsNew = commit("current attributes");
+		fs.mkdirSync(join(source, ".agents/skills/deliver"), { recursive: true });
+		for (const file of changes)
+			fs.writeFileSync(join(source, file), "original");
+	}
 	fs.mkdirSync(join(source, ".github"));
 	fs.writeFileSync(join(source, ".github/p3-release-6045.json"), "original");
 	const old = commit("old");
@@ -68,7 +105,11 @@ function createHistory(dir, f, archive) {
 		interruptedMerge = commit("interrupted review");
 	}
 	fs.writeFileSync(join(source, "deploy/ack/app"), "executor");
-	const base = commit("base");
+	for (const file of f.submission?.changes ?? []) {
+		fs.mkdirSync(dirname(join(source, file)), { recursive: true });
+		fs.writeFileSync(join(source, file), "before");
+	}
+	const measuredBase = commit("base");
 	fs.writeFileSync(
 		join(
 			source,
@@ -78,6 +119,98 @@ function createHistory(dir, f, archive) {
 		),
 		f.bytes,
 	);
+	let base = measuredBase;
+	let measuredTree;
+	let measured;
+	let previousHead;
+	let previousTree;
+	let preserved;
+	let preservedTree;
+	let corrected;
+	let correctedTree;
+	let validator;
+	let validatorTree;
+	let baseTree;
+	if (f.submission) {
+		measured = commit("measured");
+		measuredTree = git(source, "rev-parse", "HEAD^{tree}");
+		const permit = join(source, f.submission.file);
+		const earlier = f.submission.changes.filter(
+			(file) =>
+				!f.submission.candidateOnly.includes(file) &&
+				!file.endsWith("preview-deploy-materials.ts") &&
+				!file.endsWith("networkpolicy-probe.mjs") &&
+				!file.endsWith("preview-initial-network.ts") &&
+				!file.endsWith("preview-initial-measurement.ts") &&
+				!file.endsWith("preview-deploy.ts") &&
+				!file.endsWith("preview-release.ts"),
+		);
+		for (const file of earlier)
+			fs.writeFileSync(join(source, file), "old head");
+		fs.writeFileSync(permit, f.submission.bytes);
+		git(source, "add", "-A");
+		previousTree = git(source, "write-tree");
+		previousHead = git(
+			source,
+			"commit-tree",
+			previousTree,
+			"-p",
+			measured,
+			"-m",
+			"preserved",
+		);
+		for (const file of earlier) fs.writeFileSync(join(source, file), "before");
+		fs.unlinkSync(permit);
+		for (const file of changes.slice(0, -1))
+			fs.writeFileSync(join(source, file), "switched");
+		fs.unlinkSync(join(source, changes.at(-1)));
+		validator = commit("isolated switch");
+		validatorTree = git(source, "rev-parse", "HEAD^{tree}");
+		writePilot();
+		base = commit("protected pilot");
+		baseTree = git(source, "rev-parse", "HEAD^{tree}");
+		// Preserve the pre-pilot trees on the independent R and Q side.
+		for (const file of modifiedPilot)
+			fs.writeFileSync(join(source, file), "previous " + file);
+		for (const file of addedPilot) fs.unlinkSync(join(source, file));
+		for (const file of f.submission.changes.filter(
+			(name) => !f.submission.candidateOnly.includes(name),
+		))
+			fs.writeFileSync(
+				join(source, file),
+				f.submission.oldFiles.has(file) ? "old head" : "after",
+			);
+		fs.writeFileSync(permit, f.submission.bytes);
+		git(source, "add", "-A");
+		preservedTree = git(source, "write-tree");
+		preserved = git(
+			source,
+			"commit-tree",
+			preservedTree,
+			"-p",
+			validator,
+			"-p",
+			previousHead,
+			"-m",
+			"original two-parent submission",
+		);
+		for (const file of f.submission.corrections)
+			fs.writeFileSync(join(source, file), "corrected " + file);
+		git(source, "add", "-A");
+		correctedTree = git(source, "write-tree");
+		corrected = git(
+			source,
+			"commit-tree",
+			correctedTree,
+			"-p",
+			preserved,
+			"-m",
+			"first correction",
+		);
+		writePilot();
+		for (const file of f.submission.followup)
+			fs.writeFileSync(join(source, file), "followup " + file);
+	}
 	let merge = commit("merge");
 	const tree = git(source, "rev-parse", "HEAD^{tree}");
 	let verification = { verified: false };
@@ -94,11 +227,37 @@ function createHistory(dir, f, archive) {
 		git(source, "update-ref", "HEAD", merge);
 		verification = { verified: true, payload, signature };
 	}
-	const head = git(source, "commit-tree", tree, "-p", base, "-m", "reviewed");
-	git(source, "update-ref", "refs/pull/88/head", head);
+	const head = git(
+		source,
+		"commit-tree",
+		tree,
+		"-p",
+		base,
+		...(corrected ? ["-p", corrected] : []),
+		"-m",
+		"reviewed",
+	);
+	git(
+		source,
+		"update-ref",
+		f.submission ? "refs/pull/6185/head" : "refs/pull/88/head",
+		head,
+	);
 	for (const path of archive ? [bootstrap] : [bootstrap, checkout]) {
 		init(path);
-		for (const folder of ["deploy", ".github"])
+		for (const folder of [
+			"deploy",
+			".github",
+			...(f.submission
+				? [
+						"scripts",
+						"tests",
+						".gitattributes",
+						".agents",
+						...changes.slice(1, -1),
+					]
+				: []),
+		])
 			fs.cpSync(join(source, folder), join(path, folder), { recursive: true });
 		git(path, "add", "--force", "--all");
 		assert.equal(git(path, "write-tree"), tree);
@@ -118,7 +277,21 @@ function createHistory(dir, f, archive) {
 	const ids = {
 		app,
 		old,
+		attrsOld,
+		attrsNew,
+		previousHead,
+		previousTree,
+		preserved,
+		preservedTree,
+		corrected,
+		correctedTree,
+		validator,
+		validatorTree,
+		baseTree,
 		base,
+		measuredBase,
+		measuredTree,
+		measured,
 		head,
 		merge,
 		tree,
@@ -159,6 +332,25 @@ export function historyFixture(
 				[f.record.originalMerge, ids.old],
 				[f.reviewedHead, ids.head],
 				[f.executorSha, ids.merge],
+				...(f.submission
+					? [
+							[f.submission.measuredBase, ids.measuredBase],
+							[f.submission.validator, ids.validator],
+							[f.submission.validatorTree, ids.validatorTree],
+							[f.submission.base, ids.base],
+							[f.submission.baseTree, ids.baseTree],
+							[f.submission.previousHead, ids.previousHead],
+							[f.submission.previousTree, ids.previousTree],
+							[f.submission.preserved, ids.preserved],
+							[f.submission.preservedTree, ids.preservedTree],
+							[f.submission.corrected, ids.corrected],
+							[f.submission.correctedTree, ids.correctedTree],
+							["c4a3c33d63be897c7eb71693836d147836574cdd", ids.attrsOld],
+							["35a9f2d5db8cf8af235d9ec8a16c77bf53e4210c", ids.attrsNew],
+							[f.submission.measuredMerge, ids.measured],
+							[f.submission.measuredTree, ids.measuredTree],
+						]
+					: []),
 				...(f.previous
 					? [
 							[f.record.creation.base, ids.originalBase],
@@ -174,8 +366,9 @@ export function historyFixture(
 				inverse ? out.replaceAll(real, fixture) : out.replaceAll(fixture, real),
 			str,
 		);
-	f.responses.get(`commits/${f.executorSha}/pulls?per_page=2`)[0].base.sha =
-		ids.base;
+	if (!f.submission)
+		f.responses.get(`commits/${f.executorSha}/pulls?per_page=2`)[0].base.sha =
+			ids.base;
 	const location = () =>
 		standalone
 			? source
@@ -257,7 +450,8 @@ export function historyFixture(
 			assert.equal(path, bare);
 			assert(args.includes("origin"));
 			assert(
-				args.includes("--filter=tree:2") && args.includes("--filter=blob:none"),
+				args.includes(f.submission ? "--filter=tree:4" : "--filter=tree:2") &&
+					args.includes("--filter=blob:none"),
 			);
 			assert(
 				args.includes("--no-recurse-submodules") && args.includes("--no-tags"),

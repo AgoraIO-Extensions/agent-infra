@@ -16,7 +16,7 @@ import { readPreviewCandidateWithdrawalAdoption, readPendingPreviewCandidateAdop
 import { bootstrapPreviewInstallation, checkPreparedP3Namespace, prepareP3StatusAccess, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { previewConfigurationControlNamespace, previewConfigurationSourceName } from "./preview-configuration-package.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
-import { initialMaterialWindow, initialReviewedHead, initialTrialBeforeBootstrap, type InitialWindow } from "./preview-initial-evidence.ts";
+import { initialMaterialWindow, initialReviewedHead, initialTrialBeforeBootstrap, renewedInitialWindow, type InitialWindow } from "./preview-initial-evidence.ts";
 import { supplyExecutorHistory } from "./preview-p3-history.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
@@ -49,7 +49,7 @@ type NetworkPolicyEnvironment = {
 	AGENT_INFRA_NETWORKPOLICY_ENFORCER_CONFIG_FILE?: string;
 };
 
-export function networkPolicyEnvironment(laneRoot: string, slot: PreviewSlot = "p1"): NetworkPolicyEnvironment {
+export function networkPolicyEnvironment(laneRoot: string, slot: PreviewSlot = "p1", window?: InitialWindow): NetworkPolicyEnvironment {
 	const privateDirectory = (path: string) => {
 		const stat = lstatSync(path, { throwIfNoEntry: false });
 		assert(path.startsWith("/") && stat?.isDirectory() && !stat.isSymbolicLink() &&
@@ -71,7 +71,8 @@ export function networkPolicyEnvironment(laneRoot: string, slot: PreviewSlot = "
 		return file;
 	};
 	const environment: NetworkPolicyEnvironment = {
-		AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: privateFile("evidence.json"),
+		AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: privateFile(slot === "p3" && renewedInitialWindow(window)
+			? "p3-first-network-v1.json" : "evidence.json"),
 	};
 	const config = join(directory, "networkpolicy-config.json");
 	if (lstatSync(config, { throwIfNoEntry: false })) {
@@ -482,7 +483,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 			AGENT_INFRA_STATE_DIR: join(work, "state"), AGENT_INFRA_RELAY_KEY_FILE: join(laneRoot, ".secrets", inputs.slot, "material/relay-key"),
 			AGENT_INFRA_PREVIEW_LOG_FILE: log,
 		};
-		let network = inputs.command === "deploy" && !inputs.replace ? networkPolicyEnvironment(laneRoot, inputs.slot) : undefined;
+		let network = inputs.command === "deploy" && !inputs.replace ? networkPolicyEnvironment(laneRoot, inputs.slot, initial) : undefined;
 		Object.assign(env, network);
 		const record = previewReplacementRecord(inputs.slot, kube);
 		const writer = previewRun(original.GITHUB_RUN_ID, original.GITHUB_RUN_ATTEMPT);
@@ -806,7 +807,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 							scope: claudePaseo, scopePayload: claudePaseoScopeIdentityPayloadV1(candidate, scope),
 						});
 					}
-					network ??= networkPolicyEnvironment(laneRoot, inputs.slot);
+					network ??= networkPolicyEnvironment(laneRoot, inputs.slot, initial);
 					Object.assign(env, network);
 					assert(installedUid, "PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 					const uid = installedUid;
@@ -862,7 +863,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 						? before.state === "incomplete" && withdrawing.branch === inputs.branch
 						: before.state === "deployed" && before.branchSha256 === branchHash(inputs.branch) &&
 							before.revision === withdrawing.receipt.revision, "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
-					network ??= networkPolicyEnvironment(laneRoot, inputs.slot);
+					network ??= networkPolicyEnvironment(laneRoot, inputs.slot, initial);
 					Object.assign(env, network);
 					assertMaterialsCurrent?.();
 					assertEvidenceCurrent();
@@ -940,7 +941,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					return;
 				}
 				// A same-branch request, even with replace selected, proceeds as a normal deployment.
-				network ??= networkPolicyEnvironment(laneRoot, inputs.slot);
+				network ??= networkPolicyEnvironment(laneRoot, inputs.slot, initial);
 				Object.assign(env, network);
 				assertEvidenceCurrent();
 				assert(!checkedMaterials || expectedUid === liveBeforeWrite?.uid, "PREVIEW_INSTALLATION_NAMESPACE_CHANGED");
