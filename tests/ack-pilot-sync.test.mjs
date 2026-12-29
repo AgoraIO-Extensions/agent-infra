@@ -6,7 +6,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import "./support/pilot-custodian.mjs";
 
-const { setup, consumeVersion } = await import(
+const { setup, consumeVersion, bashReconcile } = await import(
 	"./support/pilot-sync-fixture.mjs"
 );
 
@@ -144,6 +144,9 @@ test("only merge, missing selection, only approval, mismatch, expired, withdrawn
 	const merge = await f.run({ pipe: false });
 	assert.equal(merge.status, "selection");
 	assert.equal(merge.handedOff, false);
+	assert.equal(merge.code, 1);
+	assert.equal(merge.unrelated, 2);
+	assert.deepEqual(merge.rows, []);
 	assert.equal(merge.candidates, 1);
 	reset();
 	assert.equal((await f.run()).status, "selection");
@@ -198,7 +201,7 @@ test("only merge, missing selection, only approval, mismatch, expired, withdrawn
 
 for (const fault of ["exit", "timeout", "directory", "revoke"]) {
 	test(`witness boundary ${fault} cannot regain a first send`, async (t) => {
-		const f = setup(t);
+		const f = setup(t, { separateWindows: fault === "exit" });
 		f.pause = true;
 		const job = f.startRun();
 		await waitFor(intentFile(f));
@@ -215,8 +218,10 @@ for (const fault of ["exit", "timeout", "directory", "revoke"]) {
 		const r = await job.done;
 		assert.ok(r.signal || r.code === 1);
 		if (fault !== "revoke") f.witness();
-		f.mount("offset", 0);
+		if (fault === "exit") f.advanceClock(86400000);
+		else f.mount("offset", 0);
 		const again = await f.run();
+		assert.equal(again.submitCalls, 0);
 		assert.equal(
 			again.status,
 			fault === "revoke" ? "approval" : "attempt-unknown",
@@ -317,4 +322,120 @@ test("two selected applications, fresh jobs and one-use grants, private Git deni
 	assert.equal(attempts(f), 1);
 	assert.equal(f.state.trace.filter((x) => x === "consume").length, 2);
 	assert.equal(f.privateCalls, 0);
+});
+
+for (const withdrawn of [false, true]) {
+	test(`lost CREATE, expired write window and deferred audit: ${withdrawn ? "withdrawal denies recovery" : "only the independent query window can confirm"}`, async (t) => {
+		const f = setup(t, { scenario: "lost", separateWindows: true });
+		const {
+			operation,
+			binding: { version },
+		} = f.plan;
+		const original = (name) => read(f.path(`${operation}.${name}.json`));
+		const create = original("pilot-create");
+		const query = original("pilot-status");
+		assert.ok(
+			create.expires < query.notBefore && query.expires < f.item.expires,
+		);
+		const first = await f.run();
+		assert.equal(first.status, "audit");
+		assert.equal(first.code, 1);
+		assert.equal(first.submitCalls, 1);
+		assert.equal(first.confirmed, 0);
+		assert.equal(fs.existsSync(join(f.store, `${version}.created`)), false);
+		assert.equal(fs.existsSync(f.path(`${operation}.creation.json`)), false);
+		const before = ["precheck", "attempt", "created"];
+		assert.deepEqual(f.state.trace, before);
+		assert.deepEqual(f.seen, ["submitted"]);
+		f.advanceClock(3600000);
+		const gap = Date.now() + 3600000;
+		assert.ok(create.expires <= gap && gap < query.notBefore);
+		const audit = original("creation");
+		assert.ok(
+			create.notBefore <= audit.createdAt && audit.createdAt < create.expires,
+		);
+		assert.equal(audit.code, 201);
+		assert.equal(audit.operation, operation);
+		const early = await f.run();
+		assert.equal(early.status, "observe");
+		assert.equal(early.code, 1);
+		assert.equal(early.submitCalls, 0);
+		assert.equal(early.confirmed, 0);
+		assert.deepEqual(f.state.trace, before);
+		assert.deepEqual(f.seen, ["submitted"]);
+		if (withdrawn) revoke(f);
+		f.advanceClock(86400000);
+		const now = Date.now() + 86400000;
+		assert.ok(
+			query.notBefore <= now && now < query.expires && now < f.item.expires,
+		);
+		const resumed = await f.run();
+		assert.equal(resumed.status, withdrawn ? "approval" : "confirmed");
+		assert.equal(resumed.code, Number(withdrawn));
+		assert.equal(resumed.submitCalls, 0);
+		assert.equal(resumed.confirmed, Number(!withdrawn));
+		assert.deepEqual(
+			f.state.trace,
+			withdrawn ? before : [...before, "verify", "verify"],
+		);
+		assert.deepEqual(
+			f.seen,
+			withdrawn ? ["submitted"] : ["submitted", "observed", "confirmed"],
+		);
+		assert.deepEqual(original("creation"), audit);
+		assert.deepEqual(original("pilot-create"), create);
+		assert.deepEqual(original("pilot-status"), query);
+	});
+}
+
+test("documented Bash keeps B in caller scope and reports receiver failure after reuse", async (t) => {
+	const f = setup(t);
+	const first = await bashReconcile(f);
+	assert.deepEqual(first.result, [0, 0, 0, 1]);
+	assert.equal(first.report.status, "confirmed");
+	assert.equal(first.report.handedOff, true);
+	assert.equal(first.report.candidates, 1);
+	assert.equal(first.report.unrelated, 2);
+	const repeat = await bashReconcile(f);
+	assert.deepEqual(repeat.result, [0, 0, 0, 0]);
+	assert.equal(repeat.report.status, "reused");
+	assert.equal(repeat.report.candidates, 0);
+	assert.equal(repeat.report.unrelated, 2);
+	assert.equal(repeat.report.submitCalls, 0);
+	const failed = await bashReconcile(f, true);
+	assert.deepEqual(failed.result, [23, 0, 23, 0]);
+	assert.equal(attempts(f), 1);
+});
+
+test("documented Bash retains observed B on selection stop but clears it on receiver error", async (t) => {
+	const f = setup(t);
+	f.git("-C", f.app, "rm", "-q", "deploy/ack/pilot-selection.json");
+	f.git("-C", f.app, "commit", "-qm", "no selection");
+	const pending = await bashReconcile(f);
+	assert.deepEqual(pending.result, [1, 1, 0, 1]);
+	assert.equal(pending.report.status, "selection");
+	assert.equal(pending.report.handedOff, true);
+	assert.equal(pending.report.candidates, 1);
+	const both = await bashReconcile(f, true);
+	assert.deepEqual(both.result, [23, 1, 23, 0]);
+	assert.equal(both.report.status, "selection");
+	assert.equal(attempts(f), 0);
+});
+
+test("documented Bash distinguishes unrelated main and no proven start", async (t) => {
+	const f = setup(t, { unrelated: true });
+	f.git("commit", "--allow-empty", "-qm", "still unrelated");
+	const unrelated = await bashReconcile(f);
+	assert.deepEqual(unrelated.result, [1, 1, 0, 0]);
+	assert.equal(unrelated.report.status, "source");
+	assert.equal(unrelated.report.unrelated, 2);
+	assert.equal(unrelated.report.candidates, 0);
+	assert.equal(attempts(f), 0);
+	const empty = setup(t, { start: false });
+	const result = await bashReconcile(empty);
+	assert.deepEqual(result.result, [1, 1, 0, 0]);
+	assert.equal(result.report.status, "no-start");
+	assert.equal(result.report.candidates, 0);
+	assert.equal(result.report.handedOff, false);
+	assert.equal(attempts(empty), 0);
 });

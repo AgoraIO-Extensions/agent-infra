@@ -138,12 +138,21 @@ if (process.execArgv.includes(import.meta.filename)) {
 						state.scenario === "after-attempt"
 					)
 						process.exit(12);
-					const result = service(state, "writer", argv, input);
+					// The server enforces the pre-issued query window independently
+					// of the grant file read by the installation CLI.
+					const client =
+						state.queryWindow && state.role === "pilot-status"
+							? {
+									...state,
+									authority: { ...state.authority, ...state.queryWindow },
+								}
+							: state;
+					const result = service(client, "writer", argv, input);
 					if (state.trace.length > before) {
 						if (state.creation && state.role === "pilot-create") {
 							// Independent, preconfigured one-shot create closes on server success.
 							state.role = "pilot-status";
-							if (state.scenario !== "late-audit")
+							if (!state.queryWindow && state.scenario !== "late-audit")
 								put(
 									path(`${state.creation.operation}.creation.json`),
 									state.creation,
@@ -165,7 +174,13 @@ if (process.execArgv.includes(import.meta.filename)) {
 
 export function setup(
 	t,
-	{ start = true, scenario = "normal", later = false, unrelated = false } = {},
+	{
+		start = true,
+		scenario = "normal",
+		later = false,
+		unrelated = false,
+		separateWindows = false,
+	} = {},
 ) {
 	const f = fixture(t);
 	const { git, plan, binding, records, state, app, dir } = f;
@@ -195,7 +210,13 @@ export function setup(
 	const bytes = f.reference();
 	plan.sha256 = pilotDigest(bytes);
 	plan.scopeSha256 = privateScope(plan);
-	plan.expires += 2 * 86400000;
+	const day = 86400000;
+	if (separateWindows) {
+		state.queryWindow = {
+			notBefore: plan.notBefore + day,
+			expires: plan.expires + day,
+		};
+	} else plan.expires += 2 * day;
 	a.expires = plan.expires;
 	const { sha256, scopeSha256, ...inventory } = plan;
 	const frozen = { ...inventory, sha256, scopeSha256 };
@@ -409,6 +430,7 @@ export function setup(
 		plan.capacityBytes,
 	);
 	const { item, intent } = approved(frozen, measured.prefixSha256);
+	if (separateWindows) item.expires += 2 * day;
 	const grant = (action, records) =>
 		item.permissions.push({ action, role: "writer", records });
 	grant("status", {});
@@ -431,6 +453,8 @@ export function setup(
 		["pilot-status", ["observe", "confirm", "status"]],
 	]) {
 		const permit = issuedGrant({ ...state, role: purpose }, false);
+		if (purpose === "pilot-status" && separateWindows)
+			Object.assign(permit, state.queryWindow);
 		mount(`${operation}.${purpose}.json`, permit);
 		for (const action of actions)
 			grant(`pilot-${action}`, { plan: hash(frozen), permit: hash(permit) });
@@ -439,6 +463,20 @@ export function setup(
 	mount("journal", journal);
 	mount("witness.json", tip());
 	f.flush();
+	// The independent audit is published after the write window closes,
+	// before the next day's read window. Neither permit is reissued.
+	function advanceClock(offset) {
+		mount("offset", offset);
+		const creation = read(join(dir, "service.json")).creation;
+		const name = `${operation}.creation.json`;
+		if (
+			separateWindows &&
+			creation &&
+			Date.now() + offset >= plan.expires &&
+			!fs.existsSync(path(name))
+		)
+			mount(name, creation);
+	}
 	const seen = [];
 	function witness() {
 		const next = file(records, journal.sequence + 1);
@@ -542,6 +580,7 @@ export function setup(
 		B,
 		C,
 		D,
+		advanceClock,
 		seen,
 		item,
 		approval,
@@ -625,4 +664,71 @@ export async function consumeVersion(f) {
 		cp.execFileSync = exec;
 		syncBuiltinESMExports();
 	}
+}
+
+// Exercise the published pipeline verbatim apart from the isolated Node
+// launcher. Compare its caller's array over stdin; never echo private rows.
+export async function bashReconcile(f, failReceiver = false) {
+	const doc = fs.readFileSync(
+		new URL("../../deploy/ack/runners/PILOT-INPUT.md", import.meta.url),
+		"utf8",
+	);
+	const example = doc.split("```bash\n")[1].split("\n```")[0];
+	assert.ok(
+		example.includes(
+			"/usr/local/bin/node deploy/ack/runners/pilot-sync.ts reconcile",
+		),
+	);
+	const script = [
+		failReceiver ? 'mapfile() { builtin mapfile "$@"; return 23; }' : "",
+		example.replace(
+			"/usr/local/bin/node",
+			'HOME="$HOME" "$NODE" --import "$PRELOAD"',
+		),
+		"result=$?",
+		"IFS= read -r expected",
+		`if (( \${#candidates[@]} )); then [[ \${candidates[0]} == "$expected" ]] || exit 97; fi`,
+		`printf "%d %d %d\\n" "$producer_status" "$receiver_status" "\${#candidates[@]}"`,
+		'exit "$result"',
+	].join("\n");
+	const child = cp.spawn("bash", ["--noprofile", "--norc", "-c", script], {
+		env: {
+			...f.env,
+			NODE: process.execPath,
+			PRELOAD: import.meta.filename,
+			DEPLOYMENT_ROOT: f.root,
+			RECORDS: f.records,
+			AGENT_INFRA_SOURCE_WORKTREE: f.app,
+			AGENT_INFRA_KUBECONFIG: join(f.dir, "config"),
+			PILOT_AUTHORITY_DIR: "/synthetic-authority",
+		},
+		stdio: "pipe",
+		timeout: 90000,
+	});
+	let stdout = "";
+	let stderr = "";
+	child.stdout.on("data", (d) => {
+		stdout += d;
+	});
+	child.stderr.on("data", (d) => {
+		stderr += d;
+	});
+	child.stdin.end(
+		`${JSON.stringify({
+			repositorySha256: f.binding.repositorySha256,
+			installationId: f.binding.installationId,
+			helmCommit: f.B,
+		})}\n`,
+	);
+	const code = await new Promise((resolve, reject) =>
+		child.once("error", reject).once("close", resolve),
+	);
+	f.reload();
+	assert.ok(/^\d+ \d+ \d+\n$/.test(stdout));
+	assert.ok(!/synthetic|fixture|[a-f0-9]{32}|\/|\.json/.test(stderr));
+	const [producer, receiver, count] = stdout.trim().split(" ").map(Number);
+	return {
+		report: JSON.parse(stderr),
+		result: [code, producer, receiver, count],
+	};
 }

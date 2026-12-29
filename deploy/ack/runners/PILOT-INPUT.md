@@ -46,24 +46,38 @@ DEPLOYMENT_ROOT 为原冻结部署根，RECORDS 为原登记的 0700 物理根�
 沿用下文的 PILOT_AUTHORITY_DIR、AGENT_INFRA_KUBECONFIG 和 AGENT_INFRA_SOURCE_WORKTREE。
 原计划只按操作目录中的唯一摘要匹配，不从环境接收版本、计划、起点、远端或授权。
 原调用者须保证工具、物理目录和控制挂载连续，保留全部原件，不在其他机器并行写。
-下例在原受控 Bash 会话内新建匿名管道，将 fd 3 交给发布进程，调用者在私有子 shell 收取 JSON 行。
-关闭跟踪，不把行写入终端、工作流输出或日志。示例只在内存收取并计数，实际由同一原受信方私下核对。
+下例在原受控的非交互 Bash 4.2 以上会话运行。关闭跟踪和作业控制，用 lastpipe 让接收端在调用者作用域执行。
+fd 3 只接匿名管道，普通回执走标准错误。候选只在调用方数组里使用，不打印、不导出、不传命令参数。
 
 ```bash
 set +x
+set +m
 set -o pipefail
-(
+shopt -s lastpipe || exit 1
+pilot_reconcile() {
+  local -a codes=(0 0)
+  candidates=()
   /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin SSH_AUTH_SOCK="$SSH_AUTH_SOCK" \
     PILOT_AUTHORITY_DIR="$PILOT_AUTHORITY_DIR" AGENT_INFRA_KUBECONFIG="$AGENT_INFRA_KUBECONFIG" \
     AGENT_INFRA_SOURCE_WORKTREE="$AGENT_INFRA_SOURCE_WORKTREE" \
     /usr/local/bin/node deploy/ack/runners/pilot-sync.ts reconcile \
-    --deployment-root "$DEPLOYMENT_ROOT" --records "$RECORDS" 3>&1 1>&2
-) | (
-  candidates=()
-  while IFS= read -r candidate; do candidates+=("$candidate"); done
-  printf 'received=%d\n' "${#candidates[@]}"
-)
+    --deployment-root "$DEPLOYMENT_ROOT" --records "$RECORDS" 3>&1 1>&2 |
+    mapfile -t candidates || codes=("${PIPESTATUS[@]}")
+  producer_status=${codes[0]}
+  receiver_status=${codes[1]}
+  if (( receiver_status )); then
+    candidates=()
+    return "$receiver_status"
+  fi
+  return "$producer_status"
+}
+pilot_reconcile
 ```
+
+调用后在同一 shell 检查 producer_status 和 receiver_status，启用 errexit 时把调用放在 if 条件中。
+接收失败清空数组并返回接收端错误，仍保留生产者状态。接收成功时原样返回生产者状态。
+即使生产者停在选版前，也可核对已交接的 candidates 数组。须同时核对 handedOff 和数组长度与回执计数，
+部分写出不能算交接成功。未接私有管道时 handedOff 为 false，普通回执仍可见，原操作是否接续只由既有放行依据决定。
 
 - 原 writer 客户端核控制对象 UID、身份、集群与安装，重放独立见证，并逐号比对本机。
   以事件顺序首个 confirmed 的原批准、计划、独评、范围、v2 意图及独立 201 审计和 UID 定位。
@@ -85,6 +99,8 @@ set -o pipefail
   witness-submitted、witness-observed、witness-confirmed 表示相应见证未核齐。超时、目录变更或退出即丧失首发资格。
 - 原意图重入只核原号。attempt-unknown 或 audit 须核原尝试及原审计，缺件不补发。
   即使响应丢失，有原尝试、唯一审计和有效查询许可才可自动续 observe、confirm。具名内容、资源版本或 UID 不符即停。
+  创建必须发生在原写窗口内。窗口结束后仍需版本批准有效且未撤回，另核独立的 pilot-status 查询窗口和原许可摘要。
+  审计到齐但查询窗口未开时停在 observe，待原查询许可有效后复入，不延长创建权。
   confirmed 与 reused 分别统计双方新确认和已确认复用，成功退出 0。其余退出 1，保留待核回执，禁止改名、覆盖或重投。
   撤回或取代后停止供用。下文分步命令说明原入口职责，不用手动 submit 恢复本流程。
 
