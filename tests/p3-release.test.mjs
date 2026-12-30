@@ -31,6 +31,7 @@ import {
 	reservedMeasurement,
 	reviewedP3Fixture,
 	sealedTestInput,
+	submissionTime,
 } from "./support/p3-reviewed-scope.mjs";
 
 const isolatedScope = await isolatedSubmission();
@@ -3352,7 +3353,7 @@ function handoffNetwork({ f, review, scope, anchorFile }, completed, sealed) {
 		softwareCommentId: 101,
 		permitCommentId: network.record.p,
 		checkedAt: review.now - 1000,
-		until: at(36, 55),
+		until: at(70, 15),
 		release: {
 			exitCode: 1,
 			code: "P3_REQUEST_UNVERIFIED",
@@ -3718,6 +3719,51 @@ test("first delivery: the original hook refuses a stopped claim and the new hook
 	f.untouched();
 });
 
+test("first delivery: both entry points reject a restored pre-migration file, old ref or wrong parent before opening", async (t) => {
+	const f = await stoppedInstall(t);
+	const { responses, reviewedHead, executorSha, submission } = f.review;
+	const pair = [reviewedHead, executorSha].map((sha) =>
+		responses.get("commits/" + sha),
+	);
+	const [pr] = responses.get("commits/" + executorSha + "/pulls?per_page=2");
+	const reject = async () => {
+		denied(await f.reserve());
+		await assert.rejects(f.submit());
+		f.noNew();
+		assert(!existsSync(f.first));
+	};
+	const release = pair.map((row) =>
+		row.files.find((file) => file.filename === "tests/p3-release.test.mjs"),
+	);
+	const fresh = release[0].sha;
+	for (const file of release)
+		file.sha = "537f4943ed85a5e0f452c0ad8a7c74e785c55623";
+	await reject();
+	for (const file of release) file.sha = fresh;
+	for (const row of pair) row.parents[0].sha = submission.lastExecution;
+	await reject();
+	for (const row of pair) row.parents[0].sha = submission.migration;
+	const active = pr.head.ref;
+	assert.equal(active, "LichKing-2234/dev-6202-r2");
+	for (const ref of [
+		"LichKing-2234/dev-6199",
+		"LichKing-2234/dev-6202",
+		"LichKing-2234/dev-6202-r1",
+	]) {
+		pr.head.ref = ref;
+		await reject();
+	}
+	pr.head.ref = active;
+	const time = f.facts.now;
+	for (const delta of [0, 1]) {
+		f.facts.now = at(70, 15) + delta;
+		await reject();
+	}
+	f.facts.now = time;
+	assert.equal(await f.reserve(), null);
+	f.noNew();
+});
+
 test("first delivery: a working assignment, old failure or forwarded text cannot attest a current handoff", async (t) => {
 	const f = await stoppedInstall(t);
 	const { authority, grant, comments } = f;
@@ -3864,7 +3910,7 @@ test("first delivery: changed facts after independent admission prevent even the
 			},
 		],
 		["earlier actual end", (f) => (f.facts.now = f.grant.until)],
-		["exact submit limit", (f) => (f.facts.now = at(36, 55))],
+		["exact submit limit", (f) => (f.facts.now = at(70, 15))],
 	]) {
 		await t.test(name, async (t) => {
 			const f = await stoppedInstall(t);
@@ -4002,7 +4048,7 @@ test("first delivery: a failed record or a lost answer permits reconciliation on
 				f.state.noReceipt = true;
 				assert.equal((await f.submit()).submission, "unconfirmed");
 			} else {
-				if (fault === "deadline after flush") f.grant.until = at(36, 55) + 1;
+				if (fault === "deadline after flush") f.grant.until = at(70, 15) + 1;
 				const method = fault === "write" ? "writeFileSync" : "fsyncSync";
 				const perform = fs[method];
 				const injected = t.mock.method(fs, method, (fd, ...args) => {
@@ -4014,7 +4060,7 @@ test("first delivery: a failed record or a lost answer permits reconciliation on
 						if (fault !== "deadline after flush")
 							throw new Error("simulated local failure");
 						perform(fd, ...args);
-						f.facts.now = at(36, 55);
+						f.facts.now = at(70, 15);
 						return;
 					}
 					return perform(fd, ...args);
@@ -5687,7 +5733,7 @@ async function currentSource(
 	const originalExec = childProcess.execFileSync;
 	const attach = await installerSelector(t, dispatched);
 	const installedAt = submitted
-		? at(25, 45)
+		? submissionTime
 		: Date.parse(measured ? "2026-12-29T09:00:00Z" : "2026-12-25T23:59:30Z");
 	const original = submitted
 		? await stoppedOriginals(t, "a".repeat(40))
@@ -8774,8 +8820,12 @@ test("first delivery: installed Apply rejects a substituted E, F or execution be
 	for (const fault of [
 		"wrong parent",
 		"two parents",
+		"wrong K parent",
+		"wrong L parent",
 		"wrong H parent",
 		"wrong G parent",
+		"wrong K object",
+		"wrong L object",
 		"wrong H object",
 		"wrong G object",
 		"wrong F parent",
@@ -8832,6 +8882,8 @@ test("first delivery: installed Apply rejects a substituted E, F or execution be
 				previousExecution,
 				stoppedExecution,
 				install,
+				lastExecution,
+				migration,
 				base,
 				blob,
 			} = f.review.submission;
@@ -8840,6 +8892,8 @@ test("first delivery: installed Apply rejects a substituted E, F or execution be
 			const target = {
 				"wrong E object": predecessor,
 				"wrong H object": install,
+				"wrong K object": lastExecution,
+				"wrong L object": migration,
 				"wrong G object": stoppedExecution,
 				"wrong F object": previousExecution,
 				"wrong execution object": executor,
@@ -8855,6 +8909,10 @@ test("first delivery: installed Apply rejects a substituted E, F or execution be
 					if (fault === "two parents")
 						changed = previousExecution + "\n" + predecessor + "\n";
 				}
+				if (args.at(-1) === migration + "^@" && fault === "wrong L parent")
+					changed = install + "\n";
+				if (args.at(-1) === lastExecution + "^@" && fault === "wrong K parent")
+					changed = stoppedExecution + "\n";
 				if (args.at(-1) === install + "^@" && fault === "wrong H parent")
 					changed = previousExecution + "\n";
 				if (
@@ -8968,6 +9026,10 @@ test("first delivery: installed Apply verifies the v2 handover before preserving
 	for (const ref of [
 		f.review.submission.predecessor,
 		f.review.submission.previousExecution,
+		f.review.submission.stoppedExecution,
+		f.review.submission.install,
+		f.review.submission.lastExecution,
+		f.review.submission.migration,
 		f.review.executorSha,
 		f.reviewed.executorSha,
 	])

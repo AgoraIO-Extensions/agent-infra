@@ -668,11 +668,23 @@ const previousFiles = [
 	"tests/support/p3-executor-history.mjs",
 	"tests/support/p3-reviewed-scope.mjs",
 ];
-const successorFiles = previousFiles.filter(
+const historicalFiles = previousFiles.filter(
 	(file) =>
 		file !== "deploy/ack/preview-configuration-package.ts" &&
 		file !== "deploy/ack/preview-initial-network.ts",
 );
+const lastExecution = "9832b063917b3580d53fce986fddbd17e02dd683";
+const lastTree = "c972666ac2a8fcd0cc40470f639c8d7a4e894328";
+const migration = "bff59d8811e94d8c41adee6a53a764cae56094bb";
+const migrationTree = "34b9ee1c2a5ca743bf5bdb8f109cb40047b9ab15";
+const successorFiles = [
+	"deploy/ack/preview-p3-scope.ts",
+	"tests/p3-release.test.mjs",
+	"tests/preview-p3-scope.test.mjs",
+	"tests/support/p3-executor-history.mjs",
+	"tests/support/p3-reviewed-scope.mjs",
+];
+export const submissionTime = at(65, 45);
 const validatorTree = "a734eda16d9489914a57a94720492e44ecd5c607";
 const pilot = "b212f7727e380cb641adfc0837f54c4ff7bd6fd3";
 const pilotTree = "a746d590c972865d8f23341b1f55ef3c5cfe7539";
@@ -868,14 +880,8 @@ const vBlobs = new Map([
 		"1b9c1f7a40bb683dc000157ae8be6de5187fc39e",
 	],
 ]);
-const historicalIssuer = generateKeyPairSync("ed25519");
 const publicPin = (key) =>
 	key.publicKey.export({ type: "spki", format: "der" }).toString("base64");
-const historicalPins = {
-	spki: publicPin(historicalIssuer),
-	releaseSpki: publicPin(generateKeyPairSync("ed25519")),
-	networkSpki: publicPin(generateKeyPairSync("ed25519")),
-};
 const eBlobs = new Map([
 	[
 		"deploy/ack/preview-configuration-package.ts",
@@ -957,17 +963,21 @@ const oldFiles = new Map([
 	],
 ]);
 
-// Compare the untouched source with all four isolated generations before
-// substituting any keys, including in the independent receipt process.
+// Check all three roles by field, including v1's different declaration
+// order. Do this on the unmodified source in both the parent and child.
+const authorities = [
+	"retiredAuthority",
+	"previousAuthority",
+	"stoppedAuthority",
+	"fourthAuthority",
+	"unusedPins",
+	"sixthPins",
+	"ratified",
+];
 function checkIsolatedKeys(source, fixtures) {
 	const roles = ["spki", "networkSpki", "releaseSpki"];
 	const all = new Set();
-	for (const name of [
-		"retiredAuthority",
-		"previousAuthority",
-		"stoppedAuthority",
-		"ratified",
-	]) {
+	for (const name of authorities) {
 		const lines = source
 			.split("\n")
 			.filter((line) => line.startsWith("const " + name + " = Object.freeze("));
@@ -975,20 +985,45 @@ function checkIsolatedKeys(source, fixtures) {
 		const entries = [
 			...lines[0].matchAll(/\b(spki|networkSpki|releaseSpki): "([^"]+)"/gu),
 		];
-		assert.equal(entries.length, roles.length);
+		assert.deepEqual(
+			entries.map(([, role]) => role),
+			name === "retiredAuthority"
+				? ["spki", "releaseSpki", "networkSpki"]
+				: roles,
+		);
 		const pins = Object.fromEntries(
 			entries.map(([, role, pin]) => [role, pin]),
 		);
+		if (name === "sixthPins" || name === "ratified") {
+			assert.deepEqual(
+				roles.map((role) =>
+					createHash("sha256")
+						.update(Buffer.from(pins[role], "base64"))
+						.digest("hex"),
+				),
+				name === "ratified"
+					? [
+							"8c868e921737c5854e881f9b88b8cec4103a91be4cc7fc802080d7923164ff9e",
+							"091827f5ecacf3f75ae44a7512e65b6037cb4ad6ee7269a69b651b789790e7f6",
+							"d16bb64db297bd656afc3d3576cb811e8c2d0d223e6c555b8ec56733a7857792",
+						]
+					: [
+							"95c14ab41e6234da05c1faf64ef44915821a618016bb481404b55e7247d451c7",
+							"b75c05437267e876b08eaf79608a50b0fcefe0724bde94d6f8c1271db5880452",
+							"9e340c09869d75a24ab5eba95064c9d7d0e9d09d3a1166d6918ea4cb3a31c24f",
+						],
+			);
+		}
 		for (const role of roles) all.add(pins[role]);
 	}
-	assert.equal(all.size, 12);
+	assert.equal(all.size, 21);
 	for (const fixture of fixtures) {
 		for (const role of roles) {
 			assert(!all.has(fixture[role]));
 			all.add(fixture[role]);
 		}
 	}
-	assert.equal(all.size, 24);
+	assert.equal(all.size, 42);
 	for (const pin of all) {
 		const key = Buffer.from(pin, "base64");
 		assert.equal(key.length, 44);
@@ -1009,10 +1044,10 @@ export async function isolatedSubmission(
 	if (change || alter || alterHistory) url.search = "?case=" + randomUUID();
 	const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 	const allocation = {
-		purpose: "6045-p3-first-submit-remaining-v4",
+		purpose: "6045-p3-first-submit-remaining-v7",
 		repository: repo,
-		issue: 6197,
-		predecessorSha: install,
+		issue: 6202,
+		predecessorSha: migration,
 		measurement: measuredMerge,
 		reservedAt,
 		evidence: 8167967873,
@@ -1025,10 +1060,10 @@ export async function isolatedSubmission(
 			templateId,
 			count: 1,
 		})),
-		issuedAt: at(24, 30),
-		validFrom: at(24, 31),
-		expiresAt: at(46, 55),
-		stopNewAt: at(43, 55),
+		issuedAt: at(64, 20),
+		validFrom: at(64, 21),
+		expiresAt: at(80, 15),
+		stopNewAt: at(77, 15),
 		closeoutMs: 3600000,
 	};
 	const {
@@ -1043,10 +1078,10 @@ export async function isolatedSubmission(
 		repository,
 		pr: 6185,
 		...common,
-		issuedAt: at(23, 40),
-		validFrom: at(23, 41),
-		stopNewAt: at(41, 10),
-		expiresAt: at(44, 10),
+		issuedAt: at(39, 40),
+		validFrom: at(39, 41),
+		stopNewAt: at(49, 3),
+		expiresAt: at(52, 3),
 	};
 	const stopped = {
 		purpose: "6045-p3-first-submit-remaining-v2",
@@ -1054,67 +1089,66 @@ export async function isolatedSubmission(
 		issue: 6192,
 		predecessorSha: predecessor,
 		...common,
-		issuedAt: at(24, 11),
-		validFrom: at(24, 12),
-		stopNewAt: at(41, 10),
-		expiresAt: at(44, 10),
+		issuedAt: at(40, 11),
+		validFrom: at(40, 12),
+		stopNewAt: at(56, 45),
+		expiresAt: at(59, 45),
 	};
-	const times = { addition: at(24, 10), execution: at(24, 20) };
-	alterHistory?.(previous, stopped, times);
-	const stoppedKey = generateKeyPairSync("ed25519");
 	const third = {
 		purpose: "6045-p3-first-submit-remaining-v3",
 		repository,
 		issue: 6195,
 		predecessorSha: previousExecution,
 		...common,
-		issuedAt: times.execution + 60000,
-		validFrom: times.execution + 60000,
-		expiresAt: stopped.expiresAt,
-		stopNewAt: stopped.stopNewAt,
+		issuedAt: at(48, 0),
+		validFrom: at(48, 1),
+		stopNewAt: at(61, 30),
+		expiresAt: at(64, 30),
 	};
-	const thirdBody = JSON.stringify(third);
-	const history = {
-		base: previousExecution,
-		spki: publicPin(stoppedKey),
+	const fourth = {
+		purpose: "6045-p3-first-submit-remaining-v4",
+		repository,
+		issue: 6197,
+		predecessorSha: install,
+		...common,
+		issuedAt: at(51, 0),
+		validFrom: at(51, 1),
+		stopNewAt: at(64, 15),
+		expiresAt: at(67, 15),
+	};
+	alterHistory?.(previous, stopped, third, fourth);
+	const pins = () => ({
+		spki: publicPin(generateKeyPairSync("ed25519")),
 		networkSpki: publicPin(generateKeyPairSync("ed25519")),
 		releaseSpki: publicPin(generateKeyPairSync("ed25519")),
-		body: thirdBody,
-		signature: sign(
-			null,
-			Buffer.from(thirdBody),
-			stoppedKey.privateKey,
-		).toString("base64"),
+	});
+	const attestation = (
+		base,
+		fields,
+		issuer = generateKeyPairSync("ed25519"),
+	) => {
+		const body = JSON.stringify(fields);
+		return {
+			base,
+			spki: publicPin(issuer),
+			networkSpki: publicPin(generateKeyPairSync("ed25519")),
+			releaseSpki: publicPin(generateKeyPairSync("ed25519")),
+			body,
+			signature: sign(null, Buffer.from(body), issuer.privateKey).toString(
+				"base64",
+			),
+		};
 	};
-	const formerKey = generateKeyPairSync("ed25519");
-	const formerBody = JSON.stringify(stopped);
-	const former = {
-		base: predecessor,
-		spki: publicPin(formerKey),
-		networkSpki: publicPin(generateKeyPairSync("ed25519")),
-		releaseSpki: publicPin(generateKeyPairSync("ed25519")),
-		body: formerBody,
-		signature: sign(
-			null,
-			Buffer.from(formerBody),
-			formerKey.privateKey,
-		).toString("base64"),
-	};
-	const old = JSON.stringify(previous);
-	const retired = {
-		base: validator,
-		...historicalPins,
-		body: old,
-		signature: sign(
-			null,
-			Buffer.from(old),
-			historicalIssuer.privateKey,
-		).toString("base64"),
-	};
+	const retired = attestation(validator, previous);
+	const former = attestation(predecessor, stopped);
+	const history = attestation(previousExecution, third);
+	const last = attestation(install, fourth);
+	const unused = pins();
+	const sixth = pins();
 	change?.(allocation);
 	const body = JSON.stringify(allocation);
 	const pinned = {
-		base: install,
+		base: migration,
 		networkSpki: childNetwork ?? networkTestPin(),
 		releaseSpki: childPin ?? receiptPublicPin(),
 		spki: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
@@ -1127,48 +1161,22 @@ export async function isolatedSubmission(
 			const result = next(id, ctx);
 			if (id !== url.href) return result;
 			const original = Buffer.from(result.source).toString();
-			checkIsolatedKeys(original, [retired, former, history, pinned]);
-			// Fault cases deliberately mutate isolated inputs only.
-			alter?.(pinned, retired, former, history);
-			const src = original
-				.replace(
-					/^const stoppedAuthority = Object\.freeze\(\{.*\}\);$/m,
-					"const stoppedAuthority = Object.freeze(" +
-						JSON.stringify(history) +
-						");",
-				)
-				.replace(
-					'Date.parse("2026-12-30T01:30:28Z")',
-					String(times.execution + 120000),
-				)
-				.replace(
-					'Date.parse("2026-12-30T02:07:30Z")',
-					String(times.execution + 180000),
-				)
-				.replace(
-					/^const retiredAuthority = Object\.freeze\(\{.*\}\);$/m,
-					"const retiredAuthority = Object.freeze(" +
-						JSON.stringify(retired) +
-						");",
-				)
-				.replace(
-					/^const previousAuthority = Object\.freeze\(\{.*\}\);$/m,
-					"const previousAuthority = Object.freeze(" +
-						JSON.stringify(former) +
-						");",
-				)
-				.replace('Date.parse("2026-12-29T16:07:07Z")', String(times.addition))
-				.replace('Date.parse("2026-12-29T18:27:36Z")', String(times.execution));
-			const target = /^const ratified = Object\.freeze\(\{.*\}\);$/gm;
-			assert.equal(src.match(target)?.length, 1);
+			const fixtures = [retired, former, history, last, unused, sixth, pinned];
+			checkIsolatedKeys(original, fixtures);
+			// Fault cases mutate synthetic inputs only, after checking every key.
+			alter?.(pinned, retired, former, history, last, unused, sixth);
+			let source = original;
+			for (const [i, name] of authorities.entries()) {
+				const prefix = "const " + name + " = Object.freeze(";
+				const line = source.split("\n").find((line) => line.startsWith(prefix));
+				assert(line?.endsWith(");"));
+				source = source.replace(
+					line,
+					prefix + JSON.stringify(fixtures[i]) + ");",
+				);
+			}
 			loaded = true;
-			return {
-				...result,
-				source: src.replace(
-					target,
-					"const ratified = Object.freeze(" + JSON.stringify(pinned) + ");",
-				),
-			};
+			return { ...result, source };
 		},
 	});
 	try {
@@ -1375,7 +1383,7 @@ export function releaseReceipt(f, scope, change, format = JSON.stringify) {
 		run,
 		attempt: 1,
 		checkedAt: f.now - 2100,
-		until: at(43, 55),
+		until: scope.applyDeadline,
 	};
 	change?.(record);
 	const text = format(record);
@@ -1417,6 +1425,16 @@ export function releaseReceipt(f, scope, change, format = JSON.stringify) {
 	return { raw, record, row, route, original, list, path, replies };
 }
 
+// Later Prepare and Candidate tests reuse a completed four-node result.
+function networkSample(f, scope) {
+	const checkedAt = Math.min(
+		f.now - 10_000,
+		scope.applyDeadline - 500 * minute - 1,
+	);
+	const observedAt = checkedAt - 110_000;
+	return { observedAt, expiresAt: observedAt + 75_600_000, checkedAt };
+}
+
 // Synthetic keys live only in this process. The three binary inputs are
 // constructed independently of the verifier, without signing any live data.
 export function sealedTestInput(f, scope, overrides = {}) {
@@ -1452,7 +1470,14 @@ export function sealedTestInput(f, scope, overrides = {}) {
 	);
 	const length = Buffer.alloc(4);
 	length.writeUInt32BE(header.length);
-	const bytes = overrides.bytes ?? Buffer.from('{"fixture":"binary-完整"}\n');
+	const { observedAt, expiresAt } = networkSample(f, scope);
+	const value = {
+		observedAt: new Date(observedAt),
+		expiresAt: new Date(expiresAt),
+		fixture: "binary-完整",
+	};
+	const bytes =
+		overrides.bytes ?? Buffer.from(JSON.stringify(value, null, 2) + "\n");
 	const payload = Buffer.concat([length, header, bytes]);
 	const signature = sign(
 		null,
@@ -1630,9 +1655,7 @@ export function networkReceipt(
 		application: "510c6e9f731700ef4689ea7ead376f42ce6974b6",
 		prepared: { run: 51381248649, attempt: 1 },
 		round: 1,
-		observedAt: f.now - 120_000,
-		expiresAt: f.now - 120_000 + 86_400_000,
-		checkedAt: f.now - 10_000,
+		...networkSample(f, scope),
 		until: scope.applyDeadline,
 		sameInstallation: true,
 		sameVersions: true,
@@ -1703,8 +1726,8 @@ export function networkReceipt(
 
 export function firstSubmissionFixture(options = {}) {
 	const original = reservedMeasurement(options);
-	const now = options.now ?? at(25, 45);
-	const mergedAt = options.mergedAt ?? at(25, 10);
+	const now = options.now ?? submissionTime;
+	const mergedAt = options.mergedAt ?? at(65, 10);
 	const executorSha = options.execution ?? "6".repeat(40);
 	const reviewedHead = "5".repeat(40);
 	const f = reviewedP3Fixture({ executorSha, now });
@@ -1727,10 +1750,10 @@ export function firstSubmissionFixture(options = {}) {
 		"commits/" + measuredMerge + "/pulls?per_page=2",
 	)[0];
 	const number = options.number ?? fixturePr;
-	pull.base.sha = install;
+	pull.base.sha = migration;
 	pull.number = number;
-	pull.body = "# Pull Request\n\nCloses #6197\n";
-	pull.head.ref = "LichKing-2234/dev-6197";
+	pull.body = "# Pull Request\n\nCloses #6202\n";
+	pull.head.ref = "LichKing-2234/dev-6202-r2";
 	pull.url = "https://api.github.com/repos/" + repo + "/pulls/" + number;
 	pull.html_url = "https://github.com/" + repo + "/pull/" + number;
 	pull.head.sha = reviewedHead;
@@ -1790,7 +1813,7 @@ export function firstSubmissionFixture(options = {}) {
 	for (const sha of [executorSha, reviewedHead]) {
 		responses.set("commits/" + sha, {
 			sha,
-			parents: [{ sha: install }],
+			parents: [{ sha: migration }],
 			commit: { tree: { sha: tree } },
 			files: structuredClone(files),
 		});
@@ -1821,6 +1844,11 @@ export function firstSubmissionFixture(options = {}) {
 			priorReview,
 			install,
 			installTree,
+			lastExecution,
+			lastTree,
+			migration,
+			migrationTree,
+			historicalFiles,
 			stoppedExecution,
 			stoppedTree,
 			stoppedReview,
