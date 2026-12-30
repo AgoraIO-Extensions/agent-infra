@@ -81,15 +81,51 @@ const previousExecution = Object.freeze({
 	sha: "b443aae5267eb7d0574c0eb1c2359f514ce06314", tree: "26bbc1b54bf388f6dd83ceefc8feb89a1469b110",
 	reviewed: "15d91f38c7668f93775185e5fcb2a46f40f6b5ed", mergedAt: Date.parse("2026-12-29T18:27:36Z"),
 });
-export const firstSubmitParent = previousExecution.sha;
-const ratified = Object.freeze({ base: firstSubmitParent, spki: "MCowBQYDK2VwAyEAVI7+YWuZZdIjdywxjYhekD/S9ryk/utx22JQiHUAg48=", networkSpki: "MCowBQYDK2VwAyEA88gBneEubX82nyovJMro1xILOlrOmYU9nYYS7epNfKo=", releaseSpki: "MCowBQYDK2VwAyEAS0/ZPJtRrryG0IO5rCCT9VGXn6l5TEaoHh/p+fz38EQ=", body: '{"purpose":"6045-p3-first-submit-remaining-v3","repository":"AgoraIO-Extensions/agent-infra","issue":6195,"predecessorSha":"b443aae5267eb7d0574c0eb1c2359f514ce06314","measurement":"0a905be3136871a78e735b236cd98471e159cca1","reservedAt":1798500626183,"evidence":8167967873,"application":"510c6e9f731700ef4689ea7ead376f42ce6974b6","prepared":{"run":51381248649,"attempt":1},"deliveryStep":28,"originalIssuedAt":1798492033124,"sameUnusedAllocation":true,"templates":[{"templateId":"codex","count":1},{"templateId":"claude","count":1},{"templateId":"opencode","count":1},{"templateId":"pi","count":1}],"issuedAt":1798589580773,"validFrom":1798589580773,"expiresAt":1798648200000,"stopNewAt":1798637400000,"closeoutMs":3600000}', signature: "ogr01c59FvzeuT5i34MsJxYUikodU+FQeu4nKH+7kh4lKUrT1IUvjCaEaB0V+sUOFizz3Ki1RqbdJlkg4O6nAw==" });
-const successorFiles = new Map([
+const stoppedAuthority = Object.freeze({ base: previousExecution.sha, spki: "MCowBQYDK2VwAyEAVI7+YWuZZdIjdywxjYhekD/S9ryk/utx22JQiHUAg48=", networkSpki: "MCowBQYDK2VwAyEA88gBneEubX82nyovJMro1xILOlrOmYU9nYYS7epNfKo=", releaseSpki: "MCowBQYDK2VwAyEAS0/ZPJtRrryG0IO5rCCT9VGXn6l5TEaoHh/p+fz38EQ=", body: '{"purpose":"6045-p3-first-submit-remaining-v3","repository":"AgoraIO-Extensions/agent-infra","issue":6195,"predecessorSha":"b443aae5267eb7d0574c0eb1c2359f514ce06314","measurement":"0a905be3136871a78e735b236cd98471e159cca1","reservedAt":1798500626183,"evidence":8167967873,"application":"510c6e9f731700ef4689ea7ead376f42ce6974b6","prepared":{"run":51381248649,"attempt":1},"deliveryStep":28,"originalIssuedAt":1798492033124,"sameUnusedAllocation":true,"templates":[{"templateId":"codex","count":1},{"templateId":"claude","count":1},{"templateId":"opencode","count":1},{"templateId":"pi","count":1}],"issuedAt":1798589580773,"validFrom":1798589580773,"expiresAt":1798648200000,"stopNewAt":1798637400000,"closeoutMs":3600000}', signature: "ogr01c59FvzeuT5i34MsJxYUikodU+FQeu4nKH+7kh4lKUrT1IUvjCaEaB0V+sUOFizz3Ki1RqbdJlkg4O6nAw==" });
+const stoppedFiles = new Map([
+	["deploy/ack/preview-configuration-package.ts", "d169cdc2b9d4a072bd14ca79aeab0e709f11239d"],
+	["deploy/ack/preview-initial-network.ts", "706319965d2058065a4f7ab273c59897f35aeb5a"],
 	["deploy/ack/preview-p3-post-install.ts", "e5b9e8a06bfeb5fbf5232152d9b136d6fb2f0587"],
 	["deploy/ack/preview-p3-scope.ts", "3c96c0fcae7666a4b1c27978285fb171d14917a0"],
 	["tests/dev-agents-p3-release.test.mjs", "f84389bcffaa4d13801feef7dbd9d0f09631b99b"],
 	["tests/preview-p3-scope.test.mjs", "6d3ebe009e98a61191f777d8fc39e3956bd7c90e"],
 	["tests/support/p3-executor-history.mjs", "371df4514b8fdf07f228d5bb7f6d48c23544e151"],
 	["tests/support/p3-reviewed-scope.mjs", "8693a408d9ff1deef14754c1613479dd2bfe9b3b"],
+]);
+const stoppedExecution = Object.freeze({
+	sha: "78cdf4ccf8cfc2df1cfe86b7c6245c617af23706", tree: "1c6cadbc1806f3225d26723d2ab53bb124927e6f",
+	reviewed: "10f20c32b357034064366d28a70f51b625b1ef96", mergedAt: Date.parse("2026-12-30T01:30:28Z"),
+});
+const pilotInstall = Object.freeze({
+	sha: "6acee08211dd2dc4af01d903a4d56f1f2b4e855a", tree: "ed86ed7b41484f0814e4c18f5079a633a36da4aa",
+	mergedAt: Date.parse("2026-12-30T02:07:30Z"),
+});
+export const firstSubmitParent = pilotInstall.sha;
+export const submissionAncestors = Object.freeze([permitOrigin.sha, previousExecution.sha, stoppedExecution.sha, firstSubmitParent]);
+const ratified = Object.freeze({ base: firstSubmitParent, spki: "MCowBQYDK2VwAyEAuVdQUguJlF1yNpJstHjtoKOiZK+86W4rysAW4AV3fcc=", networkSpki: "MCowBQYDK2VwAyEAi/aDvAag96WDOUpJ+c3nm1UQAMfrwlV7SVfGT/Z5wsA=", releaseSpki: "MCowBQYDK2VwAyEAHoI28BGQbSXMBkGnNVFfVMg+FL5sqtTr23N4eEU2Fp8=", body: '{"purpose":"6045-p3-first-submit-remaining-v4","repository":"AgoraIO-Extensions/agent-infra","issue":6197,"predecessorSha":"6acee08211dd2dc4af01d903a4d56f1f2b4e855a","measurement":"0a905be3136871a78e735b236cd98471e159cca1","reservedAt":1798500626183,"evidence":8167967873,"application":"510c6e9f731700ef4689ea7ead376f42ce6974b6","prepared":{"run":51381248649,"attempt":1},"deliveryStep":28,"originalIssuedAt":1798492033124,"sameUnusedAllocation":true,"templates":[{"templateId":"codex","count":1},{"templateId":"claude","count":1},{"templateId":"opencode","count":1},{"templateId":"pi","count":1}],"issuedAt":1798601420721,"validFrom":1798601420721,"expiresAt":1798658100000,"stopNewAt":1798647300000,"closeoutMs":3600000}', signature: "StUU5SE6L6ubVqBi5ScFPnkLDMuAwR6zx05pY8rtFDSR3W93HLGXmPLcvp6H+XDWRfZCbM1Pt4MWydXQSw90CQ==" });
+const successorFiles = new Map([
+	["deploy/ack/preview-p3-post-install.ts", "d92d354943ea26fda7cc70bb648709dbd9a71584"],
+	["deploy/ack/preview-p3-scope.ts", "aae1e91c3e5f195e95a8ebdd237ee1d9aa680c51"],
+	["tests/dev-agents-p3-release.test.mjs", "3af4847c84fcfa5d832bc5359c4279c51e9a6aa5"],
+	["tests/preview-p3-scope.test.mjs", "9f7bbe5e5ad46e1241c4a69c8a0effacfe42e13c"],
+	["tests/support/p3-executor-history.mjs", "83fcd8a177118ca9a921dea51ffff1fe393ea8f8"],
+	["tests/support/p3-reviewed-scope.mjs", "acb25b65feb85bf6ce3c76e585d11a4a8c59c67c"],
+]);
+const pilotInstallDiff = new Map([
+	["deploy/ack/runners/PILOT-CUSTODY.md", ":100644 100644 6fde0d9b8bf50c86d3c41d69f38333a763ddae1b f175b63d09a204b4ebda396ddeec59ea9b6c59fa M"],
+	["deploy/ack/runners/PILOT-EXECUTOR.md", ":100644 100644 8a26f29c5dc63e26cabc65d4c6a2d66b0c7451f2 dc6a9d4e119d39f3c89e02e3cc2e75575916b781 M"],
+	["deploy/ack/runners/pilot-initial-install.ts", ":100644 100644 002bd2eb9f9761bfac9ccac5508ffa6b4222a3ff d4443a1bc9c44d15d58c69736161b4806f1fc58c M"],
+	["deploy/ack/runners/pilot-initial-manager.ts", ":000000 100644 0000000000000000000000000000000000000000 6da5cbeb1a50aec55ea54a92096cfd630a142407 A"],
+	["deploy/ack/runners/pilot-initial-policy.ts", ":100644 100644 8d35284c78764e5b13eba53426820b28477f3e79 51ff89ada5a091ed57e76c320eb0f7eb437c9c7e M"],
+	["deploy/ack/runners/pilot-initial-records.ts", ":100644 100644 4f48082796ad0dfef0eeff15c3b156d61e88432c c5f8f27c001ebd5bd159f72801dd80607326529c M"],
+	["deploy/ack/runners/pilot-initial.ts", ":100644 100644 4be3bff06374ff770489a432661e140a7948e700 8122d07a2777663d957bf465a5ebf00411ff3bdc M"],
+	["tests/ack-pilot-initial.test.mjs", ":100644 100644 5d4f32e37927b1c6f922644c1b6d3d9f60faa83c 1a7489597928fce870c7c7d47e774c0d26bfb20d M"],
+	["tests/ack-review-runners/local-api.mjs", ":100644 100644 0f66a6ab8042ea522d04a7fe10a6f562cadbc170 a9b6cadfb452a2a908c94ec3fbef4cf1beda0097 M"],
+	["tests/support/pilot-control-boundary.mjs", ":100644 100644 561bbbdf0328e86b1224ee3bc78d3379e5974a31 311eff8664eb0acc842364d4652d050395dafe84 M"],
+	["tests/support/pilot-cutover-fixture.mjs", ":100644 100644 8f31fc719c41041a3b9bbc4c4177d809f61b2787 caa27f09dcde87f984aba482643311d1d903d7a8 M"],
+	["tests/support/pilot-initial-admission.mjs", ":000000 100644 0000000000000000000000000000000000000000 c49ccac56bcc7fb8d3060347da86f26462b8bdc5 A"],
+	["tests/support/pilot-initial-cli.mjs", ":000000 100644 0000000000000000000000000000000000000000 bda8639dfb3fa4948e86a096ec8a73daafd70898 A"],
+	["tests/support/pilot-initial-race.mjs", ":000000 100644 0000000000000000000000000000000000000000 d0086fabf69cddd9201d79d809ce75ad634f4587 A"],
 ]);
 const originalFiles = [firstSubmitPath,
 	".github/scripts/verify-workflow-policy.mjs",
@@ -118,12 +154,13 @@ const originalFiles = [firstSubmitPath,
 ];
 const retiredHeads = [measured.merge, measured.reviewedHead, previousHead.sha, transition.reviewed,
 	preserved.sha, corrected.sha, integrated.sha, revised.sha, retiredAuthority.base, upstreamHead.sha, upstreamHead.reviewed,
-	custodyHead.sha, custodyHead.reviewed, permitOrigin.sha, permitOrigin.reviewed, previousExecution.sha, previousExecution.reviewed];
+	custodyHead.sha, custodyHead.reviewed, permitOrigin.sha, permitOrigin.reviewed, previousExecution.sha, previousExecution.reviewed,
+	stoppedExecution.sha, stoppedExecution.reviewed, firstSubmitParent];
 function submissionBase(base: unknown) {
 	return base === firstSubmitParent && ratified.base === firstSubmitParent;
 }
 
-// Immutable public history. Neither stopped executor can authorize a step;
+// Immutable public history. No stopped executor can authorize a step;
 // only the first one is the origin of the registered acquisition.
 const creation = Object.freeze({
 	pr: 6167, base: "595b341e1ad18e21d1752b3e4149845ef08d5f4e",
@@ -217,7 +254,7 @@ function localRoot(executorSha: string, end: number, executor: boolean) {
 	return { git, text, history, checkHead };
 }
 
-// The protected mainline includes E and F. Retired PR refs are not required.
+// The protected mainline includes E through H. Retired PR refs are not required.
 // Walk both roots independently. A later restoration of identical bytes
 // is not an uninterrupted history of the one reservation.
 function verifySubmissionHistory(text: ReturnType<typeof localRoot>["text"], base: string, merge: string, head: string) {
@@ -225,14 +262,16 @@ function verifySubmissionHistory(text: ReturnType<typeof localRoot>["text"], bas
 	const validator = retiredAuthority.base;
 	const custody = custodyHead.sha;
 	const tree = text("rev-parse", merge + "^{tree}").trimEnd();
-	assert(submissionBase(base) && commit(tree) && tree !== previousExecution.tree && tree !== permitOrigin.tree &&
+	assert(submissionBase(base) && commit(tree) && tree !== pilotInstall.tree && tree !== stoppedExecution.tree && tree !== previousExecution.tree && tree !== permitOrigin.tree &&
 		parentsAndTree(merge) === base + "\n" + tree + "\n" && parentsAndTree(head) === base + "\n" + tree + "\n" &&
-		parentsAndTree(base) === permitOrigin.sha + "\n" + previousExecution.tree + "\n" &&
+		parentsAndTree(base) === stoppedExecution.sha + "\n" + pilotInstall.tree + "\n" &&
+		parentsAndTree(stoppedExecution.sha) === previousExecution.sha + "\n" + stoppedExecution.tree + "\n" &&
+		parentsAndTree(previousExecution.sha) === permitOrigin.sha + "\n" + previousExecution.tree + "\n" &&
 		parentsAndTree(permitOrigin.sha) === custody + "\n" + permitOrigin.tree + "\n" &&
 		parentsAndTree(custody) === upstreamHead.sha + "\n" + custodyHead.tree + "\n" &&
 		parentsAndTree(upstreamHead.sha) === validator + "\n" + upstreamHead.tree + "\n" &&
 		parentsAndTree(validator) === measured.merge + "\n" + transition.tree + "\n");
-	for (const ref of [permitOrigin.sha, base, merge, head]) {
+	for (const ref of [...submissionAncestors, merge, head]) {
 		assert(text("rev-list", "--full-history", "--max-count=2", ref, "--", firstSubmitPath) === permitOrigin.sha + "\n" &&
 			text("rev-list", "--max-count=2", ref, "--", firstSubmitPath) === permitOrigin.sha + "\n" &&
 			text("ls-tree", "-z", ref, "--", firstSubmitPath) === "100644 blob " + gitBlob(authorization) + "\t" + firstSubmitPath + "\0");
@@ -252,53 +291,56 @@ function verifySubmissionHistory(text: ReturnType<typeof localRoot>["text"], bas
 		return entries;
 	};
 	const original = diff(custody, permitOrigin.sha);
-	const prior = diff(permitOrigin.sha, base);
+	const prior = diff(permitOrigin.sha, previousExecution.sha);
+	const stopped = diff(previousExecution.sha, stoppedExecution.sha);
+	const install = diff(stoppedExecution.sha, base);
 	const net = diff(base, merge);
 	assert(isDeepStrictEqual([...original.keys()], originalFiles) &&
 		original.get(firstSubmitPath) === ":000000 100644 " + "0".repeat(40) + " " + gitBlob(authorization) + " A" &&
-		isDeepStrictEqual([...prior.keys()], [...previousFiles.keys()]) &&
+		isDeepStrictEqual(prior, new Map([...stoppedFiles].map(([name, after]) =>
+			[name, ":100644 100644 " + previousFiles.get(name) + " " + after + " M"]))) &&
+		isDeepStrictEqual(stopped, new Map([...successorFiles].map(([name, after]) =>
+			[name, ":100644 100644 " + stoppedFiles.get(name) + " " + after + " M"]))) &&
+		isDeepStrictEqual(install, pilotInstallDiff) &&
 		isDeepStrictEqual([...net.keys()], [...successorFiles.keys()]) && isDeepStrictEqual(diff(base, head), net));
-	const combined = new Map(original);
-	const fromAddition = new Map(prior);
-	const modified = (row: string) => {
-		const [, from, to] = /^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M$/u.exec(row) ?? [];
-		assert(from && to && from !== to && !/^0{40}$/u.test(from) && !/^0{40}$/u.test(to));
-		return { from, to };
-	};
-	for (const [name, row] of original) {
-		if (name === firstSubmitPath) continue;
-		const initial = modified(row);
-		if (!prior.has(name)) continue;
-		const past = modified(prior.get(name)!);
-		assert(past.from === initial.to && past.to !== initial.from);
-		let last = past.to;
-		if (net.has(name)) {
-			const change = modified(net.get(name)!);
-			assert(change.from === past.to && change.to !== past.from && change.to !== initial.from);
-			last = change.to;
-			fromAddition.set(name, ":100644 100644 " + past.from + " " + last + " M");
-		}
-		combined.set(name, ":100644 100644 " + initial.from + " " + last + " M");
-	}
-	// The immutable mainline includes all three upstream changes. Compare
-	// their modes and objects as well as the complete result against D.
 	const initial = diff(measured.merge, validator);
 	const pilot = diff(validator, upstreamHead.sha);
 	const changes = diff(upstreamHead.sha, custody);
 	assert(initial.size === 25 && isDeepStrictEqual([...pilot.keys()], [...upstreamFiles.keys()]) &&
 		isDeepStrictEqual([...changes.keys()], custodyFiles));
 	for (const [name, row] of [...pilot, ...changes]) {
-		assert(!initial.has(name) && !combined.has(name) && (upstreamFiles.get(name) === "A"
+		assert(!initial.has(name) && !original.has(name) && (upstreamFiles.get(name) === "A"
 			? /^:000000 100644 0{40} [a-f0-9]{40} A$/u.test(row)
 			: /^:100644 100644 [a-f0-9]{40} [a-f0-9]{40} M$/u.test(row)));
 	}
-	assert(![...initial.keys()].some(name => combined.has(name)));
-	for (const ref of [head, merge]) {
-		assert(isDeepStrictEqual(diff(permitOrigin.sha, ref), fromAddition) &&
-			isDeepStrictEqual(diff(custody, ref), combined) &&
-			isDeepStrictEqual(diff(upstreamHead.sha, ref), new Map([...changes, ...combined])) &&
-			isDeepStrictEqual(diff(validator, ref), new Map([...pilot, ...changes, ...combined])) &&
-			isDeepStrictEqual(diff(measured.merge, ref), new Map([...initial, ...pilot, ...changes, ...combined])));
+	assert(![...initial.keys()].some(name => original.has(name)));
+	// Fold the exact edges backwards. Both custody paths recur in H. A
+	// later edit must consume its predecessor and never restore an old blob.
+	const combined = new Map<string, string>();
+	const seen = new Map<string, Set<string>>();
+	for (const [from, edge] of [
+		[base, net], [stoppedExecution.sha, install], [previousExecution.sha, stopped],
+		[permitOrigin.sha, prior], [custody, original], [upstreamHead.sha, changes],
+		[validator, pilot], [measured.merge, initial],
+	] as const) {
+		for (const [name, row] of edge) {
+			const later = combined.get(name);
+			if (edge === initial || edge === pilot || name === firstSubmitPath || (edge === install && row.endsWith(" A"))) {
+				assert(!later);
+				combined.set(name, row);
+				continue;
+			}
+			const [, before, after] = /^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M$/u.exec(row) ?? [];
+			assert(before && after && !/^0{40}$/u.test(before) && !/^0{40}$/u.test(after));
+			const objects = seen.get(name) ?? new Set([after]);
+			assert(!objects.has(before));
+			objects.add(before);
+			seen.set(name, objects);
+			if (later) assert(later.startsWith(":100644 100644 " + after + " "));
+			combined.set(name, ":100644 100644 " + before + " " + (later?.split(" ")[3] ?? after) + " M");
+		}
+		if (from !== base) for (const ref of [head, merge])
+			assert(isDeepStrictEqual(diff(from, ref), combined));
 	}
 }
 
@@ -430,14 +472,14 @@ function publicSubmission(get: Get, merge: string, head: string): Addition {
 		addition.commit.tree.sha === permitOrigin.tree && reviewed.sha === head && executed.sha === merge && merge !== head &&
 		only(reviewed.parents).sha === firstSubmitParent && only(executed.parents).sha === firstSubmitParent &&
 		commit(reviewed.commit.tree.sha) && executed.commit.tree.sha === reviewed.commit.tree.sha &&
-		![previousExecution.tree, permitOrigin.tree, custodyHead.tree, upstreamHead.tree, transition.tree, revised.tree, integrated.tree,
+		![pilotInstall.tree, stoppedExecution.tree, previousExecution.tree, permitOrigin.tree, custodyHead.tree, upstreamHead.tree, transition.tree, revised.tree, integrated.tree,
 			corrected.tree, preserved.tree, previousHead.tree, measured.tree].includes(reviewed.commit.tree.sha));
 	const files = (row: any) => {
 		assert(Array.isArray(row.files) && row.files.length === successorFiles.size);
 		return [...successorFiles].map(([name, before]) => {
 			const file = only(row.files.filter((entry: any) => entry.filename === name));
 			assert(file.status === "modified" && !Object.hasOwn(file, "previous_filename") &&
-				commit(file.sha) && file.sha !== before && file.sha !== previousFiles.get(name) && !/^0{40}$/u.test(file.sha));
+				commit(file.sha) && file.sha !== before && file.sha !== stoppedFiles.get(name) && file.sha !== previousFiles.get(name) && !/^0{40}$/u.test(file.sha));
 			return file.sha;
 		});
 	};
@@ -458,14 +500,14 @@ function checkGateLink(pr: any, links: unknown, first: boolean) {
 // The native association is the sole source of the future PR number.
 // Require a unique primary issue and the exact visible close line.
 function successorAssociation(pr: any) {
-	assert(positive(pr.number) && pr.number > 6195 && pr.url === api + "/pulls/" + pr.number &&
+	assert(positive(pr.number) && pr.number > 6197 && pr.url === api + "/pulls/" + pr.number &&
 		pr.html_url === "https://github.com/" + repository + "/pull/" + pr.number &&
-		pr.head.ref === "LichKing-2234/dev-6195-p3-first-conditional" && typeof pr.body === "string");
+		pr.head.ref === "LichKing-2234/dev-6197" && typeof pr.body === "string");
 	const body = pr.body.replace(/\r\n/g, "\n");
 	const primary = /^\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs)\s+#\d+\b/gimu;
 	const visible = body.replace(/<!--[\s\S]*?-->/gu, "\n").replace(/\x60{3}[\s\S]*?\x60{3}|~~~[\s\S]*?~~~/gu, "\n");
 	assert(!/<!--|\x60{3}|~~~/u.test(visible) && body.match(primary)?.length === 1 &&
-		visible.match(primary)?.length === 1 && /^Closes #6195$/mu.test(visible) && /^Closes #6195$/mu.test(body));
+		visible.match(primary)?.length === 1 && /^Closes #6197$/mu.test(visible) && /^Closes #6197$/mu.test(body));
 }
 
 function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
@@ -474,7 +516,7 @@ function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
 	assert(positive(pr.number) && pr.state === "closed" && pr.merge_commit_sha === merge &&
 		pr.base.ref === "main" && pr.base.repo.full_name === repository &&
 		pr.head.repo.full_name === repository && commit(reviewedHead));
-	assert(pr.number !== 6185 && pr.number !== 6194 && merge !== permitOrigin.sha && reviewedHead !== permitOrigin.reviewed &&
+	assert(pr.number !== 6185 && pr.number !== 6194 && pr.number !== 6196 && merge !== permitOrigin.sha && reviewedHead !== permitOrigin.reviewed &&
 		merge !== firstSubmitParent && reviewedHead !== previousExecution.reviewed);
 	const first = submissionBase(pr.base.sha);
 	if (first) {
@@ -495,7 +537,7 @@ function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
 	// An empty association can occur after merge. A partial reply cannot
 	// stand in for an empty list, or override the PR's own comparison.
 	if (first) {
-		assert(completedAt > previousExecution.mergedAt && Array.isArray(gate.pull_requests));
+		assert(completedAt > pilotInstall.mergedAt && Array.isArray(gate.pull_requests));
 		if (gate.pull_requests.length) checkGateLink(pr, gate.pull_requests, true);
 	}
 	return { pr, reviewedHead, mergedAt, local, gate, completedAt, first };
@@ -665,11 +707,11 @@ function verifyStatement(pin: string, body: string, signature: string) {
 // The old measurement stop applies to the first two statements only.
 // No prior key or unused calendar time can authorize a new operation.
 function remainingAuthority(mergedAt: number, previousStop: number, closeout: number, tail: number) {
-	const pins = [retiredAuthority, previousAuthority, ratified].flatMap(value => [value.spki, value.releaseSpki, value.networkSpki]);
-	assert(new Set(pins).size === 9 && closeout === 3_600_000 && previousAuthority.base === permitOrigin.sha &&
+	const pins = [retiredAuthority, previousAuthority, stoppedAuthority, ratified].flatMap(value => [value.spki, value.releaseSpki, value.networkSpki]);
+	assert(new Set(pins).size === 12 && stoppedAuthority.base === previousExecution.sha && closeout === 3_600_000 && previousAuthority.base === permitOrigin.sha &&
 		ratified.base === firstSubmitParent);
 	for (const key of pins) statementKey(key);
-	const read = (value: typeof retiredAuthority | typeof previousAuthority | typeof ratified,
+	const read = (value: typeof retiredAuthority | typeof previousAuthority | typeof stoppedAuthority | typeof ratified,
 		identity: { purpose: string; repository: string; pr: number } |
 			{ purpose: string; repository: string; issue: number; predecessorSha: string }) => {
 		verifyStatement(value.spki, value.body, value.signature);
@@ -694,11 +736,18 @@ function remainingAuthority(mergedAt: number, previousStop: number, closeout: nu
 		first.originalIssuedAt === prior.originalIssuedAt && permitOrigin.mergedAt < prior.issuedAt &&
 		prior.validFrom < previousStop && prior.validFrom <= first.stopNewAt && prior.validFrom <= previousExecution.mergedAt);
 	const priorStop = Math.min(prior.stopNewAt, prior.expiresAt - tail);
-	const next = read(ratified, {
-		purpose: "6045-p3-first-submit-remaining-v3", repository, issue: 6195, predecessorSha: firstSubmitParent,
+	const stopped = read(stoppedAuthority, {
+		purpose: "6045-p3-first-submit-remaining-v3", repository, issue: 6195, predecessorSha: previousExecution.sha,
 	});
-	assert(prior.originalIssuedAt === next.originalIssuedAt && previousExecution.mergedAt < next.issuedAt &&
-		next.issuedAt <= mergedAt && next.validFrom < priorStop);
+	assert(prior.originalIssuedAt === stopped.originalIssuedAt && previousExecution.mergedAt < stopped.issuedAt &&
+		stopped.issuedAt <= stoppedExecution.mergedAt && stopped.validFrom < priorStop);
+	const next = read(ratified, {
+		purpose: "6045-p3-first-submit-remaining-v4", repository, issue: 6197, predecessorSha: firstSubmitParent,
+	});
+	assert(stopped.originalIssuedAt === next.originalIssuedAt && pilotInstall.mergedAt < next.issuedAt &&
+		next.issuedAt <= mergedAt && next.validFrom < Math.min(stopped.stopNewAt, stopped.expiresAt - tail,
+			Date.parse("2026-12-30T06:30:00Z")) && next.stopNewAt <= Date.parse("2026-12-30T16:15:00Z") &&
+		next.expiresAt <= Date.parse("2026-12-30T19:15:00Z"));
 	return next;
 }
 
@@ -934,6 +983,8 @@ export function checkFirstNetworkRecord(scope: P3Scope, locked: FirstNetworkReco
 			checkSchedule(scope,lead,time,signed.until);
 		}
 	};
+	const branch = get("branches/main");
+	assert(branch.name === "main" && branch.protected === true && branch.commit.sha === scope.executorSha);
 	check();
 	return { checkedAt: signed.checkedAt, observedAt: signed.observedAt, expiresAt: signed.expiresAt, created, until:signed.until,check };
 }
@@ -1658,7 +1709,7 @@ function publisherScope(executorSha: string, action: P3Action, end: number) {
 		Object.entries(terms).every(([key, value]) => isDeepStrictEqual(Reflect.get(scope, key), value)));
 	if (scope.measurement) {
 		assert(scope.merge === permitOrigin.sha && !retiredHeads.includes(executorSha) && scope.measurement.executorSha === measured.merge &&
-			scope.submissionPr && positive(scope.submissionPr) && scope.submissionPr > 6195 &&
+			scope.submissionPr && positive(scope.submissionPr) && scope.submissionPr > 6197 &&
 			typeof result.reservation === "string" && /^[a-f0-9]{64}$/u.test(result.reservation));
 		submissions.add(scope);
 		probeReservations.set(scope,result.reservation);

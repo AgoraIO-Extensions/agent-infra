@@ -117,7 +117,14 @@ function createHistory(dir, f, archive) {
 		fs.mkdirSync(dirname(join(source, file)), { recursive: true });
 		fs.writeFileSync(join(source, file), "before");
 	}
-	if (f.submission) writeCustody("previous ");
+	if (f.submission) {
+		for (const [file, before] of f.submission.installRows) {
+			if (/^0{40}$/u.test(before)) continue;
+			fs.mkdirSync(dirname(join(source, file)), { recursive: true });
+			fs.writeFileSync(join(source, file), "original " + file);
+		}
+		writeCustody("previous ");
+	}
 	const measuredBase = commit("base");
 	fs.writeFileSync(
 		join(
@@ -149,6 +156,12 @@ function createHistory(dir, f, archive) {
 	let predecessor;
 	let predecessorTree;
 	let priorReview;
+	let stoppedExecution;
+	let stoppedReview;
+	let stoppedTree;
+	let install;
+	let installTree;
+	const objects = [];
 	let previousExecution;
 	let previousExecutionTree;
 	let previousReview;
@@ -203,7 +216,7 @@ function createHistory(dir, f, archive) {
 		))
 			fs.writeFileSync(
 				join(source, file),
-				f.submission.oldFiles.has(file) ? "old head" : "after",
+				f.submission.oldFiles.has(file) ? "old head" : "after " + file,
 			);
 		fs.writeFileSync(permit, f.submission.bytes);
 		git(source, "add", "-A");
@@ -291,6 +304,65 @@ function createHistory(dir, f, archive) {
 			"stopped review",
 		);
 		for (const file of f.submission.successorFiles)
+			fs.writeFileSync(join(source, file), "conditional " + file);
+		stoppedExecution = commit("conditional execution");
+		stoppedTree = git(source, "rev-parse", "HEAD^{tree}");
+		stoppedReview = git(
+			source,
+			"commit-tree",
+			stoppedTree,
+			"-p",
+			previousExecution,
+			"-m",
+			"conditional review",
+		);
+		for (const [file] of f.submission.installRows) {
+			fs.mkdirSync(dirname(join(source, file)), { recursive: true });
+			fs.writeFileSync(join(source, file), "install " + file);
+		}
+		install = commit("pilot installation");
+		installTree = git(source, "rev-parse", "HEAD^{tree}");
+		for (const [before, after, expected] of [
+			[
+				predecessor,
+				previousExecution,
+				f.submission.previousFiles.map((file) => [
+					file,
+					f.submission.eBlobs.get(file),
+					f.submission.fBlobs.get(file),
+				]),
+			],
+			[
+				previousExecution,
+				stoppedExecution,
+				f.submission.successorFiles.map((file) => [
+					file,
+					f.submission.fBlobs.get(file),
+					f.submission.gBlobs.get(file),
+				]),
+			],
+			[stoppedExecution, install, f.submission.installRows],
+		]) {
+			const rows = git(
+				source,
+				"diff",
+				"--raw",
+				"--no-renames",
+				"--no-abbrev",
+				before,
+				after,
+			).split("\n");
+			assert.equal(rows.length, expected.length);
+			for (const [i, row] of rows.entries()) {
+				const [metadata, name] = row.split("\t");
+				const [, , from, to] = metadata.split(" ");
+				const [file, original, changed] = expected[i];
+				assert.equal(file, name);
+				if (!/^0{40}$/u.test(original)) objects.push([original, from]);
+				objects.push([changed, to]);
+			}
+		}
+		for (const file of f.submission.successorFiles)
 			fs.writeFileSync(join(source, file), "successor " + file);
 	}
 	let merge = commit("merge");
@@ -314,7 +386,7 @@ function createHistory(dir, f, archive) {
 		"commit-tree",
 		tree,
 		"-p",
-		previousExecution ?? base,
+		install ?? base,
 		"-m",
 		"reviewed",
 	);
@@ -381,6 +453,12 @@ function createHistory(dir, f, archive) {
 		predecessor,
 		predecessorTree,
 		priorReview,
+		objects,
+		install,
+		installTree,
+		stoppedExecution,
+		stoppedTree,
+		stoppedReview,
 		previousExecution,
 		previousExecutionTree,
 		previousReview,
@@ -518,6 +596,12 @@ export function historyFixture(
 							[f.submission.predecessor, ids.predecessor],
 							[f.submission.predecessorTree, ids.predecessorTree],
 							[f.submission.priorReview, ids.priorReview],
+							...ids.objects,
+							[f.submission.install, ids.install],
+							[f.submission.installTree, ids.installTree],
+							[f.submission.stoppedExecution, ids.stoppedExecution],
+							[f.submission.stoppedTree, ids.stoppedTree],
+							[f.submission.stoppedReview, ids.stoppedReview],
 							[f.submission.previousExecution, ids.previousExecution],
 							[f.submission.previousExecutionTree, ids.previousExecutionTree],
 							[f.submission.previousReview, ids.previousReview],

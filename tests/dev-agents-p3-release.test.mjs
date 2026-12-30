@@ -4033,10 +4033,47 @@ test("first delivery: a failed record or a lost answer permits reconciliation on
 	}
 });
 
-for (const full of [false, true])
+test("first delivery: final main drift after the original network comment stops both issuers", async (t) => {
+	for (const phase of ["hook", "cli"]) {
+		await t.test(phase, async (t) => {
+			const f = await stoppedInstall(t);
+			const read = f.sources.github;
+			let original = false;
+			let final = 0;
+			f.sources.github = (path) => {
+				const row = read(path);
+				if (
+					path.endsWith(
+						"/issues/comments/" + f.network.locked.networkEvidenceId,
+					)
+				)
+					original = true;
+				if (original && path.endsWith("/branches/main")) {
+					final++;
+					return { ...row, commit: { sha: f.review.reviewedHead } };
+				}
+				return row;
+			};
+			if (phase === "hook") denied(await f.reserve());
+			else await assert.rejects(f.submit());
+			assert.equal(final, 1);
+			f.noNew();
+			f.untouched();
+		});
+	}
+});
+
+for (const [full, cost] of [
+	[false, 880],
+	[true, 880],
+	[false, 892],
+])
 	test(
 		"first delivery: monotonic admission has one 55s budget and verifies the complete network record " +
-			(full ? "after a full page" : "on a short page"),
+			(full ? "after a full page" : "on a short page") +
+			" at " +
+			cost +
+			"ms",
 		async (t) => {
 			const f = await stoppedInstall(t);
 			if (full) {
@@ -4064,7 +4101,7 @@ for (const full of [false, true])
 					elapsed += 100;
 				} else {
 					stage.github++;
-					elapsed += 892;
+					elapsed += cost;
 				}
 			};
 			f.state.observe = observe;
@@ -4072,13 +4109,13 @@ for (const full of [false, true])
 				elapsed = 0;
 				stage = { github: 0, local: 0 };
 				const call = phase === "hook" ? f.reserve() : f.submit();
-				if (full) {
+				if (full || cost === 892) {
 					if (phase === "hook") denied(await call);
 					else await assert.rejects(call);
 					t.diagnostic(
 						phase + " exhausted " + JSON.stringify({ ...stage, elapsed }),
 					);
-					assert.equal(stage.github, 60);
+					assert.equal(stage.github, full ? 61 : 60);
 					assert(elapsed >= 55000);
 					f.noNew();
 					continue;
@@ -4086,8 +4123,8 @@ for (const full of [false, true])
 				const result = await call;
 				t.diagnostic(phase + " " + JSON.stringify({ ...stage, elapsed }));
 				assert.equal(stage.local, phase === "hook" ? 17 : 18);
-				assert.equal(stage.github, 59);
-				assert.equal(elapsed, stage.local * 100 + stage.github * 892);
+				assert.equal(stage.github, 60);
+				assert.equal(elapsed, stage.local * 100 + stage.github * cost);
 				if (phase === "hook") assert.equal(result, null);
 				else {
 					assert.equal(result.submission, "received");
@@ -4095,7 +4132,7 @@ for (const full of [false, true])
 				}
 				assert(elapsed < 55000);
 			}
-			assert.equal(f.state.posts.length, full ? 0 : 1);
+			assert.equal(f.state.posts.length, full || cost === 892 ? 0 : 1);
 			f.untouched();
 		},
 	);
@@ -8726,6 +8763,10 @@ test("first delivery: installed Apply rejects a substituted E, F or execution be
 	for (const fault of [
 		"wrong parent",
 		"two parents",
+		"wrong H parent",
+		"wrong G parent",
+		"wrong H object",
+		"wrong G object",
 		"wrong F parent",
 		"two F parents",
 		"execution skips F",
@@ -8775,12 +8816,20 @@ test("first delivery: installed Apply rejects a substituted E, F or execution be
 					);
 				},
 			});
-			const { predecessor, previousExecution, base, blob } =
-				f.review.submission;
+			const {
+				predecessor,
+				previousExecution,
+				stoppedExecution,
+				install,
+				base,
+				blob,
+			} = f.review.submission;
 			const executor = f.review.executorSha;
 			const current = f.reviewed.executorSha;
 			const target = {
 				"wrong E object": predecessor,
+				"wrong H object": install,
+				"wrong G object": stoppedExecution,
 				"wrong F object": previousExecution,
 				"wrong execution object": executor,
 				"wrong current object": current,
@@ -8795,6 +8844,13 @@ test("first delivery: installed Apply rejects a substituted E, F or execution be
 					if (fault === "two parents")
 						changed = previousExecution + "\n" + predecessor + "\n";
 				}
+				if (args.at(-1) === install + "^@" && fault === "wrong H parent")
+					changed = previousExecution + "\n";
+				if (
+					args.at(-1) === stoppedExecution + "^@" &&
+					fault === "wrong G parent"
+				)
+					changed = predecessor + "\n";
 				if (args.at(-1) === previousExecution + "^@") {
 					if (fault === "wrong F parent") changed = base + "\n";
 					if (fault === "two F parents")
