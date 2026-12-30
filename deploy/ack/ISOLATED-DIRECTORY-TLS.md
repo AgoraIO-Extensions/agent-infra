@@ -1,7 +1,7 @@
 # 原 SIG Core 安装 Directory 叶证书更新
 
 此入口用于 `ack-community-m1-4405` 的原 Helm release `ack4519-d215` revision 29。
-发布 Agent 沿[原隔离安装维护](ACK-REDEPLOY-WORKFLOW.md#原-sig-core-隔离安装维护)
+发布 Worker 沿[原隔离安装维护](ACK-REDEPLOY-WORKFLOW.md#原-sig-core-隔离安装维护)
 的 GitHub Environment、OIDC 主体和写入队列运行。
 与同一安装使用其他发布入口的负责人协调窗口，暂停并行写入与 Helm 历史裁剪。
 原 Directory 替换期间可能暂时不可用。实例继续按原配置执行后台同步。
@@ -75,7 +75,7 @@ gh workflow run renew-ack-4405-directory-tls.yml --ref main
 其他数据和用户元数据的摘要与原值一致。Kubernetes 维护自身的资源版本和字段管理记录。
 `oldPodOperation` 记录删除请求或回读发现的状态。`replacementReady: true` 与
 `replacementPodUid` 表示执行器已核对原 Pod 离场和同一 ReplicaSet 管理的新 Pod 就绪。
-写入阶段此时成功结束，`leafAdoption: awaiting-api-tls` 交给原发布 Agent 完成严格 TLS 回读。
+写入阶段此时成功结束，`leafAdoption: awaiting-api-tls` 交给原发布 Worker 完成严格 TLS 回读。
 部署 runner 沿用现有网络隔离，访问原 Directory 的 TLS 证据来自这两个 API 副本。
 
 响应丢失时按同一 Secret、旧 Pod 名和 UID 读取真实结果。若日志为 `unknown`，

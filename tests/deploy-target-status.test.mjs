@@ -10,7 +10,6 @@ import {
 	readQueue,
 	targetStatus,
 } from "../deploy/release/queue-status.mjs";
-import { evaluate } from "../scripts/dev-agents/patrol.mjs";
 
 const now = new Date("2026-12-02T06:00:00Z");
 const run = (
@@ -281,15 +280,8 @@ test("a failed write names its job, step and error code for the releaser", () =>
 	});
 	assert.equal(result.status, "chain-failed");
 	assert.deepEqual(kinds(result), ["chain-failed:releaser"]);
-	// The registration it asks for names the Issue the releaser was sent for.
-	assert.match(
-		result.findings[0].next,
-		/`state\.mjs blocker open deploy-p1 --agent releaser --issue <派单 Issue>`/,
-	);
-	assert.doesNotMatch(
-		result.findings[0].next,
-		/Daily|deploy-p1 --agent releaser`/,
-	);
+	assert.match(result.findings[0].next, /原派单的槽位 p1 与来源.*原 Orca Item/);
+	assert.doesNotMatch(result.findings[0].next, /Daily|production-correction/);
 	assert.match(
 		result.findings[0].detail,
 		/write \/ apply \/ Apply p1 command」，错误码 PREVIEW_CHILD_TIMEOUT。$/,
@@ -297,7 +289,7 @@ test("a failed write names its job, step and error code for the releaser", () =>
 	assert.equal(result.failure.stepCodes, null);
 });
 
-test("production chain failure gives separate registration commands for Issue and Daily dispatches", () => {
+test("production chain failure identifies the exact attempt without granting release authority", () => {
 	const result = targetStatus("production", {
 		api: fakeApi({ production: [prod(9, "deploy", "completed", "failure")] }),
 		receipts: noReceipts,
@@ -309,19 +301,13 @@ test("production chain failure gives separate registration commands for Issue an
 	const { next } = result.findings[0];
 	assert.match(
 		next,
-		/带 Issue 的派单.*`state\.mjs blocker open deploy-production --agent releaser --issue <派单 Issue>`/,
+		/production-correction\.ts show.*9\/1.*实际时段和纠正来源/,
 	);
-	assert.match(
-		next,
-		/无 Issue 的 Daily 派单.*`state\.mjs blocker open deploy-production --agent releaser`/,
-	);
-	assert.match(
-		next,
-		/生产发版仍须有 Daily 生产发版派单或写明原因的紧急修复派单/,
-	);
+	assert.match(next, /生产冻结.*Daily 生产发版派单或写明原因的紧急修复派单/);
+	assert.match(next, /原 Orca Item 和聊天/);
 });
 
-test("#5178 queue-status and the patrol list the error codes a failed step logged", () => {
+test("#5178 queue-status lists the error codes a failed step logged", () => {
 	const production = (log) =>
 		targetStatus("production", {
 			api: fakeApi({
@@ -362,30 +348,6 @@ test("#5178 queue-status and the patrol list the error codes a failed step logge
 	assert.match(
 		listed.findings[0].detail,
 		/错误码 DEPLOY_STEP_FAILED，步骤错误码 CACHE_GROUP_LIMIT_EXCEEDED、P1_RETAINED_BINDING_UNEXPECTED。/,
-	);
-	// The patrol copies this detail into its deploy finding.
-	const patrol = evaluate(
-		{
-			github: {},
-			disk: { freeBytes: 100 * 1024 ** 3 },
-			pulls: [],
-			blockers: [],
-			deployTargets: ["production"],
-			deployStatus: (target) => {
-				assert.equal(target, "production");
-				return listed;
-			},
-		},
-		now,
-	);
-	assert.deepEqual(patrol.errors, []);
-	const finding = patrol.findings.find(
-		(item) => item.key === "deploy-production",
-	);
-	assert.equal(finding.state, "chain-failed:11");
-	assert.match(
-		finding.text,
-		/错误码 DEPLOY_STEP_FAILED，步骤错误码 CACHE_GROUP_LIMIT_EXCEEDED、P1_RETAINED_BINDING_UNEXPECTED/,
 	);
 	const none = production(
 		`2026-12-08T05:00:03.2Z gate: exit 1 after 3s; error codes: none\n${failed}`,
@@ -835,8 +797,8 @@ test("missing mirrors and undeployed merges go to the releaser", () => {
 	]);
 	assert.deepEqual(result.undeployed, [11]);
 	const next = result.findings.find((item) => item.kind === "undeployed").next;
-	assert.match(next, /等 Daily 验收会话发版/);
-	assert.match(next, /紧急修复.*写明原因后派发布 Agent/);
+	assert.match(next, /冻结期间暂停 Daily 生产发版/);
+	assert.match(next, /上线负责人按已有授权派发布 Worker.*紧急修复须写明原因/);
 	assert.equal(result.images.mirror, "missing");
 	const mirror = result.findings.find((item) => item.kind === "mirror");
 	assert.match(
@@ -1005,8 +967,7 @@ test("production finds failed writes and the successful deploy receipt after rea
 	assert.equal(result.status, "chain-failed");
 	assert.deepEqual(result.lastWrite, { run: 11, conclusion: "failure" });
 	assert.deepEqual(result.failure.codes, ["DEPLOY_STEP_FAILED"]);
-	// A run attempted again names its attempt, so the patrol tells it apart
-	// from the earlier one (#5316).
+	// A rerun must be distinguishable from its earlier attempt (#5316).
 	assert.equal(result.failure.attempt, 2);
 	assert.match(
 		result.findings.find((item) => item.kind === "chain-failed").detail,
@@ -1332,9 +1293,8 @@ test("#5348 a preview prepare-namespace and a production retirement-apply are wr
 	assert.deepEqual(production.lastWrite, { run: 13, conclusion: "failure" });
 });
 
-test("#5348 after a preview destroy the old deploy is not deployed and its deployed wait keeps waiting", () => {
+test("#5348 a preview destroy invalidates the old deployment receipt", () => {
 	const sourceSha = "a".repeat(40);
-	const merge = "b".repeat(40);
 	// Another slot's status runs fill the first page of the shared workflow.
 	const others = Array.from({ length: 100 }, (_, index) =>
 		run(500 - index, "deploy-preview | p2 | status", "completed", "success"),
@@ -1398,26 +1358,4 @@ test("#5348 after a preview destroy the old deploy is not deployed and its deplo
 			.run,
 		12,
 	);
-	// The patrol's deployed wait reads this: the old receipt met it before the
-	// destroy and no longer does after it.
-	const resolved = (status) =>
-		evaluate(
-			{
-				blockers: [
-					{
-						key: "accept-801",
-						status: "waiting",
-						wait: { kind: "deployed", target: "p1", pr: 57 },
-						waiting: [801],
-					},
-				],
-				deployTargets: [],
-				deployStatus: () => status,
-				mergeCommit: () => merge,
-				includes: (source, commit) => source === sourceSha && commit === merge,
-			},
-			now,
-		).resolutions.map((item) => item.key);
-	assert.deepEqual(resolved(before), ["accept-801"]);
-	assert.deepEqual(resolved(destroyed), []);
 });

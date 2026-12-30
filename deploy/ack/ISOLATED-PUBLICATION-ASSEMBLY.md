@@ -215,7 +215,7 @@ node deploy/ack/isolated-publication-assembly.ts status "$ACK_4405_ADMIN_KUBECON
 发布者将原具名 prepared 和有效候选回执交给
 [原安装候选采用流程](./ACK-REDEPLOY-WORKFLOW.md#候选回执交付合同)。
 正式 check 校验原记录，apply 沿原配置采用门禁，activate 等 API/Worker 对新绑定的回读。
-现场由恢复任务的发布与验收 Agent 继续取证。
+现场由恢复任务的发布与验收 Worker 继续取证。
 
 ## 回退到原发布基线
 

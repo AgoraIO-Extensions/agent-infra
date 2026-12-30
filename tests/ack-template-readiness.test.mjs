@@ -4,6 +4,7 @@ import { createHash, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
+	chmod,
 	lstat,
 	mkdir,
 	mkdtemp,
@@ -6396,7 +6397,9 @@ test("template CLI follows the live Worker binding through rollback in the trial
 		namespace: "ack-community-m1-4405",
 		outputDirectory: join(dir, "output"),
 	};
-	await mkdir(job.outputDirectory, { mode: 0o755 });
+	await mkdir(job.outputDirectory);
+	// This negative fixture must stay non-private even under umask 077.
+	await chmod(job.outputDirectory, 0o755);
 	const path = join(dir, "job.json");
 	await writeFile(path, JSON.stringify(job), { mode: 0o600 });
 	await writeFile(
@@ -6753,7 +6756,8 @@ test("standalone retained preflight binds the installed API release and Worker t
 		grantPrivateKeyFile,
 	};
 	await writeFile(path, JSON.stringify(job), { mode: 0o600 });
-	await writeFile(grantPrivateKeyFile, "synthetic", { mode: 0o644 });
+	await writeFile(grantPrivateKeyFile, "synthetic");
+	await chmod(grantPrivateKeyFile, 0o644);
 	const revision = "agent-infra.agora.io/runtime-inputs-hash";
 	const data = {
 		"configuration.mjs": Buffer.from("synthetic configuration").toString(

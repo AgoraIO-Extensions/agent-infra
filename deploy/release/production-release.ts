@@ -3,13 +3,13 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { listBlockers } from "../../scripts/dev-agents/state.mjs";
 import type { Receipt } from "../ack/production-deploy.ts";
 import { planForMirrorPublication, validatePublicationRun } from "./image-mirror.ts";
 import { completeListing, github } from "./pr-gate-receipt.mjs";
 import { previewArtifactReader } from "./preview-artifact.ts";
 import { productionAttemptJobs, targetStatus } from "./queue-status.mjs";
 import { readHistoricalBaselineVerify } from "./production-baseline-history.ts";
+import { correctedSource } from "./production-correction.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const sha = /^[a-f0-9]{40}$/u;
@@ -245,27 +245,11 @@ function adoptedQueue(queue: Queue, receipt: Receipt | undefined): DecisionInput
 		revision: deployed?.revision ?? receipt.sdkSessionWrite.revision } };
 }
 
-function correctedSource(queue: Queue, blockers: typeof listBlockers): string | undefined {
-	const failure = queue.failure;
-	const reconciliation = failure?.beforeApply ?? failure?.applyReconciled ??
-		(queue.baselineConfirmation && failure?.endedAt ? { endedAt: failure.endedAt } : undefined);
-	if (!reconciliation || !(queue.settledWrite || queue.baselineConfirmation)) return;
-	const blocker = blockers().find(record => record.key === "deploy-production");
-	const requiresBinding = !!queue.baselineConfirmation;
-	if (blocker?.status !== "located" || blocker.investigator !== "releaser" ||
-		((requiresBinding || blocker.failureAttempt !== undefined) && blocker.failureAttempt !== `${failure.run}/${failure.attempt}`) ||
-		((requiresBinding || blocker.failureWindow !== undefined) && blocker.failureWindow !== `${failure.startedAt}/${failure.endedAt}`) ||
-		!(Date.parse(blocker.updatedAt) > Date.parse(reconciliation.endedAt))) return;
-	const corrected = /^已修正生产 (Plan|Apply) ([1-9]\d*)\/([1-9]\d*) ([0-9a-f]{40})。\s*\S/u.exec(blocker.conclusion ?? "");
-	const stage = failure.beforeApply || queue.baselineConfirmation ? "Plan" : "Apply";
-	if (corrected?.[1] === stage && corrected[2] === String(failure.run) && corrected[3] === String(failure.attempt)) return corrected[4];
-}
-
 export async function readProductionRelease(sourceSha: string, verifyRun: string, mirrorRun?: string, {
 	api = github, artifacts = previewArtifactReader(process.env, process.env.GH_TOKEN, tmpdir()),
-	cwd = process.cwd(), emergency = false, blockers = listBlockers, logs, baselineAuditTarget, baselineAuthorizedSource,
+	cwd = process.cwd(), emergency = false, blockers, logs, baselineAuditTarget, baselineAuthorizedSource,
 }: { api?: typeof github; artifacts?: ReturnType<typeof previewArtifactReader>; cwd?: string; emergency?: boolean;
-	blockers?: typeof listBlockers; logs?: (id: number) => string; baselineAuditTarget?: string; baselineAuthorizedSource?: string } = {}) {
+	blockers?: Parameters<typeof correctedSource>[1]; logs?: (id: number) => string; baselineAuditTarget?: string; baselineAuthorizedSource?: string } = {}) {
 	assert(sha.test(sourceSha), "expected the frozen candidate's full source SHA");
 	assert(baselineAuditTarget === undefined || /^c[0-9a-f]{32}:[a-z0-9-]{2,32}$/u.test(baselineAuditTarget), "invalid baseline audit target");
 	assert(baselineAuthorizedSource === undefined || sha.test(baselineAuthorizedSource), "invalid frozen candidate in the baseline assignment");
@@ -302,7 +286,7 @@ export async function readProductionRelease(sourceSha: string, verifyRun: string
 		}
 		if (snapshot.status !== "idle" && !correction) return stopped();
 		const receipt = observation(verifyRun, snapshot, api, artifacts);
-		// The failure remains visible to the queue and patrol. Only this
+		// The queue still reports the original failure. Only this
 		// reconciled attempt can continue through the remaining release gates.
 		const eligible = correction ? { ...snapshot, status: "idle" } : snapshot;
 		const decision = productionReleaseDecision({ ...input, queue: adoptedQueue(eligible, receipt), receipt, candidate });
@@ -325,6 +309,7 @@ export async function readProductionRelease(sourceSha: string, verifyRun: string
 	const confirmed = inspect(latest, candidate);
 	if (confirmed.action === "investigate" || confirmed.action === "wait") return confirmed;
 	if (!isDeepStrictEqual(latest.settledWrite, current.settledWrite) ||
+		!isDeepStrictEqual(latest.failedDeploys, current.failedDeploys) ||
 		!isDeepStrictEqual(latest.deployed, current.deployed) ||
 		!isDeepStrictEqual(confirmed.baselineConfirmation, decision.baselineConfirmation)) return hold("production-baseline-moved");
 	return confirmed;

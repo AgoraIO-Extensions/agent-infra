@@ -45,7 +45,7 @@ node deploy/ack/review-runners/render.ts \
 - 控制器、监听器、runner 和作业使用 ACK ECI 的独立容器实例。准入拒绝作业直接指定节点，要求 ECI 调度和禁用 ECI
   自动镜像缓存，默认同时拒绝显式缓存 ID。显式专用缓存的条件见下文。实际使用的 ECI 落点须通过网络行为验证。相关集群现状与取舍见 [ADR-0049](../../../docs/adr/0049-run-agent-workloads-where-networkpolicy-is-enforced.md)。
 - 每个临时 runner 接一个任务，scale set 上限为 2，空闲为 0。官方钩子按 `runner-pod` 标签清理该次作业的 Pod 和临时
-  Secret。作业 Pod 到 960 秒停止运行，Quota 限制残留对象数量。runner 或控制器异常失联时，发布 Agent 先核对
+  Secret。作业 Pod 到 960 秒停止运行，Quota 限制残留对象数量。runner 或控制器异常失联时，发布 Worker 先核对
   GitHub 上的在途任务与同标签的 runner，再清除已经结束任务的残留 Pod 和临时 Secret。
 
 ## 专用监听器调度
@@ -77,7 +77,7 @@ MutatingAdmissionPolicy，恢复对应的验证策略。只删除改写绑定时
 
 ## 专用作业的显式镜像缓存
 
-默认关闭。启用前由发布 Agent 核实缓存来源仅服务于评审、公开且固定摘要的镜像内容、完整镜像引用、
+默认关闭。启用前由发布 Worker 核实缓存来源仅服务于评审、公开且固定摘要的镜像内容、完整镜像引用、
 供应商的只读快照和消费者隔离语义，以及是否会被其他机池自动匹配或复用。ImageCache 为集群级资源，
 owner 标签与显式 ID 只能限制本机池选择，不能保证其他池不引用该缓存。尚未证明跨池边界时保持默认关闭，
 不创建或接入共享缓存。控制器、监听器和临时 runner 继续关闭缓存。
@@ -135,7 +135,7 @@ ARC_REVIEW_VERIFY=1 \
   node --test tests/ack-review-runner-inputs.test.mjs
 ```
 
-现场试点由发布和验收 Agent 按主 Issue 安排。注册前先确认新命名空间专用、现有控制器不监听注册命名空间、Kubernetes
+现场试点由发布和验收 Worker 按主 Issue 安排。注册前先确认新命名空间专用、现有控制器不监听注册命名空间、Kubernetes
 支持 `admissionregistration.k8s.io/v1` 的 ValidatingAdmissionPolicy、ACK CNI 能执行这些 NetworkPolicy，并核对
 ECI 运行形态及同节点访问限制、镜像内容与固定钩子版本。先准备命名空间、RBAC、网络和准入，再创建控制器、注册引用
 与 scale set。现场使用允许和拒绝样本核对实际 GitHub 调度、作业容器、Action、私网、节点本机服务与元数据隔离、

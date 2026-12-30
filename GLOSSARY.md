@@ -22,7 +22,7 @@
 
 **Release Candidate** 记录待发布的源码、镜像 digest、目标和门禁回执。**Release Queue** 按目标串行处理环境写入。
 
-**Release Receipt** 记录运行实际写入及回读的版本。**Field Acceptance** 是在已部署版本上验证**现场 AC** 的过程，由 **Daily 验收会话**发起，使用该次业务验收回执签收。
+**Release Receipt** 记录运行实际写入及回读的版本。**Field Acceptance** 是在已部署版本上验证**现场 AC** 的过程，由上线负责人派独立验收 Worker 执行，使用该次业务验收回执签收。
 
 **现场 AC** 是只能在已部署环境、真实账号或外部系统上取证的 `AC-N`。它不是 Issue 的关闭条件，Issue 关闭后再由 Field Acceptance 验证，见 [ADR-0063](docs/adr/0063-field-acceptance-does-not-block-closing.md)。
 
@@ -38,13 +38,10 @@
 
 **接替会话** 是获授权接手原会话工作的会话。认领与交接见[工作流 Spec §5.3](docs/architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)。
 
-**租约** 记录**负责会话**的活动。主会话的每个 hook 事件都续约，2 小时没有续约即为 idle。排进队列的消息不续约，接手条件见 [deliver 第 3 步](.agents/skills/deliver/SKILL.md#3-接手)。
+**Orca Worker** 是由负责聊天派出的子会话。同一任务同一角色沿原派单接续，完成状态只表示本次派单的结果。
+交付依据见[工作流 §2](docs/architecture/SPEC-ai-native-development-workflow.md#2-基本原则)。
 
-**Daily 验收会话** 是旧 [Daily 流程](.agents/skills/deliver/DAILY.md)中定时执行 Field Acceptance 的会话。当前验收分工见[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
-
-**巡检** 是旧流程中检查 PR、**卡点**与部署状态并通知**负责会话**的定时任务。停用范围见[工作流 Spec §6](docs/architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证)。
-
-**卡点** 是让一个或多个 Issue 无法继续推进的单个原因，由一个**等待条件**和等待它的 Issue 组成。不称为 blocker 记录或阻塞项。
+**卡点** 是让一个或多个 Issue 无法继续推进的单个原因，由一个**等待条件**和等待它的 Issue 组成。
 
 **等待条件** 是**卡点**解除时必须成立的一件可核对的事，分六类：某个 PR 合入或不再受阻、某个提交已部署到指定环境、某个 Issue 关闭、另一个卡点解除、**人工事项**完成、某件事自然发生。自然事件可指定复查时间，否则按 24 小时兜底；人工事项以答复、有效期限或明确复查为触发。
 

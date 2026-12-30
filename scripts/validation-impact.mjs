@@ -64,7 +64,13 @@ export function scriptTestClassifier({ read, importers }) {
 	// decides nothing; `reaches` may then be understated, which only keeps
 	// more checks.
 	const inspect = (file, active) => {
-		if (scriptSide(file)) return { pure: read(file) !== null, reaches: true };
+		if (scriptSide(file))
+			return {
+				pure:
+					read(file) !== null &&
+					(!checkScript(file) || knownCheckImports(file, read)),
+				reaches: true,
+			};
 		if (!testModule(file)) return { pure: false, reaches: false };
 		if (inspected.has(file)) return inspected.get(file);
 		if (active.has(file)) return { pure: true, reaches: false };
@@ -116,7 +122,7 @@ export function scriptTestClassifier({ read, importers }) {
 }
 
 // Read only files in this checkout. Match the basename as well as imports:
-// some tests invoke a delivery CLI in a child process or read its source.
+// some tests invoke a CLI in a child process or read its source.
 function checkout() {
 	const references = new Map();
 	const read = (file) => {
@@ -161,24 +167,31 @@ function checkout() {
 	return { read, importers };
 }
 
-const deliveryScript = (file) =>
-	/^scripts\/dev-agents\/[\w-]+\.mjs$/.test(file);
+const checkScript = (file) => /^scripts\/checks\/[\w-]+\.mjs$/.test(file);
 const runnableTest = (file) => /^tests\/[\w.-]+\.test\.mjs$/.test(file);
 
-function knownDeliveryImports(file, read) {
-	const imports = importSpecifiers(read(file));
-	return imports?.every((name) => {
-		const target = loadTarget(file, name);
-		if (target === "builtin") return true;
-		if (!deliveryScript(target) && target !== ".github/scripts/pr-gates.mjs")
-			return false;
-		return read(target) !== null;
-	});
+// A hook may load an ACK or release module through a helper. Follow the
+// entire check graph, including when only the importing test changed.
+function knownCheckImports(file, read, checked = new Set()) {
+	if (checked.has(file)) return true;
+	checked.add(file);
+	const source = read(file);
+	if (source === null) return false;
+	return (
+		importSpecifiers(source)?.every((name) => {
+			const target = loadTarget(file, name);
+			return (
+				target === "builtin" ||
+				(target === ".github/scripts/pr-gates.mjs" && read(target) !== null) ||
+				(checkScript(target) && knownCheckImports(target, read, checked))
+			);
+		}) === true
+	);
 }
 
 // Check each input separately. A test of one script cannot cover an
 // untested second script just because both occur in the same graph.
-function deliveryTests(files, graph) {
+function affectedTests(files, graph) {
 	const { read, importers } = graph;
 	const scriptTest = scriptTestClassifier(graph);
 	const tests = new Set();
@@ -186,8 +199,8 @@ function deliveryTests(files, graph) {
 		const pending = new Set([input]);
 		let covered = false;
 		for (const file of pending) {
-			if (deliveryScript(file)) {
-				if (!knownDeliveryImports(file, read)) return null;
+			if (checkScript(file)) {
+				if (!knownCheckImports(file, read)) return null;
 			} else if (!scriptTest(file)) return null;
 			if (runnableTest(file)) {
 				tests.add(file);
@@ -250,7 +263,6 @@ export function classifyChanges(files, { graph } = {}) {
 			if (!file.startsWith("deploy/runtime/skills/")) continue;
 		}
 		docsOnly = false;
-		if (/^\.codex\/agents\/[\w-]+\.toml$/.test(file)) continue;
 		if (file === "scripts/split-pnpm-deployment.mjs") {
 			impact.source = impact.runtime = impact.workload = true;
 			for (const image of [
@@ -270,12 +282,12 @@ export function classifyChanges(files, { graph } = {}) {
 			impact.source = true;
 			Object.assign(impact, surface[1]);
 			for (const image of surface[2]) images.add(image);
-		} else if (deliveryScript(file) || testModule(file)) scripts.push(file);
+		} else if (checkScript(file) || testModule(file)) scripts.push(file);
 		else return { fullReason: "unregistered path" };
 	}
 	if (scripts.length) {
-		const tests = deliveryTests(scripts, graph ?? checkout());
-		if (!tests) return { fullReason: "uncertain delivery dependencies" };
+		const tests = affectedTests(scripts, graph ?? checkout());
+		if (!tests) return { fullReason: "uncertain script dependencies" };
 		// The existing meta shards already include all top-level .test.mjs files.
 		if (!impact.source) impact.tests = tests;
 	}

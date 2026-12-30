@@ -130,7 +130,7 @@ module.exports = (markdown, _options, callback) => callback(null,
 test("checks new nested guides without traversing excluded folders or symlinks", async (t) => {
   const { root, cli, text } = await fixture(t);
   const files = [
-    ".agents/skills/deliver/references/steps.md",
+    ".agents/skills/release/references/steps.md",
     "CODING_STANDARDS.md",
     "CONTEXT.md",
     "GLOSSARY.md",

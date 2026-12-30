@@ -902,8 +902,7 @@ function protectedTree(t, f, local, lost, checkout) {
 	t.mock.method(child, "execFileSync", (bin, args, options) => {
 		if (
 			bin === process.execPath &&
-			args[0] ===
-				join(import.meta.dirname, "../scripts/dev-agents/p3-release.mjs")
+			args[0] === join(import.meta.dirname, "../deploy/ack/p3-release.mjs")
 		) {
 			const [, mode, action, sha] = args;
 			assert.equal(sha, f.executorSha);
@@ -9421,7 +9420,8 @@ test("6178 same create, two stopped groups and one full measurement through both
 			}
 			assert(!JSON.stringify(deployment).includes(h.files.encoded));
 			assert(!JSON.stringify(deployment).includes("initialInputsSha256"));
-			const work = join(local.dir, "apply");
+			// The receipt requires a physical directory. On macOS TMPDIR can use a symlink.
+			const work = join(fs.realpathSync(local.dir), "apply");
 			fs.mkdirSync(work);
 			let received;
 			const lane = readInputs(

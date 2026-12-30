@@ -1547,7 +1547,7 @@ async function registryProcess() {
 		if (
 			installer &&
 			file === process.execPath &&
-			args[0] === join(process.cwd(), "scripts/dev-agents/p3-release.mjs")
+			args[0] === join(process.cwd(), "deploy/ack/p3-release.mjs")
 		) {
 			assert.deepEqual(args.slice(2), ["acquire", f.executorSha]);
 			const stamp = "8".repeat(64);

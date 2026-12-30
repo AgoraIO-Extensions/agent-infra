@@ -2,34 +2,30 @@
 
 ## 1. 文档目的
 
-本文定义本仓库的本地开发、评审、确定性 CI 和人工合并条件，不改变产品 Platform Worker、
+本文定义本仓库的开发、自动评审、确定性 CI 和合入条件，不改变产品 Platform Worker、
 Agent Runtime 或 Connection 的运行职责。
 
 ## 2. 基本原则
 
 - 所有开发工作按 `Issue -> 实现与验证 -> PR` 执行。创建任务分支、修改文件或提交代码前，
   必须确认内容完整的 primary Issue；不得事后补建 Issue 或用占位 PR 追认实现。
-- 人确认范围与授权，使用本地 Agent 实现和验证。PR 不要求人工事前评审或 Approve，
+- 人确认范围与授权，使用本地 Agent 实现、验证和评审。PR 不要求人工事前评审或 Approve，
   合并仍须满足 required checks、conversation resolution 和分支保护。
 - 维护者可按 [§7.2.1](#721-ci-豁免) 使用 `ci:skip` 明确豁免单个 PR 的 CI；AI 不能自行豁免。
 - GitHub Issues、PR、原生 Actions 结果和分支保护是交付事实来源。
-- 仓库不运行无人值守开发 Agent；Codex Worker、gh-aw Issue-to-PR、自动 repair、授权周期、
-  Blocker Reconciler 和 Workflow Outcome 通知/自动重开 Issue 链路均退役。
+- 仓库执行工程检查。任务分派、容量、等待、接续和通知由 Orca 处理。GitHub 不派发无人值守开发任务。
 - 本地验证、受控 fixture 与真实外部验收分别记录；未执行、失败或跳过不能描述为完成。
 
 关联工作沿用原负责的 Orca 聊天。同一任务同一角色续原 Worker，新分工由负责聊天派子 Worker。
 只有目标确实无关或用户明确要求时才另开顶层聊天。开发、测试、发布、验收隔离上下文和权限。
-PR 由原负责主会话跟进。派工和收尾见 [AGENTS.md](../../AGENTS.md#交付方式)。
-项目范围和决定记在 Issue，手动推进见 [deliver](../../.agents/skills/deliver/SKILL.md)。
+项目范围和决定记在 Issue，PR 由原负责主会话跟进。派工和收尾见 [AGENTS.md](../../AGENTS.md#交付方式)。
 
 ### 2.1 五项交付规则
 
-1. **在途 PR**。交付协调的定时检查只发现空闲和新事件。每个在途 PR 由唯一的负责会话按 GitHub 原生结果接续。
-   核对当前完整 head、对应请求、workflow run ID 和 attempt，同一结果只处理一次。发出请求后第 6 分钟首次复查，
-   之后每 10 分钟复查一次。不多头轮询，不重复请求。合入前仍须按 [§7.3](#73-automated-pr-review)
-   和 [§9](#9-合并) 核实原生证据。
-2. **反复返工**。同类问题连续两轮未通过时，暂停逐条打补丁。先归因，由交付协调组织重看设计、缩小范围或拆分，
-   再集中验证。全部门禁照常执行，不按轮数放行。
+1. **在途 PR**。原负责主会话核对当前完整 head、对应请求、workflow run ID 和 attempt，同一结果只处理一次。
+   Orca 负责等待和接续。合入前按 [§7.3](#73-automated-pr-review) 和 [§9](#9-合并) 核实原生证据。
+2. **反复返工**。同类问题连续两轮未通过时先归因，由项目经理组织重看设计、缩小范围或拆分，再集中验证。
+   全部门禁照常执行，不按轮数放行。
 3. **异常恢复**。只依赖结构化记录和原回执。缺证或冲突时只挂起受影响的部分，写明缺什么、到哪里对账，
    继续其他独立工作。结果未知的操作不重放，不从残缺的 Markdown 推断成功或自动恢复。
 4. **首次送审**。涉及状态、并发、跨日、中断或恢复的改动，首次送审前集中验证正常、并发、跨日、中断、
@@ -116,10 +112,8 @@ GitHub native issue dependencies 是依赖权威，正文 `Blocked by` 作为投
 required、skipped 和 reason；跳过不等于通过。开发、重试和修复由人或其监督的本地 Agent 执行，
 GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 
-本仓库不适用要求后台 implementer/merger subagent、无人值守修复或自动合并的通用开发 skill。
-经用户授权的交付按 [AGENTS.md](../../AGENTS.md#交付方式) 分派，原获授权主会话按
-[§9](#9-合并) 执行原生合入。旧巡检和 Daily 验收定时任务按
-[#6017](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017) 保持停用。交付协调的定时检查不授权接替已有会话。
+经授权的工作按 [AGENTS.md](../../AGENTS.md#交付方式) 分派。旧巡检和 Daily 验收定时任务按
+[#6017](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017) 保持停用。发现新事件不授予接管、部署或合入权限。
 确需交接时先核实授权，再按 [§5.3](#53-issue-认领与交接) 变更认领。
 一次性例外须取得负责人确认，写在对应 Issue 正文的
 「已定 / 不做」，不写进本 Spec；skill 的默认行为不能改变本仓库的 Issue → 实现与验证 → PR 流程。
@@ -272,7 +266,7 @@ CI 或实现验证失败时，负责会话查看原生日志和评论，按 [§2
 同仓库、目标为默认分支的非 Draft PR 由原获授权主会话按 [§7.3](#73-automated-pr-review) 核实当前完整 head 的 PR-Agent 结果并处理讨论。
 等待检查时按 [§2.1](#21-五项交付规则) 接续，不登记 auto-merge。换头后重新核实。开发、测试、发布和验收 Worker 不代为合入。
 
-原获授权主会话在合入前回读 PR 的完整 head、自动评审结果、讨论状态和全部 required checks。
+原获授权主会话在合入前回读主 Issue 的有效认领、PR 的完整 head、自动评审结果、讨论状态和全部 required checks。
 PR 写 `Closes` 且主 Issue 仍有未勾选的现场 AC 时，先给主 Issue 加 `acceptance:pending`。
 条件全部满足后执行 `gh pr merge <PR> --squash --match-head-commit <已核实的完整 head SHA>`。
 GitHub 校验 expected head、required checks 和 required conversation resolution。
@@ -353,13 +347,13 @@ Custom 最终镜像与 init 容器组合由原部署入口生成有界不可变�
 现场 AC（[§5.1](#51-issue-创建与确认)）不是 Issue 的关闭条件，也不阻塞依赖（[§5.4](#54-依赖)）。代码合入且非现场 AC 均有证据时
 关闭 Issue；仍有未验证的现场 AC 时带 `acceptance:pending` 关闭，PR 合入时由原获授权主会话添加（[§9](#9-合并)），手动关闭时由关闭者添加。
 交付物本身是现场操作的 Issue 在操作完成并取证后关闭，不用该标签；它与为下游取证保持开放的验收 Issue（[§5.4](#54-依赖)）统称
-未关闭的现场 Issue，由负责会话派验收 Agent 验证。现场 AC 写在交付该能力的 Issue 中，不新建只做现场验收的 Issue。
+未关闭的现场 Issue，由上线负责人派验收 Worker 验证。现场 AC 写在交付该能力的 Issue 中，不新建只做现场验收的 Issue。
 
 部署成功后由上线负责人按 [AGENTS.md](../../AGENTS.md#交付方式) 派独立验收 Worker。已关闭 Issue 只验带 `acceptance:pending` 的项。
-旧 [Daily 验收](../../.agents/skills/deliver/DAILY.md)的停用范围见 [§6](#6-本地实现与验证)。
+按[验收步骤](../../.agents/skills/acceptance/SKILL.md)逐条取证。
 确认 AC 所需的提交已部署到要求的环境再验证。通过的勾选并附证据。失败的标为「失败，转 #<新 Issue>」，
 新 Issue 链接原 Issue、部署版本和失败证据，安全类失败为 `priority:P0`，原 Issue 不重开，回滚按[失败处理](#8-失败处理)决定。
-环境或前置能力未就绪的下次再验，不算失败。现场 AC 均已通过或转出后移除标签。需要人参与的步骤按 Daily 的[汇总规则](../../.agents/skills/deliver/DAILY.md#验收轮)只提醒新出现的事项，不登记为卡点。
+环境或前置能力未就绪的下次再验，不算失败。现场 AC 均已通过或转出后移除标签。需要人参与时由上线负责人汇总，只提醒新出现且需用户本人操作的事项。
 
 Issue 关闭 7 天后仍带 `acceptance:pending` 的，由 `acceptance-expiry.yml` 每天移除标签并留言，其中未验的现场 AC 不再跟踪；
 属于试点环境的能力由试点环境的现场 AC 覆盖。CI、单元测试、本地 Harness、kind 和 fixture 只用于开发验证，不作现场证据。
@@ -629,7 +623,7 @@ ImageCache。没有选中项时直接进入升级。选中项经核对后复用�
 
 #### 10.3.1 原 SIG Core 隔离安装维护
 
-发布 Agent 可从受保护 `main` 触发原 #4405 安装的具名维护 workflow。该 workflow 复用
+发布 Worker 可从受保护 `main` 触发原 #4405 安装的具名维护 workflow。该 workflow 复用
 集群内执行器和 exact source 验证，使用独立的 OIDC Environment、固定 namespace 和
 独立队列。它核对原安装身份、发布镜像、当前 Helm revision 和挂载配置，在原安装执行
 RuntimeHost digest 单字段修复或既有 Codex 单模板资格验证。修复用具名 Worker 的 UID、
@@ -639,7 +633,7 @@ RuntimeHost digest 单字段修复或既有 Codex 单模板资格验证。修复
 
 #### 10.3.2 外部服务管理验收接收端恢复
 
-发布 Agent 从受保护 `main` 派发具名 `restore-ack-4438-receivers.yml`，目标为原
+发布 Worker 从受保护 `main` 派发具名 `restore-ack-4438-receivers.yml`，目标为原
 `agent-infra-ext4425` 中的两个专用 Adapter。复用 [§10.3](#103-生产部署执行器)
 的 ACK 临时执行器、精确源码校验和 OIDC，使用独立的 `ack-4438-receivers` Environment、
 专用 Kubernetes 身份和单一写队列。`main` 的已评审代码和具名声明是候选的唯一来源。
@@ -647,7 +641,7 @@ RuntimeHost digest 单字段修复或既有 Codex 单模板资格验证。修复
 不会取得部署仓库、产品账号或其他环境的凭据。工作流策略限制这个 Environment
 和执行器标签的使用位置。
 
-发布 Agent 是恢复与清理的操作 owner。原集群安装者沿现有 runner 安装路径装配专用
+发布 Worker 是恢复与清理的操作 owner。原集群安装者沿现有 runner 安装路径装配专用
 Environment、准入、RBAC 和集群内专用材料。保护边界由受保护分支、经 API 核对的
 OIDC 主体、有效授权和拒绝式准入共同提供。旧 `production` OIDC 仍有直接集群管理员
 授权时，本入口保持停用。启用前由原生产权限负责人或集群安装者收窄旧身份在此验收范围
@@ -673,7 +667,7 @@ TLS 和签发或轮换临时 Secret 的实际缺位。已计入使用量的对�
 核对 `immutable: true`、类型和同一 UID。写入回执固定创建 UID、资源版本及
 原 namespace UID，并关联制品来源和同步回执摘要。
 同名对象缺原生创建证据、归属不符或发生替换时停止。后续清理只在原安装者核对使用状态
-与归属后，按创建 UID 作删除前置条件。发布 Agent 只接收脱敏回执。
+与归属后，按创建 UID 作删除前置条件。发布 Worker 只接收脱敏回执。
 恢复执行器仅核对具名材料绑定与安装回执。恢复身份的 RBAC 禁止读取和写入该 Secret。
 
 **授权与准入。** Secret 的 `GET`、`LIST` 和 `WATCH` 由授权层限制，这三类请求绕过
@@ -714,7 +708,7 @@ Secret 读权核对只调用授权审查 API，结果随正式生产 Plan 回执
 读回。执行器按原创建 UID 清理恢复对象，再读回原共享路由。执行器没有 namespace、
 配额、PVC 或数据库写权限。
 
-**同放置冷启动。** 发布 Agent 在正式恢复前组织验收。原集群安装者在原单一写入窗口，
+**同放置冷启动。** 发布 Worker 在正式恢复前组织验收。原集群安装者在原单一写入窗口，
 用既有安装身份逐个创建、读取和按 UID 清理工程 Spec 的固定合成 Pod。准入须同时核对
 原安装者身份、原 namespace UID、固定 Pod 名、精确声明、同一已同步镜像及唯一拉取引用。
 每轮仅从受审源生成的原四个候选 ECI 放置中选择一个，逐个回读实际节点并覆盖四处。
@@ -822,7 +816,7 @@ Apply 不重做执行器在 Plan 完成的第 3、5–7 项，按顺序执行：
 
 `deploy` 的续做另有「部署后发布续做」的规则，与本节不同之处以它为准。
 
-依 [§10.2](#102-现场-ac-签收与版本回归)使用 #5758 的一次性确认时，发布 Agent 沿用原派单和受保护工作流。
+依 [§10.2](#102-现场-ac-签收与版本回归)使用 #5758 的一次性确认时，发布 Worker 沿用原派单和受保护工作流。
 前后独立 Verify 都须绑定同一实际安装、采用与健康基线，第二次 Verify 在指定 Plan 工件固定后进行。
 同一原生 attempt 的 Candidate 与 `production-approval` 继续按原依赖和权限核对。Apply 写前重新核对指定 Plan、
 批准、来源与镜像、两次 Verify、工程 Spec §10.4.4 要求的旧请求证据、现场及队列。在首次部署副作用前完成一次消费，包括早于预检测量准备中
@@ -900,7 +894,7 @@ crane、gh 从官方 API 的固定 release asset 下载，并按固定 SHA-256 �
 选中位置失败时按原规则停止在该来源。自动同步和槽位写手沿用配置顺序。各模式沿用同一套 producer、
 attempt、制品和摘要校验、身份、来源读取预算与目标写入规则。日志和回执的 `sourceMode` 记录所选配置位置，
 各行的 `source` 按本次来源列表中的顺序计数，单项读取时为 1。
-只读核查使用独立回执，发布恢复以对应同步作业的正式镜像回执和目标回读为准。发布 Agent 依据当次读取证据和原停止规则
+只读核查使用独立回执，发布恢复以对应同步作业的正式镜像回执和目标回读为准。发布 Worker 依据当次读取证据和原停止规则
 判断能否继续原发布链。操作步骤见[标准镜像同步](../../deploy/release/docs/image-mirror.md#核查来源读取)。
 
 受保护 main 的手动 `references` 补同步只在单个完整官方标准运行时摘要引用下接受成对输入
