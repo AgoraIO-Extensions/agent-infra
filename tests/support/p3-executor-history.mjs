@@ -161,6 +161,9 @@ function createHistory(dir, f, archive) {
 	let stoppedTree;
 	let install;
 	let installTree;
+	let lastExecution;
+	let lastTree;
+	let lastReview;
 	const objects = [];
 	let previousExecution;
 	let previousExecutionTree;
@@ -303,7 +306,7 @@ function createHistory(dir, f, archive) {
 			"-m",
 			"stopped review",
 		);
-		for (const file of f.submission.successorFiles)
+		for (const file of f.submission.conditionalFiles)
 			fs.writeFileSync(join(source, file), "conditional " + file);
 		stoppedExecution = commit("conditional execution");
 		stoppedTree = git(source, "rev-parse", "HEAD^{tree}");
@@ -322,6 +325,19 @@ function createHistory(dir, f, archive) {
 		}
 		install = commit("pilot installation");
 		installTree = git(source, "rev-parse", "HEAD^{tree}");
+		for (const file of f.submission.conditionalFiles)
+			fs.writeFileSync(join(source, file), "last execution " + file);
+		lastExecution = commit("last execution");
+		lastTree = git(source, "rev-parse", "HEAD^{tree}");
+		lastReview = git(
+			source,
+			"commit-tree",
+			lastTree,
+			"-p",
+			install,
+			"-m",
+			"last review",
+		);
 		for (const [before, after, expected] of [
 			[
 				predecessor,
@@ -335,13 +351,22 @@ function createHistory(dir, f, archive) {
 			[
 				previousExecution,
 				stoppedExecution,
-				f.submission.successorFiles.map((file) => [
+				f.submission.conditionalFiles.map((file) => [
 					file,
 					f.submission.fBlobs.get(file),
 					f.submission.gBlobs.get(file),
 				]),
 			],
 			[stoppedExecution, install, f.submission.installRows],
+			[
+				install,
+				lastExecution,
+				f.submission.conditionalFiles.map((file) => [
+					file,
+					f.submission.gBlobs.get(file),
+					f.submission.lastBlobs.get(file),
+				]),
+			],
 		]) {
 			const rows = git(
 				source,
@@ -386,7 +411,7 @@ function createHistory(dir, f, archive) {
 		"commit-tree",
 		tree,
 		"-p",
-		install ?? base,
+		lastExecution ?? base,
 		"-m",
 		"reviewed",
 	);
@@ -456,6 +481,9 @@ function createHistory(dir, f, archive) {
 		objects,
 		install,
 		installTree,
+		lastExecution,
+		lastTree,
+		lastReview,
 		stoppedExecution,
 		stoppedTree,
 		stoppedReview,
@@ -597,6 +625,9 @@ export function historyFixture(
 							[f.submission.predecessorTree, ids.predecessorTree],
 							[f.submission.priorReview, ids.priorReview],
 							...ids.objects,
+							[f.submission.lastExecution, ids.lastExecution],
+							[f.submission.lastTree, ids.lastTree],
+							[f.submission.lastReview, ids.lastReview],
 							[f.submission.install, ids.install],
 							[f.submission.installTree, ids.installTree],
 							[f.submission.stoppedExecution, ids.stoppedExecution],

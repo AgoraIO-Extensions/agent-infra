@@ -3906,6 +3906,7 @@ test("first delivery: original receipt determines the run even across a later wi
 		[measurementFile, false],
 		[".github/p3-first-submit-6045.json", false],
 		[".github/p3-first-submit-6045.json", "F"],
+		[".github/p3-first-submit-6045.json", "K"],
 		[".github/p3-first-submit-6045.json", "current execution"],
 	]) {
 		await t.test(
@@ -3930,11 +3931,13 @@ test("first delivery: original receipt determines the run even across a later wi
 								...(removed === path ? [{ sha: blob }] : []),
 								{
 									sha:
-										wrongOrigin === "F"
-											? review.submission.previousExecution
-											: wrongOrigin
-												? review.executorSha
-												: review.submission.predecessor,
+										wrongOrigin === "K"
+											? review.submission.lastExecution
+											: wrongOrigin === "F"
+												? review.submission.previousExecution
+												: wrongOrigin
+													? review.executorSha
+													: review.submission.predecessor,
 								},
 							],
 						],
@@ -3980,6 +3983,38 @@ test("first delivery: original receipt determines the run even across a later wi
 			},
 		);
 	}
+});
+
+test("first delivery: a different event SHA cannot transfer the recorded run or authorize another POST", async (t) => {
+	const f = await stoppedInstall(t);
+	const { state, review } = f;
+	assert.equal(await f.reserve(), null);
+	f.noNew();
+	state.onSubmit = () => {
+		for (const row of [state.current, state.first])
+			row.head_sha = review.submission.lastExecution;
+	};
+	const result = await f.submit();
+	assert.equal(result.id, state.id);
+	assert.equal(
+		readFileSync(join(f.dir, "deploy.run"), "utf8"),
+		state.id + "\n",
+	);
+	const report = await f.reconcile(state.id);
+	assert.equal(report.id, state.id);
+	assert.equal(report.original, "unknown");
+	assert.equal(report.current, "unknown");
+	assert.equal(report.terminal, false);
+	assert(
+		state.requests.some(({ args }) =>
+			args.at(-1).endsWith("/actions/runs/" + state.id + "/attempts/1"),
+		),
+	);
+	await assert.rejects(f.reconcile(state.id + 1));
+	await assert.rejects(f.submit());
+	assert.equal(state.posts.length, 1);
+	assert(state.posts[0].includes("ref=main"));
+	f.untouched();
 });
 
 test("first delivery: a failed record or a lost answer permits reconciliation only", async (t) => {
@@ -8763,9 +8798,11 @@ test("first delivery: installed Apply rejects a substituted E, F or execution be
 	for (const fault of [
 		"wrong parent",
 		"two parents",
-		"wrong H parent",
+		"wrong K parent",
+		"wrong K object",
+		"wrong J parent",
 		"wrong G parent",
-		"wrong H object",
+		"wrong J object",
 		"wrong G object",
 		"wrong F parent",
 		"two F parents",
@@ -8828,7 +8865,8 @@ test("first delivery: installed Apply rejects a substituted E, F or execution be
 			const current = f.reviewed.executorSha;
 			const target = {
 				"wrong E object": predecessor,
-				"wrong H object": install,
+				"wrong K object": f.review.submission.lastExecution,
+				"wrong J object": install,
 				"wrong G object": stoppedExecution,
 				"wrong F object": previousExecution,
 				"wrong execution object": executor,
@@ -8844,7 +8882,12 @@ test("first delivery: installed Apply rejects a substituted E, F or execution be
 					if (fault === "two parents")
 						changed = previousExecution + "\n" + predecessor + "\n";
 				}
-				if (args.at(-1) === install + "^@" && fault === "wrong H parent")
+				if (
+					args.at(-1) === f.review.submission.lastExecution + "^@" &&
+					fault === "wrong K parent"
+				)
+					changed = stoppedExecution + "\n";
+				if (args.at(-1) === install + "^@" && fault === "wrong J parent")
 					changed = previousExecution + "\n";
 				if (
 					args.at(-1) === stoppedExecution + "^@" &&
@@ -8957,6 +9000,9 @@ test("first delivery: installed Apply verifies the v2 handover before preserving
 	for (const ref of [
 		f.review.submission.predecessor,
 		f.review.submission.previousExecution,
+		f.review.submission.stoppedExecution,
+		f.review.submission.install,
+		f.review.submission.lastExecution,
 		f.review.executorSha,
 		f.reviewed.executorSha,
 	])

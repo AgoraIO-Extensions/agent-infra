@@ -560,6 +560,35 @@ const stoppedTree = "1c6cadbc1806f3225d26723d2ab53bb124927e6f";
 const stoppedReview = "10f20c32b357034064366d28a70f51b625b1ef96";
 const install = "6acee08211dd2dc4af01d903a4d56f1f2b4e855a";
 const installTree = "ed86ed7b41484f0814e4c18f5079a633a36da4aa";
+const lastExecution = "9832b063917b3580d53fce986fddbd17e02dd683";
+const lastTree = "c972666ac2a8fcd0cc40470f639c8d7a4e894328";
+const lastReview = "ea1a6eadd8ef000cfefc31a911f046f9135ce3d1";
+const lastBlobs = new Map([
+	[
+		"deploy/ack/preview-p3-post-install.ts",
+		"00743c0bdf3522d1765bfbf03bada8ec93279e17",
+	],
+	[
+		"deploy/ack/preview-p3-scope.ts",
+		"365a4e5905088b74e8ba32f8649d690730062add",
+	],
+	[
+		"tests/dev-agents-p3-release.test.mjs",
+		"537f4943ed85a5e0f452c0ad8a7c74e785c55623",
+	],
+	[
+		"tests/preview-p3-scope.test.mjs",
+		"02b0e76930240262f1eee7d31f47a6bbd4a9a8ea",
+	],
+	[
+		"tests/support/p3-executor-history.mjs",
+		"0ab8fe9374aa95edb3bd618aa9a463c35913300d",
+	],
+	[
+		"tests/support/p3-reviewed-scope.mjs",
+		"061f5e6a94e827d08eb4303c31b3a2385c599fe5",
+	],
+]);
 const gBlobs = new Map([
 	[
 		"deploy/ack/preview-p3-post-install.ts",
@@ -668,10 +697,13 @@ const previousFiles = [
 	"tests/support/p3-executor-history.mjs",
 	"tests/support/p3-reviewed-scope.mjs",
 ];
-const successorFiles = previousFiles.filter(
+const conditionalFiles = previousFiles.filter(
 	(file) =>
 		file !== "deploy/ack/preview-configuration-package.ts" &&
 		file !== "deploy/ack/preview-initial-network.ts",
+);
+const successorFiles = conditionalFiles.filter(
+	(file) => file !== "deploy/ack/preview-p3-post-install.ts",
 );
 const validatorTree = "a734eda16d9489914a57a94720492e44ecd5c607";
 const pilot = "b212f7727e380cb641adfc0837f54c4ff7bd6fd3";
@@ -957,17 +989,45 @@ const oldFiles = new Map([
 	],
 ]);
 
-// Compare the untouched source with all four isolated generations before
+// Compare the untouched source with all five isolated generations before
 // substituting any keys, including in the independent receipt process.
 function checkIsolatedKeys(source, fixtures) {
 	const roles = ["spki", "networkSpki", "releaseSpki"];
 	const all = new Set();
-	for (const name of [
+	const fingerprints = [
+		[
+			"9e1d836232e35df50fbc335f4fe5c29b3386f4f91e3dbbe3982fbef4d7915cf6",
+			"63863a0196f2ba3580d9b7d4763d92f2b88dcee7d18aeacea61603e7aa0ea892",
+			"51576bb868e8245e87e6df03647c5f65cfa821cf5c945e00ce51d16695f2b8a6",
+		],
+		[
+			"eda47da2db33ca0d758427c799955e89e20ddd76118a03141a401f0d4014fb1c",
+			"cb73162f2464dc0b063443e3d8bafd80f2ce96346cbb946378a4c59d55f96a93",
+			"8be6d3028a85a47bf8aadbd292081cfd3167de7f1fa337953f86c9cd65180b63",
+		],
+		[
+			"a80c08aa42aa88e4f86e5757f0affd93c856f1557c4dda414f684bcdd2c26a17",
+			"e67164f3b212b3324f2a18dc5fc4b959fbf46b62eef53d611517fa903ee7e8c5",
+			"72a02419b9dcc42fe22a01885a87b06f1b2b8d9175476db73709014a7f8b3537",
+		],
+		[
+			"c66832a8a63c068a067f4bc5e6bfff1d5dac0eba40c5ed61755450e807ea3c14",
+			"92f150da3f9e0f37a2ae8b9dd8a2e32114768a680ea1fe8de664330c5c18a571",
+			"9017ebfbce3ee98418cd04913f88ef88550ebb6c5911671c7a43585a8d046d45",
+		],
+		[
+			"f4f254a3b4dd3081cea17f7fa7609ad8f373893764d677530dc046032c864055",
+			"a6cebe78da9fce54d29c7575cbd9dffd55bde6b9ecefa9b8383a578bbec9e251",
+			"f53d4b8ab8a9618f6930ed6a60be0fdb4d5e9060da7254b9cd99ef605b44426a",
+		],
+	];
+	for (const [index, name] of [
 		"retiredAuthority",
 		"previousAuthority",
 		"stoppedAuthority",
+		"lastAuthority",
 		"ratified",
-	]) {
+	].entries()) {
 		const lines = source
 			.split("\n")
 			.filter((line) => line.startsWith("const " + name + " = Object.freeze("));
@@ -979,16 +1039,24 @@ function checkIsolatedKeys(source, fixtures) {
 		const pins = Object.fromEntries(
 			entries.map(([, role, pin]) => [role, pin]),
 		);
+		assert.deepEqual(
+			roles.map((role) =>
+				createHash("sha256")
+					.update(Buffer.from(pins[role], "base64"))
+					.digest("hex"),
+			),
+			fingerprints[index],
+		);
 		for (const role of roles) all.add(pins[role]);
 	}
-	assert.equal(all.size, 12);
+	assert.equal(all.size, 15);
 	for (const fixture of fixtures) {
 		for (const role of roles) {
 			assert(!all.has(fixture[role]));
 			all.add(fixture[role]);
 		}
 	}
-	assert.equal(all.size, 24);
+	assert.equal(all.size, 30);
 	for (const pin of all) {
 		const key = Buffer.from(pin, "base64");
 		assert.equal(key.length, 44);
@@ -1009,10 +1077,10 @@ export async function isolatedSubmission(
 	if (change || alter || alterHistory) url.search = "?case=" + randomUUID();
 	const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 	const allocation = {
-		purpose: "6045-p3-first-submit-remaining-v4",
+		purpose: "6045-p3-first-submit-remaining-v5",
 		repository: repo,
-		issue: 6197,
-		predecessorSha: install,
+		issue: 6199,
+		predecessorSha: lastExecution,
 		measurement: measuredMerge,
 		reservedAt,
 		evidence: 8167967873,
@@ -1073,6 +1141,28 @@ export async function isolatedSubmission(
 		expiresAt: stopped.expiresAt,
 		stopNewAt: stopped.stopNewAt,
 	};
+	const fourthKey = generateKeyPairSync("ed25519");
+	const fourthBody = JSON.stringify({
+		...third,
+		purpose: "6045-p3-first-submit-remaining-v4",
+		issue: 6197,
+		predecessorSha: install,
+		issuedAt: times.execution + 240000,
+		validFrom: times.execution + 240000,
+		...times.fourth,
+	});
+	const fourth = {
+		base: install,
+		spki: publicPin(fourthKey),
+		networkSpki: publicPin(generateKeyPairSync("ed25519")),
+		releaseSpki: publicPin(generateKeyPairSync("ed25519")),
+		body: fourthBody,
+		signature: sign(
+			null,
+			Buffer.from(fourthBody),
+			fourthKey.privateKey,
+		).toString("base64"),
+	};
 	const thirdBody = JSON.stringify(third);
 	const history = {
 		base: previousExecution,
@@ -1114,7 +1204,7 @@ export async function isolatedSubmission(
 	change?.(allocation);
 	const body = JSON.stringify(allocation);
 	const pinned = {
-		base: install,
+		base: lastExecution,
 		networkSpki: childNetwork ?? networkTestPin(),
 		releaseSpki: childPin ?? receiptPublicPin(),
 		spki: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
@@ -1127,16 +1217,36 @@ export async function isolatedSubmission(
 			const result = next(id, ctx);
 			if (id !== url.href) return result;
 			const original = Buffer.from(result.source).toString();
-			checkIsolatedKeys(original, [retired, former, history, pinned]);
+			checkIsolatedKeys(original, [retired, former, history, fourth, pinned]);
 			// Fault cases deliberately mutate isolated inputs only.
-			alter?.(pinned, retired, former, history);
-			const src = original
-				.replace(
-					/^const stoppedAuthority = Object\.freeze\(\{.*\}\);$/m,
-					"const stoppedAuthority = Object.freeze(" +
-						JSON.stringify(history) +
-						");",
-				)
+			alter?.(pinned, retired, former, history, fourth);
+			const replacements = {
+				retiredAuthority: retired,
+				previousAuthority: former,
+				stoppedAuthority: history,
+				lastAuthority: fourth,
+				ratified: pinned,
+			};
+			let source = original;
+			for (const [name, fixture] of Object.entries(replacements)) {
+				const prefix = "const " + name + " = Object.freeze(";
+				const rows = source
+					.split("\n")
+					.filter((line) => line.startsWith(prefix));
+				assert.equal(rows.length, 1);
+				const encoded = JSON.stringify(fixture);
+				source = source.replace(rows[0], () => prefix + encoded + ");");
+				const injected = source
+					.split("\n")
+					.find((line) => line.startsWith(prefix));
+				assert.deepEqual(
+					JSON.parse(injected.slice(prefix.length, -2)),
+					fixture,
+				);
+			}
+			source = source
+				.replace('Date.parse("2026-12-29T16:07:07Z")', String(times.addition))
+				.replace('Date.parse("2026-12-29T18:27:36Z")', String(times.execution))
 				.replace(
 					'Date.parse("2026-12-30T01:30:28Z")',
 					String(times.execution + 120000),
@@ -1146,29 +1256,15 @@ export async function isolatedSubmission(
 					String(times.execution + 180000),
 				)
 				.replace(
-					/^const retiredAuthority = Object\.freeze\(\{.*\}\);$/m,
-					"const retiredAuthority = Object.freeze(" +
-						JSON.stringify(retired) +
-						");",
-				)
-				.replace(
-					/^const previousAuthority = Object\.freeze\(\{.*\}\);$/m,
-					"const previousAuthority = Object.freeze(" +
-						JSON.stringify(former) +
-						");",
-				)
-				.replace('Date.parse("2026-12-29T16:07:07Z")', String(times.addition))
-				.replace('Date.parse("2026-12-29T18:27:36Z")', String(times.execution));
-			const target = /^const ratified = Object\.freeze\(\{.*\}\);$/gm;
-			assert.equal(src.match(target)?.length, 1);
+					'Date.parse("2026-12-30T04:49:11Z")',
+					String(
+						times.fourth
+							? Date.parse("2026-12-30T04:49:11Z")
+							: times.execution + 300000,
+					),
+				);
 			loaded = true;
-			return {
-				...result,
-				source: src.replace(
-					target,
-					"const ratified = Object.freeze(" + JSON.stringify(pinned) + ");",
-				),
-			};
+			return { ...result, source };
 		},
 	});
 	try {
@@ -1452,7 +1548,15 @@ export function sealedTestInput(f, scope, overrides = {}) {
 	);
 	const length = Buffer.alloc(4);
 	length.writeUInt32BE(header.length);
-	const bytes = overrides.bytes ?? Buffer.from('{"fixture":"binary-完整"}\n');
+	const bytes =
+		overrides.bytes ??
+		Buffer.from(
+			JSON.stringify({
+				fixture: "binary-完整",
+				observedAt: iso(f.now - 120000),
+				expiresAt: iso(f.now - 120000 + 21 * 3600000),
+			}) + "\n",
+		);
 	const payload = Buffer.concat([length, header, bytes]);
 	const signature = sign(
 		null,
@@ -1631,7 +1735,7 @@ export function networkReceipt(
 		prepared: { run: 51381248649, attempt: 1 },
 		round: 1,
 		observedAt: f.now - 120_000,
-		expiresAt: f.now - 120_000 + 86_400_000,
+		expiresAt: f.now - 120_000 + 21 * 3600000,
 		checkedAt: f.now - 10_000,
 		until: scope.applyDeadline,
 		sameInstallation: true,
@@ -1727,10 +1831,10 @@ export function firstSubmissionFixture(options = {}) {
 		"commits/" + measuredMerge + "/pulls?per_page=2",
 	)[0];
 	const number = options.number ?? fixturePr;
-	pull.base.sha = install;
+	pull.base.sha = lastExecution;
 	pull.number = number;
-	pull.body = "# Pull Request\n\nCloses #6197\n";
-	pull.head.ref = "LichKing-2234/dev-6197";
+	pull.body = "# Pull Request\n\nCloses #6199\n";
+	pull.head.ref = "LichKing-2234/dev-6199";
 	pull.url = "https://api.github.com/repos/" + repo + "/pulls/" + number;
 	pull.html_url = "https://github.com/" + repo + "/pull/" + number;
 	pull.head.sha = reviewedHead;
@@ -1790,7 +1894,7 @@ export function firstSubmissionFixture(options = {}) {
 	for (const sha of [executorSha, reviewedHead]) {
 		responses.set("commits/" + sha, {
 			sha,
-			parents: [{ sha: install }],
+			parents: [{ sha: lastExecution }],
 			commit: { tree: { sha: tree } },
 			files: structuredClone(files),
 		});
@@ -1821,6 +1925,11 @@ export function firstSubmissionFixture(options = {}) {
 			priorReview,
 			install,
 			installTree,
+			lastExecution,
+			lastTree,
+			lastReview,
+			lastBlobs,
+			conditionalFiles,
 			stoppedExecution,
 			stoppedTree,
 			stoppedReview,
