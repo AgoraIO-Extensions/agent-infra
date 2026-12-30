@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {
+import fs, {
 	linkSync,
 	mkdirSync,
 	mkdtempSync,
@@ -10,6 +10,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
@@ -47,8 +48,10 @@ import {
 	barred,
 	change as initialChange,
 	management,
+	mountReview,
 	oldBoundary,
 	originFor,
+	publishCurrent,
 } from "./support/pilot-cutover-fixture.mjs";
 
 const { installInitial } = await import(
@@ -212,15 +215,16 @@ test("two independent measurements start with the reserved inventory, no applica
 	assert.equal(state.attempts, 0);
 });
 
-function setup(t, legacy = false, source = undefined) {
+function setup(t, legacy = false, source = undefined, scenario = {}) {
 	const f = fixture(t);
 	const { control, state, objects, journal } = f;
 	if (source) {
 		control.installation = source.binding.installationId;
 		control.namespaceUid = source.plan.namespaceUid;
 		control.subjects.writer = source.plan.installer;
-		f.boundary = oldBoundary(control);
 	}
+	if (source || Object.keys(scenario).length)
+		f.boundary = oldBoundary(control, "prod", scenario);
 	const { boundary } = f;
 	const directory = process.env.HOME;
 	control.subjects.observer =
@@ -268,6 +272,7 @@ function setup(t, legacy = false, source = undefined) {
 		mount("initial.json", plan);
 	};
 	files();
+	if (boundary.original) mountReview(boundary, plan);
 	mount("control.json", {});
 	const api = { json: (path) => boundary.api(path) };
 	const items = new Map();
@@ -1160,9 +1165,777 @@ function observe(f, intercept) {
 	};
 }
 
-for (const path of ["original", "strict", "hypothetical double read"]) {
-	test(`initial handover: ${path}`, (t) => {
-		const f = setup(t);
+// The reviewed path enters the same pool, offline proposal, management and
+// handover functions. Count the transport separately from dry runs and intents.
+function cutoverFixture(t, scenario = { reviewed: true }, withHistory = false) {
+	const f = setup(t, withHistory, undefined, scenario);
+	const reads = [];
+	let awaiting;
+	let positive = 0;
+	let negative = 0;
+	observe(f, (cmd, kind, key, body) => {
+		if (cmd === "create" && kind === "--dry-run=server") {
+			if (
+				body.metadata.annotations?.["agent-infra.agora.io/pilot-initial"] ===
+				"invalid"
+			)
+				negative++;
+			else positive++;
+		}
+		if (cmd === "create" && kind === "-f") awaiting = slot(body);
+		if (
+			cmd === "get" &&
+			awaiting === kind + "." + key &&
+			readdirSync(f.plan.directory).includes("initial-" + awaiting + ".created")
+		) {
+			reads.push(awaiting);
+			awaiting = undefined;
+		}
+	});
+	const intents = () =>
+		readdirSync(f.plan.directory).filter((name) => name.endsWith(".intent"))
+			.length;
+	function count(phase, expected = [0, 0, 0, 0]) {
+		const sent = f.attempts.length;
+		const result = [
+			intents(),
+			sent,
+			reads.length,
+			sent - new Set(f.attempts).size,
+		];
+		assert.deepEqual(result, expected);
+		assert.equal(f.state.attempts, 0);
+		t.diagnostic(
+			JSON.stringify({
+				phase,
+				positive,
+				negative,
+				intents: result[0],
+				sent,
+				readback: result[2],
+				resent: result[3],
+			}),
+		);
+		return { positive, negative, reads };
+	}
+	function pool() {
+		f.state.role = "installer";
+		return installInitial("pool", undefined, f.api);
+	}
+	return { ...f, intents, count, pool };
+}
+
+for (const [label, scenario, withHistory] of [
+	["exact three without ephemeral UIDs", { reviewed: true }, false],
+	["exact three with preserved history", { reviewed: true }, true],
+	[
+		"earlier ordinary job, separate authority",
+		{ reviewed: true, fourth: "before" },
+		false,
+	],
+	[
+		"later ordinary job, original pool coverage",
+		{ reviewed: true, fourth: "after", wholePool: true },
+		false,
+	],
+	["ordinary three", {}, false],
+	["ordinary four", { fourth: "after" }, false],
+]) {
+	test("cutover NEXT: " + label, (t) => {
+		const f = cutoverFixture(t, scenario, withHistory);
+		const before = structuredClone(f.boundary.scope);
+		const all = f.start({ repeatPrepare: false });
+		assert.equal(
+			installInitial("inspect"),
+			"PILOT_INITIAL_NOT_INSTALLED_NEXT " + slot(all[0]),
+		);
+		assert.deepEqual(
+			read(join(f.plan.directory, "independent", "initial-cleanup.json")),
+			before,
+		);
+		const history = JSON.parse(Buffer.from(all[2].data.record, "base64"));
+		assert.deepEqual(history.events, withHistory ? f.journal.events : []);
+		assert.deepEqual(history, f.history);
+		if (scenario.reviewed) {
+			const selected = before.attempts.filter((row) => row.access.failure);
+			assert.equal(selected.length, 3);
+			for (const r of selected) {
+				assert.equal(r.conclusion, "failure");
+				assert(!Object.hasOwn(r.access, "cleanupSha256"));
+				assert.equal(r.access.failure.cleanup, "unknown");
+				assert.equal(r.access.failure.withdrawal, "unknown");
+			}
+			assert.equal(
+				Object.hasOwn(f.boundary.proof, "authorityClosedAt"),
+				!!scenario.fourth,
+			);
+		}
+		f.count("NEXT");
+	});
+}
+
+// Mutate before originFor() so the plan, origin, history and current proof
+// are all resealed. A stale outer digest must not explain these rejections.
+function rejectPool(group, label, scenario, edit, withHistory = false) {
+	test("cutover " + group + ": " + label, (t) => {
+		const f = cutoverFixture(t, { reviewed: true, ...scenario }, withHistory);
+		const { scope, proof } = f.boundary;
+		if (edit) edit(f);
+		assert.equal(f.plan.cleanupSha256, digest(scope));
+		assert.equal(f.history.origin.cutoverSha256, digest(scope));
+		assert.equal(f.plan.historySha256, digest(f.history));
+		assert.equal(proof.scopeSha256, digest(scope));
+		assert.throws(
+			f.pool,
+			(e) =>
+				(e.code === "ERR_ASSERTION" ||
+					e.message === "PILOT_AUTHORITY_UNAVAILABLE") &&
+				/pilot-(?:cutover|current|initial|authority|origin|custody)\.ts:/.test(
+					e.stack,
+				),
+		);
+		assert(!readdirSync(f.plan.directory).includes("pilot-initial.json"));
+		f.count(group);
+	});
+}
+
+for (const i of [0, 1, 2]) {
+	for (const key of ["run", "attempt", "job", "runnerId"]) {
+		rejectPool("row", i + " wrong " + key, {
+			alter: ({ scope }) => {
+				scope.attempts[i][key]++;
+			},
+		});
+	}
+	for (const [label, alter] of [
+		["omitted", ({ scope }) => scope.attempts.splice(i, 1)],
+		[
+			"duplicate",
+			({ scope }) =>
+				scope.attempts.splice(i, 0, structuredClone(scope.attempts[i])),
+		],
+		[
+			"no assignment",
+			({ original }) => {
+				original.intervals[i].assignments = [];
+			},
+		],
+		[
+			"wrong owner",
+			({ original }) => {
+				original.intervals[i].ownerUid = "rebuilt";
+			},
+		],
+	])
+		rejectPool("row", i + " " + label, { alter });
+}
+
+for (const key of [
+	"installation",
+	"clusterUid",
+	"namespaceUid",
+	"businessUid",
+	"runnerUid",
+	"pool",
+	"poolUid",
+	"repository",
+	"workflowId",
+]) {
+	rejectPool("set", "wrong original " + key, {
+		alter: ({ original }) => {
+			original.target[key] = key === "workflowId" ? 99 : "elsewhere";
+		},
+	});
+}
+rejectPool("set", "6582/6583 exchanged even in both identities", {
+	alter: ({ scope, native, original }) => {
+		for (const rows of [scope.attempts, native, original.registrations]) {
+			[rows[0].runnerId, rows[1].runnerId] = [
+				rows[1].runnerId,
+				rows[0].runnerId,
+			];
+		}
+	},
+});
+rejectPool("set", "fourth claims the exception", {
+	fourth: "after",
+	alter: ({ scope }) => {
+		scope.attempts[3].access = structuredClone(scope.attempts[0].access);
+	},
+});
+rejectPool("set", "different decision", {
+	alter: ({ scope, original }) => {
+		scope.review.decision = original.decision = 1;
+	},
+});
+
+rejectPool("evidence", "fourth without cleanup", {
+	fourth: "before",
+	alter: ({ scope }) => {
+		delete scope.attempts[0].access.cleanupSha256;
+	},
+});
+rejectPool("evidence", "fourth without closure", { fourth: "after" }, (f) => {
+	delete f.boundary.proof.authorityClosedAt;
+	publishCurrent(f.boundary.proof);
+});
+rejectPool("evidence", "bad old record cannot fall back", {
+	reviewed: false,
+	alter: ({ scope }) => {
+		delete scope.attempts[0].access.cleanupSha256;
+	},
+});
+rejectPool("evidence", "mixed cleanup and exception", {
+	alter: ({ scope }) => {
+		scope.attempts[2].access.cleanupSha256 = digest("other");
+	},
+});
+rejectPool("evidence", "wrong native step", {}, (f) => {
+	const json = f.api.json;
+	f.api.json = (path) => {
+		const response = json(path);
+		if (response.jobs) response.jobs[0].steps[0].number++;
+		return response;
+	};
+});
+rejectPool("evidence", "timeout is not a different job conclusion", {
+	alter: ({ scope, native }) => {
+		scope.attempts[2].conclusion = native[2].conclusion = "timed_out";
+	},
+});
+for (const field of ["settledAt", "receiptSha256"]) {
+	rejectPool("evidence", "missing " + field, {
+		alter: ({ scope }) => {
+			delete scope.attempts[0][field];
+		},
+	});
+}
+rejectPool(
+	"evidence",
+	"missing registration history page",
+	{},
+	(f) => {
+		assert(f.history.events.pop());
+		f.plan.historySha256 = digest(f.history);
+		mountReview(f.boundary, f.plan);
+		f.files();
+	},
+	true,
+);
+rejectPool("evidence", "unresolved registration", {}, (f) => {
+	f.history.origin.unresolved = [{ operation: "pending" }];
+	f.plan.control.initialTip.originSha256 = digest(f.history.origin);
+	f.history.sha256 = f.plan.control.initialTip.sha256 = digest(
+		f.history.origin,
+	);
+	f.plan.historySha256 = digest(f.history);
+	mountReview(f.boundary, f.plan);
+	f.files();
+});
+
+for (const index of ["all", 0, 1, 2]) {
+	function current(label, alter) {
+		rejectPool("current", index + " " + label, {}, (f) => {
+			const { proof } = f.boundary;
+			const { all, jobs } = proof.review;
+			alter(index === "all" ? all : jobs[index]);
+			publishCurrent(proof);
+		});
+	}
+	for (const [key, conflict] of [
+		[
+			"destination",
+			(v) => {
+				v.poolUid = "another";
+			},
+		],
+		["authority", (v) => v.tokens.push("active")],
+		["activity", (v) => v.executors.push("still-running")],
+		["writes", (v) => v.inFlight.push("request")],
+		["history", (v) => v.initialTip.sequence++],
+	]) {
+		current(key + " missing", (row) => {
+			delete row[key];
+		});
+		current(key + " expired", (row) => {
+			row[key].expires = Date.now();
+		});
+		current(key + " conflict", (row) => conflict(row[key]));
+	}
+	for (const key of ["writes", "history"])
+		current(key + " pending", (row) => row[key].pending.push("unknown"));
+}
+
+// Independently anchored records must survive more than matching hashes.
+for (const [label, alter] of [
+	[
+		"listener switched",
+		({ original }) => {
+			original.intervals[0].listener.scaleSetId++;
+		},
+	],
+	[
+		"listener gap",
+		({ original }) => original.intervals[1].listener.gaps.push("gap"),
+	],
+	[
+		"unrelated interval",
+		({ original }) => {
+			original.intervals[0].listener.until -= 1500;
+		},
+	],
+	[
+		"two allocations",
+		({ original }) => {
+			const { assignments } = original.intervals[2];
+			assignments.push(structuredClone(assignments[0]));
+		},
+	],
+	[
+		"runner name at the wrong attempt",
+		({ original }) => {
+			original.intervals[0].assignments[0].runnerName = "synthetic-runner-1";
+		},
+	],
+	[
+		"replayed binding",
+		({ original, scope }) => {
+			const [first, retry] = scope.attempts.filter((r) => r.access.failure);
+			const sha = first.access.bindingSha256;
+			original.intervals[1].assignments[0].bindingSha256 = sha;
+			retry.access.bindingSha256 = sha;
+		},
+	],
+	[
+		"inferred historical time",
+		({ scope }) => {
+			const first = scope.attempts.find((r) => r.runnerId === 6582);
+			first.access.failure.withdrawal = first.ended;
+		},
+	],
+	[
+		"invented Git subcommand",
+		({ scope }) => {
+			const retry = scope.attempts.find((r) => r.runnerId === 6583);
+			retry.access.failure.cause = "git-fetch";
+		},
+	],
+	[
+		"reconstructed ordinary closure",
+		({ original, scope }) => {
+			original.closure.authorityClosedAt = scope.attempts[0].ended;
+		},
+	],
+	["partial closure coverage", ({ original }) => original.closure.jobs.pop()],
+	[
+		"fourth reusing a registration",
+		({ scope }) => {
+			scope.attempts[0].runnerId = 6582;
+		},
+	],
+]) {
+	rejectPool("anchor", label, { fourth: "before", wholePool: true, alter });
+}
+rejectPool("anchor", "no independent original", {}, (f) => {
+	rmSync(join(f.plan.directory, "independent", "cutover-8217912612.json"));
+});
+rejectPool(
+	"anchor",
+	"changing original pool coverage after sealing",
+	{ fourth: "before", wholePool: true },
+	(f) => {
+		const { scope, original, proof } = f.boundary;
+		original.closure.jobs = [scope.attempts[0].job];
+		original.closure.authorityClosedAt = scope.attempts[0].settledAt;
+		mount("cutover-8217912612.json", original);
+		proof.authorityClosedAt = original.closure.authorityClosedAt;
+		publishCurrent(proof);
+	},
+);
+rejectPool("anchor", "native runner name disagrees", {}, (f) => {
+	f.boundary.native[1].access.failure.runnerName = "unrelated";
+});
+for (const [label, alter] of [
+	[
+		"other change",
+		(proof) => {
+			proof.review.change = "11111111-2222-4444-8888-111111111111";
+		},
+	],
+	[
+		"other plan",
+		(proof) => {
+			proof.review.planSha256 = digest("other plan");
+		},
+	],
+	[
+		"other inventory",
+		(proof) => {
+			for (const row of [proof.review.all, ...proof.review.jobs])
+				row.history.inventorySha256 = digest("other inventory");
+		},
+	],
+	[
+		"old observation inside a long window",
+		(proof) => {
+			proof.review.exclusive.notBefore = proof.observedThrough + 1;
+		},
+	],
+	[
+		"exclusive window ended",
+		(proof) => {
+			proof.review.exclusive.expires = Date.now();
+		},
+	],
+	["incomplete native inventory", (proof) => proof.review.native.rows.pop()],
+	[
+		"no original per observation",
+		(proof) => {
+			delete proof.review.jobs[1].writes.sourceSha256;
+		},
+	],
+	["current coverage missing a job", (proof) => proof.review.jobs.pop()],
+	[
+		"unrelated current assignment",
+		(proof) => {
+			proof.review.jobs[0].jobs = proof.review.jobs[1].jobs;
+		},
+	],
+	[
+		"list incomplete",
+		(proof) => {
+			proof.review.registry.totalCount++;
+		},
+	],
+	[
+		"old runner still present",
+		(proof) => {
+			const { all, jobs, registry } = proof.review;
+			registry.runners[0].id = 6583;
+			for (const row of [all, ...jobs])
+				row.activity.registrySha256 = digest(registry);
+		},
+	],
+	[
+		"phantom closure time",
+		(proof) => {
+			proof.authorityClosedAt = proof.observedThrough;
+		},
+	],
+]) {
+	rejectPool("observation", label, {}, (f) => {
+		alter(f.boundary.proof);
+		publishCurrent(f.boundary.proof);
+	});
+}
+rejectPool("observation", "unverified comparison hash", {}, (f) => {
+	mount("cutover-current.json", {
+		...f.boundary.proof,
+		comparisonSha256: digest("unrelated"),
+	});
+});
+rejectPool(
+	"observation",
+	"ordinary runner conflicts with the whole inventory",
+	{ fourth: "after" },
+	(f) => {
+		const { proof, scope } = f.boundary;
+		const { registry, all, jobs } = proof.review;
+		registry.runners[0].id = scope.attempts.at(-1).runnerId;
+		for (const row of [all, ...jobs])
+			row.activity.registrySha256 = digest(registry);
+		publishCurrent(proof);
+	},
+);
+rejectPool(
+	"ordinary",
+	"legacy closure time still required",
+	{ reviewed: false },
+	(f) => {
+		delete f.boundary.proof.authorityClosedAt;
+		mount("cutover-current.json", f.boundary.proof);
+	},
+);
+
+function changeObservation(f, change = "replace") {
+	const proof = structuredClone(f.boundary.proof);
+	if (change === "missing") {
+		rmSync(join(f.plan.directory, "independent", "cutover-current.json"));
+		return;
+	}
+	if (change === "replace") {
+		if (proof.review)
+			proof.review.native.sourceSha256 = digest("another native observation");
+		else proof.comparisonSha256 = digest("another valid ordinary comparison");
+	}
+	if (change === "expired") proof.expires = Date.now();
+	if (change === "conflict") proof.review.jobs[2].authority.tokens.push("live");
+	if (change === "revision") {
+		proof.revisionNow++;
+		if (proof.review)
+			for (const row of [proof.review.all, ...proof.review.jobs])
+				row.destination.revision = proof.revisionNow;
+	}
+	publishCurrent(proof);
+	if (change === "replace")
+		assert.notEqual(proof.comparisonSha256, f.boundary.proof.comparisonSha256);
+}
+
+for (const stage of ["pool", "prepare", "inspect"]) {
+	test("cutover replace: " + stage, (t) => {
+		const f = cutoverFixture(t);
+		if (stage === "prepare")
+			assert.equal(f.pool(), "PILOT_SHARED_POOL_SETTLED");
+		if (stage === "inspect") f.start();
+		// Change only the source between the first two actual reads. Keep
+		// the authority reader, window checks and CLI functions unmodified.
+		const open = fs.openSync;
+		let reads = 0;
+		const mock = t.mock.method(fs, "openSync", (path, ...args) => {
+			if (
+				path === "/etc/agent-infra/pilot-control/cutover-current.json" &&
+				++reads === 2
+			)
+				changeObservation(f);
+			return open(path, ...args);
+		});
+		syncBuiltinESMExports();
+		try {
+			const run = () =>
+				stage === "pool"
+					? f.pool()
+					: stage === "prepare"
+						? initialControl("prepare")
+						: installInitial("inspect");
+			assert.throws(run, { code: "ERR_ASSERTION" });
+			assert(reads >= 2);
+			if (stage !== "inspect")
+				assert(!readdirSync(f.plan.directory).includes("pilot-initial.json"));
+		} finally {
+			mock.mock.restore();
+			syncBuiltinESMExports();
+		}
+		assert.doesNotThrow(() => initialMaterial());
+		f.count("replace-" + stage);
+	});
+}
+
+for (const reviewed of [true, false]) {
+	for (const afterIntent of [false, true]) {
+		for (const change of reviewed
+			? ["replace", "missing", "expired", "conflict", "revision"]
+			: ["replace", "revision"]) {
+			const phase =
+				(reviewed ? "reviewed" : "ordinary") +
+				(afterIntent ? " post-intent" : " after-dry");
+			test("cutover " + phase + ": " + change, (t) => {
+				const f = cutoverFixture(t, { reviewed });
+				const [item] = f.start();
+				let changes = 0;
+				const inject = () => {
+					assert.equal(f.intents(), Number(afterIntent));
+					changeObservation(f, change);
+					changes++;
+				};
+				if (afterIntent) {
+					observe(f, (_, kind, _name, body) => {
+						if (
+							kind === "--raw" &&
+							body.spec.resourceAttributes.verb === "get" &&
+							f.intents() === 1
+						)
+							inject();
+					});
+				} else f.log.race = inject;
+				assert.throws(
+					() => installInitial("create", slot(item)),
+					(e) =>
+						afterIntent
+							? e.message === "PILOT_INITIAL_RESULT_UNKNOWN"
+							: e.message !== "PILOT_INITIAL_RESULT_UNKNOWN",
+				);
+				assert.equal(changes, 1);
+				if (afterIntent)
+					assert.throws(() => installInitial("reconcile"), /RESULT_UNKNOWN/);
+				if (change === "replace") assert.doesNotThrow(() => initialMaterial());
+				assert.equal(
+					f.count(phase, [Number(afterIntent), 0, 0, 0]).positive,
+					1,
+				);
+			});
+		}
+	}
+}
+
+test("cutover re-observation between commands preserves durable bytes", (t) => {
+	const f = cutoverFixture(t);
+	const [first] = f.start();
+	const previous = read(join(f.plan.directory, "pilot-initial.json"));
+	changeObservation(f);
+	assert.equal(
+		installInitial("inspect"),
+		"PILOT_INITIAL_NOT_INSTALLED_NEXT " + slot(first),
+	);
+	assert.deepEqual(initialMaterial().proposal, previous);
+	assert.deepEqual(
+		read(join(f.plan.directory, "pilot-initial.json")),
+		previous,
+	);
+	f.count("renewed");
+});
+
+test("cutover lost reply only reconciles the original intent", (t) => {
+	const f = cutoverFixture(t);
+	const [first, second] = f.start();
+	f.log.mode = "lost";
+	assert.throws(() => installInitial("create", slot(first)), /RESULT_UNKNOWN/);
+	assert.throws(() => installInitial("reconcile"), /RESULT_UNKNOWN/);
+	f.pin(first);
+	assert.equal(
+		installInitial("reconcile"),
+		"PILOT_INITIAL_PARTIAL_NEXT " + slot(second),
+	);
+	assertPrefix(f, [first]);
+	f.count("lost-reply", [1, 1, 0, 0]);
+});
+
+for (const problem of ["proposal", "namespace", "groups", "pins"]) {
+	test("cutover later: " + problem, (t) => {
+		const f = cutoverFixture(t);
+		f.start();
+		if (problem === "proposal") {
+			f.attested.proposalSha256 = digest("different proposal");
+			mount("initial-pins.json", f.attested);
+		}
+		if (problem === "namespace")
+			observe(f, (cmd, kind, key) => {
+				if (
+					cmd === "get" &&
+					kind === "namespace" &&
+					key === "agent-infra-runners"
+				)
+					return { metadata: { name: key, uid: "substitute" } };
+			});
+		if (problem === "groups")
+			f.state.manager = {
+				...management,
+				groups: [...management.groups, "extra"],
+			};
+		if (problem === "pins") {
+			f.attested.unsettled = [f.attested.next];
+			f.attest();
+		}
+		assert.throws(() => installInitial("inspect"), { code: "ERR_ASSERTION" });
+		f.count("later");
+	});
+}
+
+test("cutover P03: a timed_out fixture is not a failure receipt", (t) => {
+	const f = cutoverFixture(t, {
+		alter: ({ scope }) => {
+			scope.attempts[2].conclusion = "failure";
+		},
+	});
+	assert.equal(f.boundary.native[2].conclusion, "timed_out");
+	const pages = [];
+	const json = f.api.json;
+	f.api.json = (path) => {
+		pages.push(path);
+		return json(path);
+	};
+	assert.throws(
+		f.pool,
+		(e) => e.code === "ERR_ASSERTION" && e.stack.includes("verifySharedPool"),
+	);
+	assert.equal(pages.at(-1), "actions/runs/83/attempts/1/jobs?per_page=100");
+	f.count("P03");
+});
+
+for (const reviewed of [false, true]) {
+	test(
+		reviewed
+			? "cutover later use: fresh observations outlive only the initial plan"
+			: "cutover P07: prior dedicated use and queued successor are not a first installation",
+		async (t) => {
+			const { verifySharedPool } = await import(
+				"../deploy/ack/runners/pilot-cutover.ts"
+			);
+			const previous = [
+				{
+					run: "93",
+					attempt: "1",
+					operation: "12345678-1234-4321-8123-abc123123123",
+					authorization: "not-issued",
+					podUid: "unit",
+					removedPodUid: "unit",
+					scaleUid: "scale",
+					removedScaleUid: "scale",
+					conclusion: "failure",
+				},
+			];
+			const queued = {
+				run: "94",
+				attempt: "1",
+				binding: { namespaceUid: "prod" },
+			};
+			const f = cutoverFixture(t, {
+				reviewed,
+				alter: ({ scope, native }) => {
+					if (reviewed) return;
+					scope.attempts[2].conclusion = native[2].conclusion = "failure";
+					scope.previous = previous;
+				},
+			});
+			const { scope, proof, target, api } = f.boundary;
+			proof.revisionNow = 26;
+			if (reviewed) {
+				const now = f.plan.expires + 10000;
+				t.mock.method(Date, "now", () => now);
+				const { exclusive, native, registry, all, jobs } = proof.review;
+				exclusive.notBefore = now - 5000;
+				exclusive.expires = now + 10000;
+				proof.observedThrough = now - 1000;
+				const fresh = { observedAt: now - 500, expires: now + 10000 };
+				for (const item of [proof, native, registry])
+					Object.assign(item, fresh);
+				for (const item of [all, ...jobs]) {
+					item.activity.registrySha256 = digest(registry);
+					item.destination.revision = 26;
+					for (const key of [
+						"destination",
+						"authority",
+						"activity",
+						"writes",
+						"history",
+					])
+						Object.assign(item[key], fresh);
+				}
+			}
+			publishCurrent(proof);
+			assert.throws(f.pool, reviewed ? /WINDOW_INVALID/ : /scope.previous/);
+			const result = verifySharedPool(
+				{ config: f.control, get: () => target },
+				{ json: (path) => api(path, previous, queued) },
+				digest(scope),
+				previous,
+				queued,
+			);
+			assert.equal(result.revisionNow, 26);
+			f.count(reviewed ? "later-use" : "P07");
+		},
+	);
+}
+
+for (const scenario of [
+	"original",
+	"strict",
+	"hypothetical double read",
+	"reviewed",
+]) {
+	test(`initial handover: ${scenario}`, (t) => {
+		const reviewed = scenario === "reviewed";
+		const path = reviewed ? "strict" : scenario;
+		const f = cutoverFixture(t, { reviewed });
 		const reviews = { manager: 0, custodian: 0, writer: 0, installer: 0 };
 		const dry = [];
 		const reads = new Set();
@@ -1255,7 +2028,13 @@ for (const path of ["original", "strict", "hypothetical double read"]) {
 				audited: f.audit.size,
 			}),
 		);
-		if (path === "strict") checkInstallerReads(f, all);
+		if (path === "strict") {
+			const count = f.count("handover-" + scenario, [17, 17, 17, 0]);
+			assert.equal(count.positive, 17);
+			assert.equal(count.negative, 13);
+			assert.deepEqual(count.reads, all.map(slot));
+			checkInstallerReads(f, all);
+		}
 	});
 }
 

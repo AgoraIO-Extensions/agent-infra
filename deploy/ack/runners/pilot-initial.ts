@@ -64,10 +64,18 @@ export function initialMaterial(current=true) {
 	assert(hash(history)===plan.historySha256 && plan.cleanupSha256===origin.cutoverSha256 &&
 		isDeepStrictEqual(history,{...common,custodian,origin,events:history.events,sequence:initialTip.sequence,sha256:initialTip.sha256}) &&
 		[...versions.values()].every(v=>v.state==="void" || v.state==="confirmed"));
-	if(current) {
-		const {scope}=cutover(control,origin.cutoverSha256);
+	// Pin the entire short-lived observation for this call only. It is not
+	// part of the proposal, Lease, registration origin or durable intent.
+	const checkpoint=current ? cutover(control,origin.cutoverSha256) : undefined;
+	if(checkpoint) {
+		const {scope,proof,revision}=checkpoint;
 		// Existing dedicated installations reconcile the original Lease.
-		assert(scope.previous.length===0);
+		assert(scope.previous.length===0 && proof.revisionNow===revision);
+		if(scope.review) {
+			assert(scope.review.runnerUid===runnerUid && proof.review.change===change &&
+				proof.review.planSha256===hash(plan) && proof.observedThrough>=notBefore &&
+				proof.review.all.history.inventorySha256===origin.inventorySha256);
+		}
 	}
 	const approval = {...common,custodian,approvals:[]};
 	// The old shared lane has no dedicated operation, holder, binding or
@@ -88,7 +96,8 @@ export function initialMaterial(current=true) {
 	const rules=[...initialAccounts(control),...csrFence(control),...roles.filter(rule=>rule.kind==="Role"),
 		...roles.filter(rule=>rule.kind==="RoleBinding")].map(rule=>({...rule,metadata:{...rule.metadata,annotations:annotation}}));
 	const proposal = {apiVersion:"v1",kind:"List",items:[...fence,...records,...rules]};
-	return {legacy,plan,control,directory,history,approval,value,rules,records,fence,proposal};
+	if(checkpoint)checkPilotWindow(notBefore,Math.min(expires,checkpoint.validUntil));
+	return {legacy,plan,control,directory,history,approval,value,rules,records,fence,proposal,checkpoint};
 }
 
 export function initialControl(action:"prepare"|"verify") {
@@ -119,7 +128,7 @@ export function initialControl(action:"prepare"|"verify") {
 	if(io.role==="installer"){
 		const actual=session(io);
 		assert(isDeepStrictEqual(actual.value,value));
-		requireCleanCheckpoint(actual);
+		assert(isDeepStrictEqual(requireCleanCheckpoint(actual),original.checkpoint));
 		verifyOriginals(io,original,anchored);
 		assert(isDeepStrictEqual(actual,session(io)));
 	}
@@ -140,7 +149,8 @@ export function requireCleanCheckpoint(current:ReturnType<typeof session>) {
 	assert(previous.every((item:any)=>["success","failure","cancelled","timed_out"].includes(item.conclusion)));
 	const cutoverSha256=hash(read("initial-cleanup"));
 	const start = previous.length ? {operation} : {cutoverSha256};
-	const {scope}=cutover(read("initial").control,cutoverSha256);
+	const checkpoint=cutover(read("initial").control,cutoverSha256);
+	const {scope}=checkpoint;
 	assert(isDeepStrictEqual(previous.slice(0,scope.previous.length),scope.previous));
 	if(previous.length)assert(uuid.test(operation) && previous.at(-1).operation===operation);
 	else assert(typeof value.cutoverSha256==="string" && !lease.spec.holderIdentity &&
@@ -148,6 +158,7 @@ export function requireCleanCheckpoint(current:ReturnType<typeof session>) {
 	assert(isDeepStrictEqual(value,{installation,issuer,...start,state:"clean",previous}) &&
 		isDeepStrictEqual(proof,{installation,issuer,...start,cutoverSha256,uid:lease.metadata.uid,resourceVersion:lease.metadata.resourceVersion,
 			observedAt:proof.observedAt,expires:proof.expires,previousSha256:hash(previous)}));
+	return checkpoint;
 }
 
 if (import.meta.main) {
