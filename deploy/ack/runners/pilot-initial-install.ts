@@ -62,7 +62,12 @@ export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconc
 		const now=lstatSync(directory);
 		assert(realpathSync(directory)===directory && now.dev===stat.dev && now.ino===stat.ino && now.mode===stat.mode && now.uid===stat.uid);
 		assert(isDeepStrictEqual(record,pins(material)) && isDeepStrictEqual(initialMaterial(action!=="reconcile"),material));
-		checkPilotWindow(record.observedAt,record.expires);
+		if(action==="reconcile")return checkPilotWindow(record.observedAt,record.expires);
+		// One final clock sample for all three windows. The checkpoint already
+		// bounds every source and the exclusive window, including earlier ends.
+		const {proof,validUntil}=material.checkpoint!;
+		checkPilotWindow(Math.max(plan.notBefore,proof.observedAt,record.observedAt),
+			Math.min(plan.expires,validUntil,record.expires));
 	};
 	const current=()=>{
 		originals();

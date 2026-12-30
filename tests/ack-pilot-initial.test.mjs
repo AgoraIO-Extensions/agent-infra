@@ -1767,6 +1767,85 @@ for (const reviewed of [true, false]) {
 	}
 }
 
+// Learn the last clock sample before each observable boundary from a successful
+// call. No dependency on the number of reads inside a particular checkpoint.
+for (const reviewed of [true, false]) {
+	test(`final window intersection: ${reviewed ? "reviewed" : "ordinary"}`, async (t) => {
+		const start = Date.now();
+		const reference = {};
+		function run(t, stage, limit) {
+			let now = start;
+			let running = false;
+			const last = {};
+			t.mock.method(Date, "now", () => {
+				if (running) {
+					now++;
+					if (!f.attempts.length) last[f.intents() ? "send" : "intent"] = now;
+				}
+				return now;
+			});
+			const f = cutoverFixture(t, { reviewed });
+			const proof = structuredClone(f.boundary.proof);
+			const deadline = reference[stage];
+			if (limit === "plan") {
+				f.plan.expires = deadline;
+				f.files();
+				f.attested.planSha256 = digest(f.plan);
+				if (reviewed) proof.review.planSha256 = digest(f.plan);
+			}
+			if (limit === "pins") f.attested.expires = deadline;
+			if (limit === "summary") proof.expires = deadline;
+			if (limit === "exclusive") proof.review.exclusive.expires = deadline;
+			if (limit === "source") proof.review.jobs[1].writes.expires = deadline;
+			publishCurrent(proof);
+			const [item] = f.start({ repeatPrepare: false });
+			const create = () => installInitial("create", slot(item));
+			running = true;
+			if (!limit || stage === "inside") {
+				assert.equal(create(), "PILOT_INITIAL_AWAITING_ORIGINAL");
+				running = false;
+				if (!limit) {
+					assert(last.intent < last.send);
+					Object.assign(reference, last, { inside: now + 1 });
+				} else assert(now < deadline);
+				f.count("in-window", [1, 1, 1, 0]);
+				return;
+			}
+			const reserved = stage === "send";
+			assert.throws(
+				create,
+				reserved ? /PILOT_INITIAL_RESULT_UNKNOWN/ : /PILOT_WINDOW_INVALID/,
+			);
+			running = false;
+			assert.equal(last[stage], deadline);
+			if (reserved) {
+				const reconcile = () => installInitial("reconcile");
+				assert.throws(create, /PILOT_WINDOW_INVALID/);
+				if (limit === "pins") {
+					assert.throws(reconcile, /PILOT_WINDOW_INVALID/);
+					f.attested.expires = f.plan.expires;
+					f.attest();
+				}
+				assert.throws(reconcile, /PILOT_INITIAL_RESULT_UNKNOWN/);
+				// Fresh observations cannot erase a durable intent. Never change
+				// the plan itself to get back inside an expired installation.
+				if (limit !== "plan") {
+					publishCurrent(f.boundary.proof);
+					assert.throws(create, /PILOT_INITIAL_RESULT_UNKNOWN/);
+				}
+			}
+			assert.equal(f.count(stage, [Number(reserved), 0, 0, 0]).positive, 1);
+		}
+		await t.test("observe both boundaries", (t) => run(t));
+		const limits = ["plan", "pins", "summary"];
+		if (reviewed) limits.push("exclusive", "source");
+		for (const limit of limits) {
+			for (const stage of ["intent", "send", "inside"])
+				await t.test(`${limit} first: ${stage}`, (t) => run(t, stage, limit));
+		}
+	});
+}
+
 test("cutover re-observation between commands preserves durable bytes", (t) => {
 	const f = cutoverFixture(t);
 	const [first] = f.start();
