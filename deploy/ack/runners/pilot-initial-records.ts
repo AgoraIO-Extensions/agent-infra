@@ -36,7 +36,8 @@ export function pins(m:Material) {
 	const record=readPilotAuthority("initial-pins.json",controlRoot);
 	const {receipts,observedAt,expires,next,unsettled}=record;
 	checkPilotWindow(observedAt,expires);
-	assert(isDeepStrictEqual(record,{change:m.plan.change,planSha256:commitment(m.plan),receipts,observedAt,expires,next,unsettled}) &&
+	const binding=m.legacy?{}:{proposalSha256:commitment(m.proposal)};
+	assert(isDeepStrictEqual(record,{...binding,change:m.plan.change,planSha256:commitment(m.plan),receipts,observedAt,expires,next,unsettled}) &&
 		Array.isArray(receipts) && receipts.length<=names(m).length);
 	const successor=names(m)[receipts.length];
 	assert(Array.isArray(unsettled) && next===(successor && !unsettled.length ? slot(successor) : null));
@@ -55,7 +56,7 @@ export function pins(m:Material) {
 		assert(uuid.test(auditId) && typeof uid==="string" && uid && typeof resourceVersion==="string" && resourceVersion &&
 			Number.isSafeInteger(createdAt) && createdAt<=observedAt && createdAt>=m.plan.notBefore && createdAt<m.plan.expires &&
 			(!i || createdAt>=all[i-1].createdAt) &&
-			isDeepStrictEqual(proof,{auditId,uid,resourceVersion,createdAt,stage:"ResponseComplete",verb:"create",code:201,
+			isDeepStrictEqual(proof,{...binding,...(!m.legacy && {groups:m.plan.operator.groups,dryRun:false}),auditId,uid,resourceVersion,createdAt,stage:"ResponseComplete",verb:"create",code:201,
 				change:m.plan.change,clusterUid:m.control.clusterUid,installation:m.control.installation,
 				namespaceUid:namespace(item)===runnerNamespace ? m.plan.runnerUid : namespace(item)?m.control.namespaceUid:"",
 				slot:slot(item),bodySha256:commitment(item),user:m.plan.operator.username,...(change && {statusUpdate:change})}));

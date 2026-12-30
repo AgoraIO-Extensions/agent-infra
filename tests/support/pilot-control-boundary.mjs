@@ -13,23 +13,48 @@ const stat = fs.lstatSync;
 const read = fs.readFileSync;
 const execute = cp.execFileSync;
 const tool = "/usr/local/bin/kubectl";
+const brew = "/opt/homebrew/bin/kubectl";
+const cellar = "/opt/homebrew/Cellar/kubernetes-cli/1.33.4/bin/kubectl";
 fs.realpathSync = Object.assign(
-	(file, ...args) => (file === tool ? file : realpath(file, ...args)),
+	(file, ...args) =>
+		file === brew ? cellar : file === tool ? file : realpath(file, ...args),
 	{ native: realpath.native },
 );
 fs.lstatSync = (file, ...args) =>
-	file === tool
+	file === tool || file === cellar
 		? { uid: 0, isFile: () => true, mode: 0o755 }
 		: stat(file, ...args);
 fs.readFileSync = (file, ...args) =>
-	file === tool ? Buffer.from("synthetic kubectl") : read(file, ...args);
-cp.execFileSync = (bin, args, opts) => {
-	if (bin !== tool) return execute(bin, args, opts);
-	assert.deepEqual(args.slice(0, 3), [
-		"--kubeconfig",
-		"/etc/agent-infra/pilot-control/client.json",
-		"--request-timeout=15s",
-	]);
+	file === tool || file === cellar
+		? context?.native
+			? read(context.native)
+			: Buffer.from("synthetic kubectl")
+		: read(file, ...args);
+cp.execFileSync = (bin, inputArgs, opts) => {
+	let args = inputArgs;
+	if (bin !== tool && bin !== cellar) return execute(bin, args, opts);
+	if (args[2] === "--context") {
+		assert.equal(args[1], process.env.AGENT_INFRA_KUBECONFIG);
+		if (context.brew) assert.equal(bin, cellar);
+		assert.equal(args[4], "--request-timeout=15s");
+		if (context.native) return execute(context.native, args, opts);
+		if (context.toolError)
+			throw Object.assign(Error("launch"), { code: context.toolError });
+		if (args[5] === "version")
+			return JSON.stringify({
+				clientVersion: { gitVersion: context.gitVersion ?? "v1.33.4" },
+			});
+		args = args.slice(2);
+	} else
+		assert.deepEqual(
+			[bin, ...args.slice(0, 3)],
+			[
+				tool,
+				"--kubeconfig",
+				"/etc/agent-infra/pilot-control/client.json",
+				"--request-timeout=15s",
+			],
+		);
 	const state = context;
 	const [command, resource, name] = args.slice(3);
 	const { role, control, objects } = state;
