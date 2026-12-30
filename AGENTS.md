@@ -43,7 +43,9 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 ### 交付方式
 
 GitHub Issue、PR、检查和发布回执记录交付结果。Orca 负责派工、排队、接续、提醒和收尾。
-按[工作流 §2](docs/architecture/SPEC-ai-native-development-workflow.md#2-基本原则)执行。
+在途 PR、返工、异常恢复和提交按[工作流 §2](docs/architecture/SPEC-ai-native-development-workflow.md#2-基本原则)执行。
+项目经理负责协调开发和 PR。范围或验收条件不清时请产品经理澄清，需要补测或复验时请 QA。
+普通修复沿用既定范围和验证。涉及架构评审的方案仍由架构师在实施前独立核对。
 
 1. 先查项目、地图、Issue、PR 或版本的[有效认领](docs/architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)、
    原负责聊天、Item、在途派单与工作区。读取失败或归属冲突时保留等待，不能因空闲、关闭聊天或超时接管。
@@ -59,10 +61,11 @@ GitHub Issue、PR、检查和发布回执记录交付结果。Orca 负责派工�
 | `release-<tag>` | 上线负责人按已有授权派 Codex 发布 Worker 执行[发布](.agents/skills/release/SKILL.md)和私有 Helm 仓库的 PR。[HCI 供应方部署](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)另有分工。 |
 | `accept-<tag>` | 部署成功后由上线负责人另派[验收 Worker](.agents/skills/acceptance/SKILL.md)，只在指定环境执行 `status`、`verify` 和业务 `accept`，集群只读。 |
 
-- 开发、架构评审、测试和验收隔离上下文和写权限。架构评审与验收不读实现聊天。验收默认用 Kiro，实现使用 Kiro 时改用 Codex。
+- 架构评审、测试和验收不读实现聊天，不修改实现、推送分支或执行部署写入。现场验收与实现使用不同模型。
+  验收默认用 Kiro，实现使用 Kiro 时改用 Codex。
   项目经理和上线负责人按各自 Orca 职责安排机器与并发，保留在途 PR 作者、原派单和已批准的例外。
 - 实现方按 [Coding Standards](CODING_STANDARDS.md) 自查。原获授权主会话核对 PR-Agent、处理讨论、
-  按[工作流 §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入。保留已有缺陷和未解决讨论。
+  按[工作流 §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入。实际缺陷交原开发 Worker 修复，无需另派代码评审。
 - 并行任务各用独立 worktree，从最新 `origin/main` 创建。同票获准并行时，按 Issue 记录给 `dev-<Issue>` 加后缀。
   后合入方用 `git merge origin/main` 解决冲突并复验。共享仓库不用 `git stash`。远程派单只写 Issue、PR、分支和提交，不传本机路径或凭据。
   远程开发只在原树提交，本机取回后推送并操作 GitHub。

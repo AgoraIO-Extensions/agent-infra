@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
 import {
+	linkSync,
 	mkdirSync,
+	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
+	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import test from "node:test";
-import { mount } from "./support/pilot-control-boundary.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { attach, mount } from "./support/pilot-control-boundary.mjs";
 import { fixture } from "./support/pilot-control-fixture.mjs";
+import "./support/pilot-initial-admission.mjs";
 import {
 	privateScope,
 	fixture as tree,
@@ -19,14 +25,19 @@ const { initialControl } = await import(
 	"../deploy/ack/runners/pilot-initial.ts"
 );
 const { pilotDigest } = await import("../deploy/ack/pilot-version.ts");
-const { approvalName, journalName } = await import(
+const { approvalName, journalName, controlClient } = await import(
 	"../deploy/ack/runners/pilot-control.ts"
 );
 const { pilotRegistration } = await import(
 	"../deploy/ack/runners/pilot-registration.ts"
 );
 const { measure } = await import("../deploy/ack/runners/pilot-measure.ts");
-const { custody } = await import("../deploy/ack/runners/pilot-custody.ts");
+const { fourEntryAccess } = await import(
+	"../deploy/ack/runners/four-entry-access.ts"
+);
+const { custody, approvedVersion, checkedHistory } = await import(
+	"../deploy/ack/runners/pilot-custody.ts"
+);
 const digest = (value) => pilotDigest(JSON.stringify(value));
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
 const encoded = (value) =>
@@ -226,7 +237,22 @@ function setup(t, legacy = false, source = undefined) {
 		sha256: control.initialTip.sha256,
 	};
 	const { approvalUid, journalUid, ...principals } = control;
+	const { dev: device, ino: inode } = statSync(directory);
+	const config = read(join(directory, "independent", "client.json"));
+	config.users[0].user = { token: "synthetic" };
+	process.env.AGENT_INFRA_KUBECONFIG = join(directory, "manager");
+	writeFileSync(process.env.AGENT_INFRA_KUBECONFIG, JSON.stringify(config), {
+		mode: 0o600,
+	});
 	const plan = {
+		version: 2,
+		device,
+		inode,
+		manager: {
+			binary: "/usr/local/bin/kubectl",
+			context: "control",
+			sha256: control.kubectlSha256,
+		},
 		control: principals,
 		operator: management,
 		change: initialChange,
@@ -257,7 +283,9 @@ function setup(t, legacy = false, source = undefined) {
 	};
 	const audit = new Map();
 	function attest() {
-		const candidate = names(initialMaterial())[attested.receipts.length];
+		const material = initialMaterial();
+		attested.proposalSha256 = digest(material.proposal);
+		const candidate = names(material)[attested.receipts.length];
 		attested.unsettled ??= [];
 		attested.next =
 			candidate && !attested.unsettled.length ? slot(candidate) : null;
@@ -297,6 +325,9 @@ function setup(t, legacy = false, source = undefined) {
 			slot: key,
 			bodySha256: digest(item),
 			user: management.username,
+			groups: management.groups,
+			dryRun: false,
+			proposalSha256: attested.proposalSha256,
 		});
 		return live;
 	}
@@ -331,21 +362,12 @@ function setup(t, legacy = false, source = undefined) {
 		if (cmd === "create" && kind === "--dry-run=server") {
 			const body = JSON.parse(input);
 			if (
-				body.metadata.name.endsWith("-scope-probe") &&
-				log.mode !== "unfenced"
-			) {
-				throw Object.assign(Error("synthetic-private"), {
-					stderr: body.metadata.name + " is forbidden",
-				});
-			}
-			if (
 				body.metadata.annotations?.["agent-infra.agora.io/pilot-initial"] ===
 					"invalid" &&
 				log.mode !== "unfenced"
 			) {
 				throw Object.assign(Error("synthetic-private"), {
-					stderr:
-						"ValidatingAdmissionPolicy 'pilot-initial-records' denied request: PILOT_INITIAL_CREATE_DENIED",
+					stderr: `The ${{ Secret: "secrets", Lease: "leases", ServiceAccount: "serviceaccounts", Role: "roles", RoleBinding: "rolebindings" }[body.kind]} "${body.metadata.name}" is invalid: : ValidatingAdmissionPolicy 'pilot-initial-records' with binding 'pilot-initial-records' denied request: PILOT_INITIAL_CREATE_DENIED\n`,
 				});
 			}
 			if (log.race) {
@@ -369,20 +391,37 @@ function setup(t, legacy = false, source = undefined) {
 			return result;
 		}
 	};
-	function start() {
-		initialControl("prepare");
+	function start({
+		run = installInitial,
+		prepare = initialControl,
+		repeatPrepare = true,
+	} = {}) {
+		state.role = "installer";
+		assert.equal(run("pool", undefined, api), "PILOT_SHARED_POOL_SETTLED");
+		// The synthetic kubectl reads role on every call, including auth whoami.
+		// Offline preparation uses the local directory owner, no cluster login.
+		let calls = 0;
+		attach({
+			...state,
+			get role() {
+				calls++;
+				return state.role;
+			},
+		});
+		try {
+			prepare("prepare");
+			if (repeatPrepare)
+				assert.throws(() => initialControl("prepare"), { code: "EEXIST" });
+		} finally {
+			attach(state);
+		}
+		assert.equal(calls, 0, "offline prepare invoked kubectl");
 		const material = initialMaterial();
 		assert.equal(
 			statSync(join(directory, "pilot-initial.json")).mode & 0o777,
 			0o600,
 		);
-		assert.throws(() => initialControl("prepare"));
 		attest();
-		state.role = "installer";
-		assert.equal(
-			installInitial("pool", undefined, api),
-			"PILOT_SHARED_POOL_SETTLED",
-		);
 		state.manager = management;
 		return names(material);
 	}
@@ -415,6 +454,7 @@ function setup(t, legacy = false, source = undefined) {
 		plan,
 		files,
 		items,
+		audit,
 		log,
 		attempts,
 		attested,
@@ -427,7 +467,36 @@ function setup(t, legacy = false, source = undefined) {
 	};
 }
 
-test("zero inventory and permanently barred name, independently witnessed first reservation and live role readbacks", (t) => {
+test("pool and initial inspection require distinct logins and exact groups", (t) => {
+	const f = setup(t);
+	for (const login of [
+		management,
+		{
+			username: f.control.subjects.installer,
+			groups: [...f.control.groups.installer, "extra"],
+		},
+	]) {
+		f.state.manager = login;
+		assert.throws(
+			() => installInitial("pool", undefined, f.api),
+			/control\.subjects\.installer/,
+		);
+	}
+	delete f.state.manager;
+	const [first] = f.start();
+	delete f.state.manager;
+	assert.throws(() => installInitial("inspect"), /plan\.operator\.username/);
+	f.state.manager = { ...management, groups: [...management.groups, "extra"] };
+	assert.throws(() => installInitial("inspect"), /plan\.operator\.username/);
+	f.state.manager = management;
+	assert.equal(
+		installInitial("inspect"),
+		`PILOT_INITIAL_NOT_INSTALLED_NEXT ${slot(first)}`,
+	);
+	assert.deepEqual(f.attempts, []);
+});
+
+test("zero inventory and permanently barred name, independently witnessed first reservation and live role readbacks", async (t) => {
 	const source = tree(t);
 	rmSync(source.app, { recursive: true });
 	const f = setup(t, false, source);
@@ -448,12 +517,7 @@ test("zero inventory and permanently barred name, independently witnessed first 
 	);
 	assert.match(installInitial("inspect"), /NOT_INSTALLED/);
 	assert.throws(() => installInitial("create", slot(all[1])));
-	for (const mode of ["wide", "unfenced"]) {
-		f.log.mode = mode;
-		assert.throws(() => installInitial("create", slot(all[0])));
-	}
-	assert.equal(attempts.length, 0);
-	f.log.mode = "";
+	f.log.mode = "wide";
 	for (const [i, item] of all.entries()) {
 		const key = slot(item);
 		assert.equal(
@@ -517,6 +581,7 @@ test("zero inventory and permanently barred name, independently witnessed first 
 			action: "calculate",
 			records: { inventory },
 		});
+	const stages = { empty: structuredClone(objects) };
 	const propose = () =>
 		mount(change + ".change.json", {
 			change,
@@ -538,6 +603,7 @@ test("zero inventory and permanently barred name, independently witnessed first 
 	reserve.version = `pv1-${"8".repeat(32)}`;
 	propose();
 	custody("apply", change);
+	stages.reserved = structuredClone(objects);
 	const root = join(process.env.HOME, "writer");
 	mkdirSync(root, { mode: 0o700 });
 	mkdirSync(join(root, operation), { mode: 0o700 });
@@ -595,31 +661,769 @@ test("zero inventory and permanently barred name, independently witnessed first 
 		mount(file, measured);
 	}
 	assert.equal(attempts.length, all.length);
+	stages.witnessed = structuredClone(objects);
+	const target = fourTarget(control, reserve, next);
+	const approved = approveFour(f, approval, reserve, target.plans);
+	assert.equal(state.attempts, 3);
+	stages.approved = structuredClone(objects);
+	for (const [stage, snapshot] of Object.entries(stages)) {
+		await t.test(`four-entry custody: ${stage}`, async (sub) => {
+			await checkFourStage(sub, stage, snapshot, {
+				control,
+				target,
+				reserve,
+				approved,
+			});
+		});
+	}
 });
 
-test("each interrupted creation and late result reconciles once, without replay or accepting a replacement", (t) => {
-	const f = setup(t);
-	const all = f.start();
-	for (const [i, item] of all.entries()) {
-		const key = slot(item);
-		f.log.mode = i % 2 ? "lost" : "before";
-		assert.throws(() => installInitial("create", key), /RESULT_UNKNOWN/);
-		assert.throws(() => installInitial("create", key));
-		if (i % 2 === 0) f.late();
-		assert.throws(() => installInitial("reconcile"));
-		f.pin(item);
-		const original = f.items.get(key);
-		const uid = original.metadata.uid;
-		original.metadata.uid = "replacement";
-		assert.throws(() => installInitial("reconcile"));
-		original.metadata.uid = uid;
-		assert.ok(installInitial("reconcile"));
-		assert.equal(f.attempts.length, i + 1);
+// Fixed fixture grants, independent of retained() and fourEntryRules().
+const pilotOidcUser =
+	"github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production";
+const pilotNamespace = "agent-infra-deployer";
+const business = "agent-infra";
+const logs = "agent-infra-deploy-logs";
+const postgres = "agent-infra-postgres-0";
+const publication = "agent-infra-template-publication-authority";
+const materialPatch = [
+	"production-secret-baseline",
+	"production-preflight-results",
+];
+const materialRead = ["production-deployer", ...materialPatch];
+const expectedRules = [
+	{
+		apiGroups: [""],
+		resources: ["secrets"],
+		resourceNames: materialRead,
+		verbs: ["get"],
+	},
+	{
+		apiGroups: [""],
+		resources: ["secrets"],
+		resourceNames: materialPatch,
+		verbs: ["patch"],
+	},
+];
+// An absent name here denotes the exact unnamed review, never a wildcard.
+const retainedGrants = [
+	...["get", "list", "create", "update", "delete"].map((verb) => ({
+		namespace: business,
+		resource: "secrets",
+		verb,
+	})),
+	...["get", "update"].map((verb) => ({
+		namespace: business,
+		resource: "secrets",
+		verb,
+		name: publication,
+	})),
+	{ namespace: business, resource: "pods", verb: "get", name: postgres },
+	{
+		namespace: business,
+		resource: "pods",
+		verb: "create",
+		name: postgres,
+		subresource: "exec",
+	},
+	{ namespace: business, resource: "pods", verb: "get", subresource: "log" },
+	{ namespace: business, resource: "pods", verb: "list" },
+	{ namespace: business, resource: "events", verb: "list" },
+	{ namespace: business, group: "apps", resource: "deployments", verb: "list" },
+	{ namespace: business, group: "batch", resource: "jobs", verb: "list" },
+	{ namespace: "agent-infra-helm-history", resource: "secrets", verb: "list" },
+	...["get", "list", "create", "patch", "delete"].map((verb) => ({
+		namespace: logs,
+		resource: "secrets",
+		verb,
+	})),
+];
+
+function permitsFour(spec, narrowed) {
+	const a = spec?.resourceAttributes;
+	if (
+		!a ||
+		!isDeepStrictEqual(spec, {
+			user: pilotOidcUser,
+			groups: ["system:authenticated"],
+			resourceAttributes: a,
+		})
+	)
+		return false;
+	if (a.namespace !== pilotNamespace)
+		return retainedGrants.some((grant) => isDeepStrictEqual(a, grant));
+	// The initial unscoped Secret Role loses list and unrestricted get/patch.
+	const { verb, name } = a;
+	if (
+		!isDeepStrictEqual(a, {
+			namespace: pilotNamespace,
+			resource: "secrets",
+			verb,
+			...(name && { name }),
+		})
+	)
+		return false;
+	if (!narrowed)
+		return (
+			["get", "list", "patch"].includes(verb) &&
+			(name === undefined || typeof name === "string")
+		);
+	return (
+		(verb === "get" && materialRead.includes(name)) ||
+		(verb === "patch" && materialPatch.includes(name))
+	);
+}
+
+function fourTarget(control, reserve, witness) {
+	const apiGroup = "rbac.authorization.k8s.io";
+	const metadata = (name) => ({
+		name,
+		namespace: pilotNamespace,
+		uid: name + "-uid",
+		resourceVersion: "1",
+	});
+	let role = {
+		apiVersion: apiGroup + "/v1",
+		kind: "Role",
+		metadata: metadata("materials"),
+		rules: [
+			{
+				apiGroups: [""],
+				resources: ["secrets"],
+				verbs: ["get", "list", "patch"],
+			},
+		],
+	};
+	const link = {
+		metadata: metadata("binding"),
+		roleRef: { apiGroup, kind: "Role", name: role.metadata.name },
+		subjects: [{ apiGroup, kind: "User", name: pilotOidcUser }],
+	};
+	const pin = ({ name, uid, resourceVersion }) => ({
+		name,
+		uid,
+		resourceVersion,
+	});
+	const { operation, version, notBefore, expires } = reserve;
+	const plans = ["check", "install", "verify", "reconcile"].map((action) => ({
+		operation,
+		version,
+		notBefore,
+		expires,
+		witness,
+		action: "four-entry-" + action,
+		installer: control.subjects.installer,
+		clusterUid: control.clusterUid,
+		materialUid: control.namespaceUid,
+		businessUid: "prod",
+		logUid: "logs",
+		role: { ...pin(role.metadata), rulesSha256: digest(role.rules) },
+		binding: pin(link.metadata),
+		legacyLogs: [],
+	}));
+	const ok = (value) => ({ status: 0, stdout: JSON.stringify(value) });
+	const namespaces = new Map([
+		[pilotNamespace, control.namespaceUid],
+		[business, "prod"],
+		[logs, "logs"],
+	]);
+	function kubectl(argv, input, counts) {
+		counts.requests++;
+		const [command, kind, name] = argv;
+		if (command === "get") {
+			const materialScope = ["-n", pilotNamespace, "-o", "json"];
+			if (kind === "rolebindings") {
+				assert.deepEqual(argv, ["get", "rolebindings", ...materialScope]);
+				return ok({ kind: "RoleBindingList", items: [link] });
+			}
+			if (kind === "role") {
+				assert.deepEqual(argv, ["get", "role", "materials", ...materialScope]);
+				return ok(role);
+			}
+			assert.deepEqual(argv, ["get", "namespace", name, "-o", "json"]);
+			assert.ok(namespaces.has(name));
+			return ok({
+				metadata: {
+					name,
+					uid: namespaces.get(name),
+					labels: {
+						"agent-infra.agora.io/role": "deploy-executor-logs",
+						"agent-infra.agora.io/log-owner": "production-deployer",
+					},
+				},
+			});
+		}
+		const body = JSON.parse(input);
+		if (command === "create") {
+			assert.deepEqual(argv, [
+				"create",
+				"--raw",
+				"/apis/authorization.k8s.io/v1/subjectaccessreviews",
+				"-f",
+				"-",
+			]);
+			assert.equal(body.apiVersion, "authorization.k8s.io/v1");
+			assert.equal(body.kind, "SubjectAccessReview");
+			const allowed = permitsFour(
+				body.spec,
+				role.metadata.resourceVersion !== "1",
+			);
+			return ok({ ...body, status: { allowed } });
+		}
+		const replace = ["replace", "-f", "-", "-o", "json"];
+		assert.deepEqual(body, { ...role, rules: expectedRules });
+		assert.equal(role.metadata.resourceVersion, "1");
+		if (isDeepStrictEqual(argv, [...replace, "--dry-run=server"])) {
+			counts.dry++;
+			return ok(body);
+		}
+		assert.deepEqual(argv, replace);
+		counts.writes++;
+		role = { ...body, metadata: { ...body.metadata, resourceVersion: "2" } };
+		return ok(role);
 	}
-	f.handOver();
-	f.state.role = "installer";
-	initialControl("verify");
+	return { plans, kubectl };
+}
+
+test("four-entry target rejects unrelated reviews and reads", () => {
+	const target = fourTarget({ subjects: {}, namespaceUid: "material" }, {}, {});
+	const counts = { requests: 0, writes: 0, dry: 0 };
+	const review = (resourceAttributes, identity = {}) => {
+		const spec = {
+			user: pilotOidcUser,
+			groups: ["system:authenticated"],
+			resourceAttributes,
+			...identity,
+		};
+		const result = target.kubectl(
+			[
+				"create",
+				"--raw",
+				"/apis/authorization.k8s.io/v1/subjectaccessreviews",
+				"-f",
+				"-",
+			],
+			JSON.stringify({
+				apiVersion: "authorization.k8s.io/v1",
+				kind: "SubjectAccessReview",
+				spec,
+			}),
+			counts,
+		);
+		return JSON.parse(result.stdout).status.allowed;
+	};
+	const list = {
+		namespace: "agent-infra",
+		group: "apps",
+		resource: "deployments",
+		verb: "list",
+	};
+	const exec = {
+		namespace: "agent-infra",
+		resource: "pods",
+		verb: "create",
+		subresource: "exec",
+		name: "agent-infra-postgres-0",
+	};
+	assert.equal(review(list), true);
+	assert.equal(review(exec), true);
+	for (const wrong of [
+		{ ...list, namespace: "unrelated" },
+		{ ...list, namespace: undefined },
+		{ ...list, group: "batch" },
+		{ ...list, resource: "jobs" },
+		{ ...list, verb: "get" },
+		{ ...list, name: "other" },
+		{ ...exec, name: "other" },
+		{ ...exec, subresource: "log" },
+		{ ...exec, subresource: undefined },
+		{ resource: "namespaces", name: "unrelated", verb: "get" },
+		{
+			namespace: "agent-infra-deployer",
+			resource: "secrets",
+			verb: "get",
+			group: "apps",
+		},
+		{
+			namespace: "agent-infra-deployer",
+			resource: "secrets",
+			verb: "get",
+			subresource: "status",
+		},
+	])
+		assert.equal(review(wrong), false, JSON.stringify(wrong));
+	assert.equal(review(list, { user: "other" }), false);
+	assert.equal(
+		review(list, { groups: ["system:authenticated", "extra"] }),
+		false,
+	);
+	const get = (...args) =>
+		target.kubectl(["get", ...args, "-o", "json"], undefined, counts);
+	assert.equal(
+		JSON.parse(get("namespace", "agent-infra").stdout).metadata.uid,
+		"prod",
+	);
+	assert.throws(() => get("namespace", "unrelated"));
+	assert.throws(() => get("role", "other", "-n", "agent-infra-deployer"));
+	assert.throws(() => get("rolebindings", "-n", "unrelated"));
+	const material = {
+		namespace: "agent-infra-deployer",
+		resource: "secrets",
+		verb: "get",
+		name: "other",
+	};
+	assert.equal(review(material), true);
+	const role = JSON.parse(
+		get("role", "materials", "-n", "agent-infra-deployer").stdout,
+	);
+	target.kubectl(
+		["replace", "-f", "-", "-o", "json"],
+		JSON.stringify({ ...role, rules: expectedRules }),
+		counts,
+	);
+	assert.equal(review(material), false);
+	assert.equal(review({ ...material, name: "production-deployer" }), true);
+	assert.equal(
+		review({ ...material, name: "production-deployer", verb: "patch" }),
+		false,
+	);
 });
+
+function approveFour(f, approval, reserve, plans) {
+	const { operation, version, notBefore, expires } = reserve;
+	const { sha256, scopeSha256, prefixSha256, planSha256 } = read(
+		join(process.env.HOME, operation + ".writer.measured.json"),
+	);
+	const approved = {
+		...reserve,
+		state: "approved",
+		permissions: plans.map((plan) => ({
+			role: "installer",
+			action: plan.action,
+			records: { plan: digest(plan) },
+		})),
+		content: {
+			sha256,
+			scopeSha256,
+			prefixSha256,
+			planSha256,
+			installer: f.control.subjects.writer,
+			scope: {
+				repository: "AgoraIO-Extensions/agent-infra",
+				ref: "refs/heads/main",
+				version,
+			},
+		},
+	};
+	const change = "98765432-0000-4000-8000-123456789003";
+	const { uid, resourceVersion } = f.objects[approvalName].metadata;
+	mount(change + ".change.json", {
+		change,
+		operation,
+		kind: "approve",
+		installation: f.control.installation,
+		uid,
+		resourceVersion,
+		previousSha256: digest({ ...approval, approvals: [reserve] }),
+		nextSha256: digest({ ...approval, approvals: [approved] }),
+		notBefore,
+		expires,
+		approval: approved,
+	});
+	f.state.role = "custodian";
+	custody("apply", change);
+	return approved;
+}
+
+async function checkFourStage(
+	t,
+	stage,
+	objects,
+	{ control, target, reserve, approved },
+) {
+	const reads = [];
+	let identity = 0;
+	let ssar = 0;
+	const state = {
+		objects,
+		control,
+		role: "installer",
+		attempts: 0,
+		// The synthetic transport consults manager only for auth whoami.
+		get manager() {
+			identity++;
+			return undefined;
+		},
+		override(cmd, kind, key) {
+			if (kind === "--raw") ssar++;
+			if (cmd === "get" && kind === "secret") reads.push(key);
+		},
+	};
+	attach(state);
+	const client = controlClient("installer");
+	const snapshot = client.read(approvalName);
+	const history = checkedHistory(client.read(journalName));
+	const allowed = stage === "approved";
+	const witnessed = allowed || stage === "witnessed";
+	assert.equal(
+		history.versions.get(reserve.version)?.state,
+		witnessed ? "reserved" : undefined,
+	);
+	if (stage === "empty") assert.deepEqual(snapshot.value.approvals, []);
+	else
+		assert.deepEqual(
+			approvedVersion(snapshot, reserve.operation),
+			allowed ? approved : reserve,
+		);
+	const recordDirectory = join(process.env.HOME, stage);
+	mkdirSync(recordDirectory, { mode: 0o700 });
+	for (const original of target.plans) {
+		const plan = { ...original, witness: history.location.tip };
+		const { action, installer, clusterUid } = plan;
+		const counts = { requests: 0, dry: 0, writes: 0 };
+		const input = {
+			username: installer,
+			clusterUid,
+			recordDirectory,
+			readApproval: () => plan,
+		};
+		const io = { kubectl: (args, body) => target.kubectl(args, body, counts) };
+		reads.length = 0;
+		identity = 0;
+		ssar = 0;
+		if (!allowed) {
+			assert.ok(
+				!snapshot.value.approvals.some((item) =>
+					item.permissions.some((p) => p.action === action),
+				),
+			);
+			await assert.rejects(
+				fourEntryAccess(action, input, io),
+				action === "four-entry-reconcile"
+					? /FOUR_ENTRY_RESULT_UNKNOWN/
+					: /FOUR_ENTRY_REJECTED/,
+			);
+			assert.deepEqual(reads, [approvalName, journalName]);
+			assert.deepEqual(counts, { requests: 0, dry: 0, writes: 0 });
+		} else {
+			assert.deepEqual(history.location.tip, original.witness);
+			const result = await fourEntryAccess(action, input, io);
+			assert.equal(
+				result,
+				action === "four-entry-check"
+					? "RUNNER_FOUR_ENTRY_CHECKED\n"
+					: "RUNNER_FOUR_ENTRY_VERIFIED\n",
+			);
+			assert.ok(counts.requests > 0 && reads.length > 0);
+			assert.equal(
+				counts.dry,
+				Number(["four-entry-check", "four-entry-install"].includes(action)),
+			);
+			assert.equal(counts.writes, Number(action === "four-entry-install"));
+		}
+		assert.ok(identity > 0 && ssar > 0);
+		assert.equal(state.attempts, 0);
+		t.diagnostic(
+			JSON.stringify({
+				stage,
+				action,
+				identity,
+				ssar,
+				controlReads: reads.length,
+				...counts,
+			}),
+		);
+	}
+}
+
+const parties = ["custodian", "writer", "installer"];
+
+function assertPrefix(f, list) {
+	const keys = list.map(slot);
+	assert.deepEqual(f.attempts, keys);
+	assert.deepEqual([...f.items.keys()], keys);
+	assert.deepEqual([...f.audit.keys()], keys);
+	assert.deepEqual(
+		f.attested.receipts.map((r) => r.slot),
+		keys,
+	);
+}
+
+// Observe the transport without replacing the initial client's permission checks.
+function observe(f, intercept) {
+	const original = f.state.override;
+	f.state.override = (cmd, kind, key, args, input) => {
+		const body = input && JSON.parse(input);
+		return (
+			intercept(cmd, kind, key, body) ?? original(cmd, kind, key, args, input)
+		);
+	};
+}
+
+for (const path of ["original", "strict", "hypothetical double read"]) {
+	test(`initial handover: ${path}`, (t) => {
+		const f = setup(t);
+		const reviews = { manager: 0, custodian: 0, writer: 0, installer: 0 };
+		const dry = [];
+		const reads = new Set();
+		observe(f, (cmd, kind, key, body) => {
+			if (kind === "--raw")
+				reviews[f.state.manager ? "manager" : f.state.role]++;
+			if (kind === "--dry-run=server") dry.push(body);
+			if (
+				cmd === "get" &&
+				!f.state.manager &&
+				f.state.role === "installer" &&
+				kind !== "namespace"
+			)
+				reads.add(kind + "." + key);
+		});
+		const actions = [];
+		const track =
+			(fn) =>
+			(action, ...args) => {
+				actions.push(action);
+				return fn(action, ...args);
+			};
+		const run = track(installInitial);
+		const control = track(initialControl);
+		const all = f.start({ run, prepare: control, repeatPrepare: false });
+		assert.equal(all.length, 17);
+		assert.equal(
+			run("inspect"),
+			"PILOT_INITIAL_NOT_INSTALLED_NEXT " + slot(all[0]),
+		);
+		for (const [i, item] of all.entries()) {
+			assert.equal(
+				run("create", slot(item)),
+				"PILOT_INITIAL_AWAITING_ORIGINAL",
+			);
+			assert.equal(dry.length, namespace(item) ? 2 : 1);
+			const [valid, invalid] = dry.splice(0);
+			assert.deepEqual(valid, item);
+			if (namespace(item))
+				assert.equal(
+					invalid.metadata.annotations["agent-infra.agora.io/pilot-initial"],
+					"invalid",
+				);
+			if (namespace(item))
+				assert.deepEqual(invalid, {
+					...item,
+					metadata: {
+						...item.metadata,
+						annotations: {
+							...item.metadata.annotations,
+							"agent-infra.agora.io/pilot-initial": "invalid",
+						},
+					},
+				});
+			f.pin(item);
+			const next = all[i + 1];
+			const expected = next
+				? "PILOT_INITIAL_PARTIAL_NEXT " + slot(next)
+				: "PILOT_INITIAL_RECORDS_CONFIRMED";
+			if (path !== "strict") assert.equal(run("reconcile"), expected);
+			if (path !== "original")
+				assert.equal(
+					run(path === "strict" && next ? "inspect" : "verify"),
+					expected,
+				);
+		}
+		f.handOver();
+		for (const role of parties) {
+			f.state.role = role;
+			control("verify");
+		}
+		assertPrefix(f, all);
+		assert.deepEqual(
+			new Set([...reads].filter((key) => f.items.has(key))),
+			new Set(all.map(slot)),
+		);
+		assert.deepEqual(reviews, {
+			manager: all.length * 2 * 3,
+			custodian: 20,
+			writer: 20,
+			installer: 18,
+		});
+		assert.equal(actions.length, path === "hypothetical double read" ? 57 : 40);
+		t.diagnostic(
+			JSON.stringify({
+				entries: actions.length,
+				reviews,
+				sent: f.attempts.length,
+				stored: f.items.size,
+				audited: f.audit.size,
+			}),
+		);
+		if (path === "strict") checkInstallerReads(f, all);
+	});
+}
+
+function checkInstallerReads(f, all) {
+	let missing;
+	const denied = new Error("installer named GET denied");
+	observe(f, (cmd, kind, key) => {
+		if (cmd === "get" && kind + "." + key === missing) throw denied;
+	});
+	const extra = all.filter((item) => !["Secret", "Lease"].includes(item.kind));
+	assert.equal(extra.length, 14);
+	for (const item of extra) {
+		missing = slot(item);
+		assert.throws(
+			() => initialControl("verify"),
+			(error) => error === denied,
+		);
+	}
+	assertPrefix(f, all);
+	assert.equal(f.state.attempts, 0);
+}
+
+function confirmed(f, list) {
+	for (const item of list) {
+		installInitial("create", slot(item));
+		f.pin(item);
+		assert.match(installInitial("inspect"), /PARTIAL_NEXT/);
+	}
+	assertPrefix(f, list);
+}
+
+for (const [number, kind] of [
+	[1, "ValidatingAdmissionPolicy"],
+	[10, "Role"],
+	[11, "Role"],
+	[14, "RoleBinding"],
+	[15, "RoleBinding"],
+]) {
+	test(`positive dry run refused at item ${number} despite create/get`, (t) => {
+		const f = setup(t);
+		const all = f.start();
+		const prefix = all.slice(0, number - 1);
+		confirmed(f, prefix);
+		const item = all[number - 1];
+		assert.equal(item.kind, kind);
+		const denied = new Error("content refused");
+		const reviews = [];
+		observe(f, (_, mode, _key, body) => {
+			if (mode === "--raw") reviews.push(body.spec.resourceAttributes.verb);
+			if (mode === "--dry-run=server") {
+				assert.deepEqual(body, item);
+				throw denied;
+			}
+		});
+		assert.throws(
+			() => installInitial("create", slot(item)),
+			(error) => error === denied,
+		);
+		assert.deepEqual(reviews.slice(0, 2), ["create", "get"]);
+		assertPrefix(f, prefix);
+	});
+}
+
+for (const [number, resource] of [
+	[1, "validatingadmissionpolicies"],
+	[2, "validatingadmissionpolicybindings"],
+]) {
+	test(`item ${number} stops on loss of required permission after dry run`, (t) => {
+		const f = setup(t);
+		const all = f.start();
+		const prefix = all.slice(0, number - 1);
+		confirmed(f, prefix);
+		const item = all[number - 1];
+		let verb;
+		let matches;
+		observe(f, (_, mode, _key, body) => {
+			if (mode !== "--raw") return;
+			const a = body.spec.resourceAttributes;
+			if (
+				(verb === "create" || a.name === item.metadata.name) &&
+				a.resource === resource &&
+				a.verb === verb &&
+				++matches === 2
+			)
+				return { ...body, status: { allowed: false } };
+		});
+		for (verb of ["create", "get"]) {
+			matches = 0;
+			assert.throws(
+				() => installInitial("create", slot(item)),
+				/PERMISSION_DENIED/,
+			);
+			assert.equal(matches, 2);
+			assertPrefix(f, prefix);
+		}
+	});
+}
+
+test("sixteen receipts cannot release any party", (t) => {
+	const f = setup(t);
+	const prefix = f.start().slice(0, 16);
+	confirmed(f, prefix);
+	f.handOver();
+	for (const role of parties) {
+		f.state.role = role;
+		assert.throws(() => initialControl("verify"), /anchored.receipts.length/);
+	}
+	assertPrefix(f, prefix);
+});
+
+test("expired change permits only original accounting with a fresh observation", (t) => {
+	const f = setup(t);
+	const [first, second] = f.start();
+	confirmed(f, [first]);
+	t.mock.method(Date, "now", () => f.plan.expires + 1);
+	assert.throws(() => installInitial("reconcile"), /WINDOW_INVALID/);
+	mount("initial-pins.json", {
+		...f.attested,
+		observedAt: Date.now(),
+		expires: Date.now() + 10000,
+	});
+	assert.equal(
+		installInitial("reconcile"),
+		"PILOT_INITIAL_PARTIAL_NEXT " + slot(second),
+	);
+	for (const action of ["inspect", "verify", "create"])
+		assert.throws(
+			() =>
+				installInitial(action, action === "create" ? slot(second) : undefined),
+			/WINDOW_INVALID/,
+		);
+	assertPrefix(f, [first]);
+});
+
+for (const mode of ["lost", "before"]) {
+	test(`each interrupted creation reconciles once without replay or accepting a replacement: ${mode}`, (t) => {
+		const f = setup(t);
+		const all = f.start();
+		f.log.mode = mode;
+		for (const [i, item] of all.entries()) {
+			const key = slot(item);
+			assert.throws(() => installInitial("create", key), /RESULT_UNKNOWN/);
+			assert.throws(() => installInitial("create", key), /RESULT_UNKNOWN/);
+			if (mode === "before") {
+				assert.equal(f.items.has(key), false);
+				assert.throws(() => installInitial("reconcile"), /RESULT_UNKNOWN/);
+				f.late();
+			}
+			assert.throws(() => installInitial("reconcile"), /RESULT_UNKNOWN/);
+			f.pin(item);
+			const original = f.items.get(key);
+			const uid = original.metadata.uid;
+			original.metadata.uid = "replacement";
+			assert.throws(() => installInitial("reconcile"));
+			original.metadata.uid = uid;
+			assert.equal(
+				installInitial("reconcile"),
+				all[i + 1]
+					? "PILOT_INITIAL_PARTIAL_NEXT " + slot(all[i + 1])
+					: "PILOT_INITIAL_RECORDS_CONFIRMED",
+			);
+			assertPrefix(f, all.slice(0, i + 1));
+		}
+		f.handOver();
+		f.state.role = "installer";
+		initialControl("verify");
+	});
+}
 
 test("a genuine registered chain remains byte-identical; missing evidence, failed old-pool closure and orphaned output never bootstrap", (t) => {
 	const f = setup(t, true);
@@ -701,9 +1505,24 @@ test("a racing manager cannot create twice, repeat an unresolved intent, or adva
 	f.attested.receipts = [];
 	f.attest();
 	assert.throws(() => installInitial("verify"));
-	f.attested.receipts = [{ ...proof, bodySha256: "0".repeat(64) }];
-	f.attest();
-	assert.throws(() => installInitial("create", slot(second)));
+	for (const wrong of [
+		{ bodySha256: "0".repeat(64) },
+		{ slot: slot(second) },
+		{ groups: ["other"] },
+		{ groups: undefined },
+		{ user: "other" },
+		{ code: 200 },
+		{ dryRun: true },
+		{ dryRun: undefined },
+		{ proposalSha256: digest({}) },
+		{ stage: "RequestReceived" },
+		{ createdAt: f.plan.expires },
+	]) {
+		f.attested.receipts = [{ ...proof, ...wrong }];
+		f.attest();
+		assert.throws(() => installInitial("reconcile"));
+		assert.throws(() => installInitial("create", slot(second)));
+	}
 	assert.deepEqual(f.attempts, [slot(first)]);
 });
 
@@ -879,3 +1698,609 @@ test("two old dispatches require three distinct attempts and proof beyond checko
 	assert.throws(() => check(scope.attempts, { revisionNow: 24 }));
 	assert.deepEqual(f.attempts, []);
 });
+
+test("two concurrent command executions reserve one durable intent and send once", async (t) => {
+	const { Worker } = await import("node:worker_threads");
+	const { once } = await import("node:events");
+	const f = setup(t);
+	const [first] = f.start();
+	const barrier = new Int32Array(new SharedArrayBuffer(4));
+	const compete = async () => {
+		const worker = new Worker(
+			new URL("./support/pilot-initial-race.mjs", import.meta.url),
+			{
+				env: process.env,
+				workerData: {
+					plan: f.plan,
+					slot: slot(first),
+					target: f.boundary.target,
+					barrier,
+				},
+			},
+		);
+		const [message] = await once(worker, "message");
+		return message;
+	};
+	const results = await Promise.all([compete(), compete()]);
+	assert.equal(barrier[0], 2);
+	assert.deepEqual(results.map((r) => r.sends).sort(), [0, 1]);
+	assert.deepEqual(results.map((r) => r.result).sort(), [
+		"EEXIST",
+		"PILOT_INITIAL_AWAITING_ORIGINAL",
+	]);
+	assert.throws(() => installInitial("create", slot(first)), /RESULT_UNKNOWN/);
+	assert.equal(f.attempts.length, 0);
+});
+
+test("post-fsync interruption before transport leaves an unrepeatable unknown", (t) => {
+	const f = setup(t);
+	const [first] = f.start();
+	const key = slot(first);
+	let stop = true;
+	observe(f, () => {
+		if (
+			stop &&
+			readdirSync(f.plan.directory).includes("initial-" + key + ".intent")
+		) {
+			stop = false;
+			throw Error("interrupted after durable intent");
+		}
+	});
+	for (const action of ["create", "reconcile", "create"]) {
+		assert.throws(
+			() => installInitial(action, action === "create" ? key : undefined),
+			/RESULT_UNKNOWN/,
+		);
+	}
+	assert.equal(stop, false);
+	assertPrefix(f, []);
+});
+
+test("a successful negative probe, other rule, binding, object or generic refusal is inconclusive", (t) => {
+	const f = setup(t);
+	const all = f.start();
+	confirmed(f, all.slice(0, 2));
+	const item = all[2];
+	const reason = `The secrets "${item.metadata.name}" is invalid: : ValidatingAdmissionPolicy 'pilot-initial-records' with binding 'pilot-initial-records' denied request: PILOT_INITIAL_CREATE_DENIED\n`;
+	let detail;
+	observe(f, (_, mode, _key, body) => {
+		if (
+			mode !== "--dry-run=server" ||
+			body.metadata.annotations["agent-infra.agora.io/pilot-initial"] !==
+				"invalid"
+		)
+			return;
+		if (!detail) return body;
+		throw Object.assign(Error("synthetic"), { stderr: detail });
+	});
+	for (detail of [
+		"",
+		"Forbidden",
+		reason.replace("Policy 'pilot", "Policy 'other"),
+		reason.replace("binding 'pilot", "binding 'other"),
+		reason.replace("CREATE_DENIED", "OPERATION_DENIED"),
+		reason.replace(item.metadata.name, "other"),
+		reason + reason,
+	]) {
+		assert.throws(() => installInitial("create", slot(item)));
+		assertPrefix(f, all.slice(0, 2));
+		assert.equal(
+			readdirSync(f.plan.directory).filter((n) => n.endsWith(".intent")).length,
+			2,
+		);
+	}
+});
+
+test("management accepts only the two reviewed kubectl releases", (t) => {
+	const f = setup(t);
+	f.start();
+	for (const version of ["v1.33.4", "v1.36.1"]) {
+		f.state.gitVersion = version;
+		assert.match(installInitial("inspect"), /NOT_INSTALLED/);
+	}
+	for (const version of [
+		"v1.33.5",
+		"v1.33.4+local",
+		"v1.36.0",
+		"v1.36.2",
+		"v1.36.1-rc.1",
+		"v1.36.1+local",
+	]) {
+		f.state.gitVersion = version;
+		assert.throws(
+			() => installInitial("inspect"),
+			/PILOT_INITIAL_TOOL_UNAVAILABLE/,
+		);
+	}
+	assertPrefix(f, []);
+});
+
+test("ownership, mode and physical single-link path are checked before YAML parsing", async (t) => {
+	const { managerClient } = await import(
+		"../deploy/ack/runners/pilot-initial-manager.ts"
+	);
+	const f = setup(t);
+	const material = initialMaterial();
+	const file = process.env.AGENT_INFRA_KUBECONFIG;
+	const malformed = "invalid: [";
+	writeFileSync(file, malformed);
+	const check = (path) => {
+		process.env.AGENT_INFRA_KUBECONFIG = path;
+		assert.throws(
+			() => managerClient(material),
+			/RUNNER_INSTALL_PILOT_RECORD_UNKNOWN/,
+		);
+	};
+	assert.throws(() => managerClient(material), { name: "YAMLParseError" });
+	check(relative(process.cwd(), file));
+	const alias = join(f.plan.directory, "alias");
+	symlinkSync(file, alias);
+	check(alias);
+	const wrongMode = join(f.plan.directory, "readonly");
+	writeFileSync(wrongMode, malformed, { mode: 0o400 });
+	check(wrongMode);
+	const other = process.getuid() + 1;
+	const uid = t.mock.method(process, "getuid", () => other);
+	check(file);
+	uid.mock.restore();
+	linkSync(file, join(f.plan.directory, "hardlink"));
+	check(file);
+	assertPrefix(f, []);
+});
+
+test("management uses only the pinned context, original file, static login and TLS target", (t) => {
+	const f = setup(t);
+	const [item] = f.start();
+	const path = process.env.AGENT_INFRA_KUBECONFIG;
+	const original = read(path);
+	const attempt = () => installInitial("create", slot(item));
+	for (const code of ["ENOENT", "EACCES"]) {
+		f.state.toolError = code;
+		assert.throws(attempt, /PILOT_INITIAL_TOOL_UNAVAILABLE/);
+	}
+	delete f.state.toolError;
+	mount("initial.json", {
+		...f.plan,
+		manager: { ...f.plan.manager, sha256: "0".repeat(64) },
+	});
+	assert.throws(attempt, /digest===sha256/);
+	f.files();
+	process.env.KUBECONFIG = path;
+	delete process.env.AGENT_INFRA_KUBECONFIG;
+	assert.throws(attempt);
+	process.env.AGENT_INFRA_KUBECONFIG = path;
+	for (const mutate of [
+		(c) => {
+			c["current-context"] = "other";
+		},
+		(c) => {
+			c.clusters[0].cluster.server = "https://other.invalid";
+		},
+		(c) => {
+			c.clusters[0].cluster["certificate-authority-data"] = "wrong";
+		},
+		(c) => {
+			c.users[0].user.as = "other";
+		},
+		(c) => {
+			c.users[0].user.exec = { command: "ignored" };
+		},
+		(c) => {
+			c.clusters[0].cluster["insecure-skip-tls-verify"] = true;
+		},
+	]) {
+		const config = structuredClone(original);
+		mutate(config);
+		writeFileSync(path, JSON.stringify(config));
+		assert.throws(attempt);
+	}
+	writeFileSync(path, JSON.stringify(original));
+	f.log.race = () => writeFileSync(path, JSON.stringify(original) + " ");
+	assert.throws(attempt);
+	assertPrefix(f, []);
+});
+
+test("unversioned original bytes and intent permit only original-number reconciliation", (t) => {
+	const f = setup(t);
+	const { version, manager, device, inode, ...plan } = f.plan;
+	mount("initial.json", plan);
+	const { proposal } = initialMaterial();
+	const [first, second] = proposal.items;
+	const text = JSON.stringify(proposal);
+	// Golden bytes of the old renderer with only the variable plan hash normalized.
+	assert.equal(
+		pilotDigest(
+			JSON.stringify(proposal.items.slice(0, 2)).replaceAll(
+				digest(plan),
+				"0".repeat(64),
+			),
+		),
+		"23cd19f141b17576e70358256b60e604ab42f0bdfb109388a11e576c70a11aca",
+	);
+	assert(!text.includes("PILOT_INITIAL_OPERATION_DENIED"));
+	const save = (path, text) =>
+		writeFileSync(join(plan.directory, path), text, { mode: 0o600 });
+	save("pilot-initial.json", text);
+	const planSha256 = digest(plan);
+	const key = slot(first);
+	save(
+		"initial-" + key + ".intent",
+		JSON.stringify({
+			change: plan.change,
+			planSha256,
+			slot: key,
+			body: digest(first),
+		}),
+	);
+	const live = structuredClone(first);
+	Object.assign(live.metadata, {
+		uid: "original",
+		resourceVersion: "7",
+		generation: 1,
+	});
+	live.status = { observedGeneration: 1, typeChecking: {} };
+	f.items.set(key, live);
+	const receipt = {
+		auditId: initialChange,
+		uid: "original",
+		resourceVersion: "7",
+		createdAt: Date.now(),
+		stage: "ResponseComplete",
+		verb: "create",
+		code: 201,
+		change: plan.change,
+		clusterUid: plan.control.clusterUid,
+		installation: plan.control.installation,
+		namespaceUid: "",
+		slot: key,
+		bodySha256: digest(first),
+		user: plan.operator.username,
+	};
+	const pins = {
+		...f.attested,
+		planSha256,
+		receipts: [receipt],
+		observedAt: Date.now(),
+		unsettled: [],
+		next: slot(second),
+	};
+	mount("initial-pins.json", pins);
+	f.state.manager = management;
+	assert.match(installInitial("reconcile"), /PARTIAL_NEXT/);
+	for (const action of ["inspect", "verify", "create"])
+		assert.throws(() =>
+			installInitial(action, action === "create" ? slot(second) : undefined),
+		);
+	for (const action of ["prepare", "verify"])
+		assert.throws(() => initialControl(action));
+	mount("initial-pins.json", { ...pins, change: "other" });
+	assert.throws(() => installInitial("reconcile"));
+	mount("initial-pins.json", pins);
+	save("pilot-initial.json", text + " ");
+	assert.throws(() => installInitial("reconcile"));
+	assert.equal(f.attempts.length, 0);
+});
+
+test("a different physical directory or substituted full proposal cannot start", (t) => {
+	const f = setup(t);
+	const [first] = f.start();
+	const create = () => installInitial("create", slot(first));
+	mount("initial.json", { ...f.plan, inode: f.plan.inode + 1 });
+	assert.throws(create, /stat.ino/);
+	f.files();
+	mount("initial-pins.json", { ...f.attested, proposalSha256: digest([]) });
+	assert.throws(create);
+	f.attest();
+	const path = join(f.plan.directory, "pilot-initial.json");
+	const proposal = read(path);
+	proposal.items.at(-1).metadata.name = "other";
+	writeFileSync(path, JSON.stringify(proposal));
+	assert.throws(create);
+	assertPrefix(f, []);
+});
+
+test("last permission change after intent never reaches create", (t) => {
+	const f = setup(t);
+	const [first] = f.start();
+	const create = () => installInitial("create", slot(first));
+	observe(f, (_, mode, _key, body) => {
+		if (
+			mode === "--raw" &&
+			body.spec.resourceAttributes.verb === "get" &&
+			readdirSync(f.plan.directory).some((n) => n.endsWith(".intent"))
+		) {
+			return { ...body, status: { allowed: false } };
+		}
+	});
+	assert.throws(create, /RESULT_UNKNOWN/);
+	assert.throws(create, /RESULT_UNKNOWN/);
+	assertPrefix(f, []);
+});
+
+test("a change crossing midnight expires on the final pre-send check", (t) => {
+	let now = Date.parse("2026-12-29T23:59:30+08:00");
+	t.mock.method(Date, "now", () => now);
+	const f = setup(t);
+	const [first] = f.start();
+	observe(f, (_, mode, _key, body) => {
+		if (
+			mode === "--raw" &&
+			body.spec.resourceAttributes.verb === "get" &&
+			readdirSync(f.plan.directory).some((n) => n.endsWith(".intent"))
+		)
+			now = f.plan.expires;
+	});
+	assert.throws(() => installInitial("create", slot(first)), /RESULT_UNKNOWN/);
+	assert.equal(now, f.plan.expires);
+	assertPrefix(f, []);
+});
+
+test("pinned Homebrew client and embedded certificate config remain management-only", (t) => {
+	const f = setup(t);
+	f.plan.manager.binary = "/opt/homebrew/bin/kubectl";
+	f.attested.planSha256 = digest(f.plan);
+	f.files();
+	f.state.brew = true;
+	const config = read(process.env.AGENT_INFRA_KUBECONFIG);
+	config.users[0].user = {
+		"client-certificate-data": encoded("synthetic-public"),
+		"client-key-data": encoded("synthetic-private"),
+	};
+	writeFileSync(process.env.AGENT_INFRA_KUBECONFIG, JSON.stringify(config));
+	const [first] = f.start();
+	assert.match(installInitial("inspect"), /NOT_INSTALLED/);
+	f.log.race = () => {
+		f.state.manager = {
+			...management,
+			groups: [...management.groups, "changed"],
+		};
+	};
+	assert.throws(
+		() => installInitial("create", slot(first)),
+		/plan.operator.groups/,
+	);
+	assertPrefix(f, []);
+});
+
+const privateRelease = process.env.PILOT_TEST_ARM64_KUBECTL;
+const privateSha =
+	"9092778abaef3079449da4cd70ded0e4be112480c93efcdeace3155968d1d133";
+const privateSuffix =
+	".local/state/agent-infra/tools/pilot-initial/kubectl-v1.36.1";
+function privatePlan(t) {
+	const f = setup(t);
+	const home = mkdtempSync(join(dirname(f.plan.directory), "private-account-"));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const binary = join(home, privateSuffix);
+	Object.assign(f.plan.manager, { binary, sha256: privateSha });
+	f.attested.planSha256 = digest(f.plan);
+	f.files();
+	return { f, home, binary };
+}
+
+test("shared readers accept only a canonical private plan without opening the manager's file", (t) => {
+	const { f, binary } = privatePlan(t);
+	for (const path of [
+		privateSuffix,
+		"/" + privateSuffix,
+		binary + "/",
+		binary + "-copy",
+		binary.replace("/.local/", "/../.local/"),
+		binary.replace("/tools/", "//tools/"),
+	]) {
+		mount("initial.json", {
+			...f.plan,
+			manager: { ...f.plan.manager, binary: path },
+		});
+		assert.throws(() => initialMaterial());
+	}
+	f.files();
+	const [item] = f.start();
+	assert.throws(
+		() => installInitial("create", slot(item)),
+		/PILOT_INITIAL_TOOL_UNAVAILABLE/,
+	);
+	assertPrefix(f, []);
+});
+
+if (privateRelease) {
+	const fs = (await import("node:fs")).default;
+	const os = (await import("node:os")).default;
+	const cp = (await import("node:child_process")).default;
+	const { syncBuiltinESMExports } = await import("node:module");
+	const { managerClient } = await import(
+		"../deploy/ack/runners/pilot-initial-manager.ts"
+	);
+	const bytes = readFileSync(privateRelease);
+	assert.equal(pilotDigest(bytes), privateSha);
+
+	function privateFixture(t) {
+		const { f, home, binary } = privatePlan(t);
+		const account = { uid: process.getuid(), homedir: home };
+		const host = {
+			arch: "arm64",
+			account,
+			executions: 0,
+			version: {
+				platform: "darwin/arm64",
+				gitVersion: "v1.36.1",
+				gitTreeState: "clean",
+				gitCommit: "756939600b9a7180fc2df6550a4585b638875e67",
+			},
+		};
+		// Model the account database, platform and trusted system ancestors
+		// above the sandbox. The home, directories, file, hashes and ACLs are real.
+		const stat = fs.lstatSync;
+		const exec = cp.execFileSync;
+		const mocks = [
+			t.mock.method(os, "arch", () => host.arch),
+			t.mock.method(os, "userInfo", () => host.account),
+			t.mock.method(fs, "lstatSync", (path, ...args) => {
+				const s = stat(path, ...args);
+				if (typeof path === "string" && home.startsWith(path + "/") && s) {
+					s.uid = 0;
+					s.mode &= ~0o022;
+				}
+				return s;
+			}),
+			t.mock.method(cp, "execFileSync", (tool, args, opts) => {
+				if (tool !== binary) return exec(tool, args, opts);
+				host.executions++;
+				if (args[5] === "version")
+					return JSON.stringify({ clientVersion: host.version });
+				return exec("/usr/local/bin/kubectl", args, opts);
+			}),
+		];
+		syncBuiltinESMExports();
+		t.after(() => {
+			for (const mock of mocks) mock.mock.restore();
+			syncBuiltinESMExports();
+		});
+		const all = f.start();
+		mkdirSync(dirname(binary), { recursive: true, mode: 0o700 });
+		const put = () => writeFileSync(binary, bytes, { mode: 0o700, flag: "wx" });
+		put();
+		process.env.PATH = f.plan.directory;
+		return { f, host, account, binary, all, put };
+	}
+
+	test("private release checks the real filesystem and exact official build before login", (t) => {
+		const { f, host, account, binary, put } = privateFixture(t);
+		const open = () => managerClient(initialMaterial());
+		const reject = () => assert.throws(open, /PILOT_INITIAL_TOOL_UNAVAILABLE/);
+		host.arch = "x64";
+		reject();
+		host.arch = "arm64";
+		host.account = { ...account, uid: 0 };
+		reject();
+		host.account = { ...account, uid: account.uid + 1 };
+		reject();
+		host.account = { ...account, homedir: process.env.HOME };
+		reject();
+		host.account = account;
+		const euid = t.mock.method(process, "geteuid", () => account.uid + 1);
+		reject();
+		euid.mock.restore();
+		const parent = dirname(binary);
+		const ancestor = dirname(parent);
+		for (const [path, mode] of [
+			[ancestor, 0o722],
+			[binary, 0o600],
+			[binary, 0o722],
+		]) {
+			fs.chmodSync(path, mode);
+			reject();
+			fs.chmodSync(path, 0o700);
+		}
+		for (const path of [binary, parent]) {
+			fs.renameSync(path, path + ".original");
+			symlinkSync(path + ".original", path);
+			reject();
+			fs.unlinkSync(path);
+			fs.renameSync(path + ".original", path);
+		}
+		linkSync(binary, binary + ".other");
+		reject();
+		fs.unlinkSync(binary + ".other");
+		const acl = (path, rule) =>
+			cp.execFileSync("/bin/chmod", ["+a", rule, path], { stdio: "pipe" });
+		const clear = (path) =>
+			cp.execFileSync("/bin/chmod", ["-N", path], { stdio: "pipe" });
+		for (const [path, rule] of [
+			[ancestor, "everyone allow delete_child"],
+			[binary, "everyone allow write"],
+		]) {
+			acl(path, rule);
+			try {
+				reject();
+			} finally {
+				clear(path);
+			}
+		}
+		rmSync(binary);
+		writeFileSync(binary, "unapproved", { mode: 0o700 });
+		reject();
+		f.plan.manager.sha256 = pilotDigest("unapproved");
+		f.files();
+		reject();
+		f.plan.manager.sha256 = privateSha;
+		f.files();
+		rmSync(binary);
+		put();
+		assert.equal(host.executions, 0);
+		const version = host.version;
+		for (const patch of [
+			{ gitVersion: "v1.33.4" },
+			{ gitTreeState: "dirty" },
+			{ gitCommit: "other" },
+			{ platform: "darwin/amd64" },
+		]) {
+			host.version = { ...version, ...patch };
+			reject();
+		}
+		assert.equal(host.executions, 4);
+		host.version = version;
+		acl(parent, "everyone deny delete");
+		try {
+			open();
+		} finally {
+			clear(parent);
+		}
+		assert.equal(host.executions, 5);
+		assertPrefix(f, []);
+	});
+
+	test("private replacement before intent or at the last permission review never sends", (t) => {
+		const { f, binary, all, put } = privateFixture(t);
+		const create = () => installInitial("create", slot(all[0]));
+		const swap = () => {
+			rmSync(binary);
+			put();
+		};
+		f.log.race = swap;
+		assert.throws(create);
+		assert(!readdirSync(f.plan.directory).some((n) => n.endsWith(".intent")));
+		let replaced = false;
+		observe(f, (_, mode, _key, body) => {
+			if (
+				!replaced &&
+				mode === "--raw" &&
+				body.spec.resourceAttributes.verb === "get" &&
+				readdirSync(f.plan.directory).some((n) => n.endsWith(".intent"))
+			) {
+				replaced = true;
+				swap();
+			}
+		});
+		assert.throws(create, /RESULT_UNKNOWN/);
+		assert(replaced);
+		assert.throws(create, /RESULT_UNKNOWN/);
+		assert.throws(() => installInitial("reconcile"), /RESULT_UNKNOWN/);
+		assertPrefix(f, []);
+	});
+
+	test("private management covers all four actions without a tool on the verifying accounts", (t) => {
+		const { f, host, binary, all } = privateFixture(t);
+		assert.match(installInitial("inspect"), /NOT_INSTALLED/);
+		for (const item of all) {
+			assert.equal(
+				installInitial("create", slot(item)),
+				"PILOT_INITIAL_AWAITING_ORIGINAL",
+			);
+			f.pin(item);
+		}
+		for (const action of ["verify", "reconcile"])
+			assert.equal(installInitial(action), "PILOT_INITIAL_RECORDS_CONFIRMED");
+		assertPrefix(f, all);
+		rmSync(binary);
+		f.handOver();
+		for (const role of parties) {
+			host.account = {
+				uid: process.getuid() + 1,
+				homedir: join(f.plan.directory, role),
+			};
+			f.state.role = role;
+			initialControl("verify");
+		}
+	});
+}

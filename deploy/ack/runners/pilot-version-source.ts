@@ -32,6 +32,25 @@ export function measurePilotInput(root: string, binding: PilotBinding, helmMain:
 	return {sha256, scopeSha256, prefixSha256: pilotDigest(prefix)};
 }
 
+export function pilotAliasTarget(path: string, data: Buffer) {
+	assert(path.startsWith(secrets) && data.length <= 240);
+	const parts = posix.dirname(path).split("/");
+	let descending = false;
+	for (const part of utf8.decode(data).split("/")) {
+		if (part === "..") {
+			assert(!descending && parts.length > 2);
+			parts.pop();
+		} else if (part === ".") {
+			assert(!descending);
+		} else {
+			assert(/^[\w-][\w.-]*$/u.test(part));
+			descending = true;
+			parts.push(part);
+		}
+	}
+	return parts.join("/");
+}
+
 function originalFiles(root: string, binding: PilotBinding, helmMain: string, files: string[], aliasTargets: string[],
 	exceptions: Set<string>) {
 	checkPilotPaths(files, aliasTargets, exceptions);
@@ -86,22 +105,7 @@ function originalFiles(root: string, binding: PilotBinding, helmMain: string, fi
 		const blob = blobs.get(path)!;
 		const data = bytes.get(blob.id)!;
 		if (blob.mode !== "120000") return encode(data);
-		assert(path.startsWith(secrets) && data.length <= 240);
-		const parts = posix.dirname(path).split("/");
-		let descending = false;
-		for (const part of utf8.decode(data).split("/")) {
-			if (part === "..") {
-				assert(!descending && parts.length > 2);
-				parts.pop();
-			} else if (part === ".") {
-				assert(!descending);
-			} else {
-				assert(/^[\w-][\w.-]*$/u.test(part));
-				descending = true;
-				parts.push(part);
-			}
-		}
-		const target = parts.join("/");
+		const target = pilotAliasTarget(path, data);
 		const resolved = blobs.get(target);
 		assert(target.startsWith(secrets) && !exceptions.has(target) && resolved && resolved.mode !== "120000");
 		used.add(target);

@@ -14,13 +14,14 @@ import { checkArchiveProjection } from "./preview-installation.ts";
 import {
 	comparePostInstallChange, ordinaryFiles, ordinaryPackageSnapshot, previewOrdinaryDiffError, previewOrdinaryDiffPath,
 } from "./preview-ordinary-diff.ts";
-import { interruptedPath, measurementPath, p3NamespaceUidSha256, p3ScopeError, probeGitEnvironment, readP3PairOrigin, readP3PostInstallOrigin } from "./preview-p3-scope.ts";
+import { previousNetworkSource, isFirstSuccessor, submissionAncestors, firstSubmitPath, interruptedPath, measurementPath, p3NamespaceUidSha256, p3ScopeError, probeGitEnvironment, readP3PairOrigin, readP3PostInstallOrigin } from "./preview-p3-scope.ts";
 import { assertP3InstallInputs, p3Application, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
 
 type Source = { uid: string; resourceVersion: string };
 type Kube = (args: string[], input?: string) => string;
 type Published = {
 	run: number;
+	sealed?: string;
 	target: { uid: string; resourceVersion: string };
 	binding: Record<string, unknown>;
 	checkCurrent(): void;
@@ -268,7 +269,29 @@ async function review(holder: Publisher) {
 			readGit("rev-parse", "--verify", sha + ":" + file) === blob, previousInvalid);
 	};
 	assert(!!facts.creation === !!facts.interruption, previousInvalid);
-	same(facts.interruption ? measurementPath : installationFile, facts.executorSha, facts.reviewBlob);
+	if (facts.measurement) {
+		const submission = holder.submitted?.scope;
+		assert(facts.interruption && facts.measurement.executorSha !== facts.executorSha && submission &&
+			isFirstSuccessor(submission) && submission.executorSha === facts.executorSha &&
+			submission.reviewId === facts.reviewId && submission.blob === facts.reviewBlob &&
+			isDeepStrictEqual(submission.measurement, facts.measurement) &&
+			submission.materialVersion === facts.materialVersion && submission.configurationVersion === facts.configurationVersion &&
+			submission.namespaceUidSha256 === facts.namespaceUidSha256 && submission.installationSha256 === facts.installationSha256 &&
+			submission.bindingSha256 === facts.bindingSha256, previousInvalid);
+		// Only mainline commits are needed here, never retired PR refs.
+		const addition = submission.merge;
+		const chain = [...submissionAncestors, facts.executorSha];
+		assert(addition === chain[0], previousInvalid);
+		for (let i = chain.length - 1; i > 0; i--)
+			assert(readGit("rev-parse", chain[i] + "^@") === chain[i - 1], previousInvalid);
+		assert(readGit("merge-base", "--all", facts.executorSha, executor) === facts.executorSha, previousInvalid);
+		same(firstSubmitPath, addition, facts.reviewBlob);
+		for (const ref of [...chain, executor]) {
+			assert(readGit("ls-tree", "-z", ref, "--", firstSubmitPath) ===
+				"100644 blob " + facts.reviewBlob + "\t" + firstSubmitPath + "\0", previousInvalid);
+		}
+		same(measurementPath, facts.measurement.executorSha, facts.measurement.blob);
+	} else same(facts.interruption ? measurementPath : installationFile, facts.executorSha, facts.reviewBlob);
 	if (facts.creation && facts.interruption) {
 		same(installationFile, facts.creation.executorSha, facts.creation.blob);
 		same(interruptedPath, facts.interruption.executorSha, facts.interruption.blob);
@@ -354,7 +377,17 @@ export async function openPostInstallSource(kube: Kube) {
 				old.binding.packageSha256 === apply.configurationSha256 && before.version === apply.configurationVersion &&
 				json(before.files[materials]!).version === apply.materialVersion && snapshot.materialsSha256 === prior.materialsSha256 &&
 				snapshot.manifestSha256 === prior.manifestSha256, previousInvalid);
-			const live = await installed(kube, before, apply, source, retained);
+			let registration = source;
+			assert(Boolean(holder.submitted) === Boolean(published.sealed), previousInvalid);
+			if (published.sealed) {
+				const { networkEvidenceId, networkEvidence, firstReceipt, sourceIdentity } = published.binding;
+				assert(holder.submitted && typeof networkEvidence === "string" && typeof networkEvidenceId === "number" &&
+					typeof firstReceipt === "string" && isDeepStrictEqual(sourceIdentity,source),invalid);
+				registration = previousNetworkSource(holder.submitted.scope,holder.submitted.actorId,published.run,
+					apply.completedAt,firstReceipt,{networkEvidenceId,networkEvidence},
+					{encoded:published.sealed,source,configuration:old.binding});
+			}
+			const live = await installed(kube, before, apply, registration, retained);
 			const archive = readArchive(before, apply);
 			assert(live.materialSha256 === prior.materialSha256 && live.statusSha256 === prior.statusSha256 &&
 				archive.archiveSha256 === prior.archiveSha256, invalid);
@@ -380,7 +413,7 @@ export async function openPostInstallSource(kube: Kube) {
 					last.origin.reviewId === first.origin.reviewId && last.origin.blob === first.origin.blob &&
 					last.origin.bytes.equals(first.origin.bytes), missing);
 				assert(isDeepStrictEqual(readArchive(before, apply), archive), mismatch);
-				const again = await installed(kube, before, apply, source, retained);
+				const again = await installed(kube, before, apply, registration, retained);
 				assert(isDeepStrictEqual(again, live) &&
 					matchesP3MaterialReadback(spec.files, JSON.parse(again.delivery.toString("utf8")), registered), invalid);
 				latest.checkCurrent();

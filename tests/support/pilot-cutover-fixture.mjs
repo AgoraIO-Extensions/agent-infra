@@ -9,9 +9,8 @@ export const management = {
 	groups: ["system:authenticated"],
 };
 export const change = "98765432-1234-4321-8123-abc123123123";
-export function oldBoundary(control) {
+export function oldBoundary(control, businessUid = "prod") {
 	const { installation, clusterUid, namespaceUid } = control;
-	const businessUid = "prod";
 	const now = Date.now();
 	const access = {
 		pool: "agent-infra-deploy",

@@ -18,24 +18,28 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import zlib, { gzipSync } from "node:zlib";
 import {
-	dispatchFingerprint,
-	issuerFingerprint,
-	localSources,
-	p3Deployment,
-	p3Selection,
-	sourceCheckPassed,
-} from "../deploy/ack/p3-caller.mjs";
-import {
-	p3Request,
-	readP3InstalledApply,
-	readP3Probe,
-	runP3,
-} from "../deploy/ack/p3-release.mjs";
-import { pack } from "../deploy/ack/preflight-results.ts";
-import {
+	at,
+	firstSubmissionFixture,
+	interruptedFile,
+	isolatedSubmission,
+	measurementFile,
+	measurementFixture,
+	mockMeasurementCheckout,
+	networkReceipt,
+	postInstallOriginFixture,
+	releaseReceipt,
+	reservedMeasurement,
+	reviewedP3Fixture,
+	sealedTestInput,
+} from "./support/p3-reviewed-scope.mjs";
+
+const isolatedScope = await isolatedSubmission();
+const { pack } = await import("../deploy/ack/preflight-results.ts");
+const {
 	configurationArchiveBytes,
 	configurationVersionBytes,
 	decodePreviewConfigurationPackage,
+	firstNetworkKey,
 	initialRegistryKey,
 	initialRegistryOperation,
 	initialRegistryPublication,
@@ -46,32 +50,36 @@ import {
 	previewConfigurationPackageKey,
 	previewConfigurationVersionPath,
 	provisionPreviewConfigurationFile,
-} from "../deploy/ack/preview-configuration-package.ts";
-import { initialInputsSha256 } from "../deploy/ack/preview-initial-evidence.ts";
-import {
-	ordinaryDiffDigest,
-	ordinaryPackageSnapshot,
-	previewOrdinaryDiffPath,
-} from "../deploy/ack/preview-ordinary-diff.ts";
-import {
-	currentP3Scope,
-	readReviewedP3Scope,
-	reviewedP3Window,
-} from "../deploy/ack/preview-p3-scope.ts";
-import { suppliedInitialRegistry } from "../deploy/ack/registry-bootstrap.ts";
-import { previewBrowserBinding } from "../deploy/release/standard-browser.mjs";
-import { evaluate } from "../scripts/checks/guard.mjs";
-import { handle } from "../scripts/checks/hook.mjs";
-import { historyFixture } from "./support/p3-executor-history.mjs";
-import { approvedBytes, p3Release } from "./support/p3-preview-release.mjs";
-import {
-	interruptedFile,
-	measurementFile,
-	measurementFixture,
-	mockMeasurementCheckout,
-	postInstallOriginFixture,
-	reviewedP3Fixture,
-} from "./support/p3-reviewed-scope.mjs";
+} = await import("../deploy/ack/preview-configuration-package.ts");
+const { initialInputsSha256 } = await import(
+	"../deploy/ack/preview-initial-evidence.ts"
+);
+const { ordinaryDiffDigest, ordinaryPackageSnapshot, previewOrdinaryDiffPath } =
+	await import("../deploy/ack/preview-ordinary-diff.ts");
+const { currentP3Scope, readReviewedP3Scope, reviewedP3Window } = isolatedScope;
+const { suppliedInitialRegistry } = await import(
+	"../deploy/ack/registry-bootstrap.ts"
+);
+const { previewBrowserBinding } = await import(
+	"../deploy/release/standard-browser.mjs"
+);
+const { evaluate } = await import("../scripts/checks/guard.mjs");
+const { handle } = await import("../scripts/checks/hook.mjs");
+const {
+	dispatchFingerprint,
+	issuerFingerprint,
+	localSources,
+	p3Deployment,
+	p3Selection,
+	sourceCheckPassed,
+} = await import("../deploy/ack/p3-caller.mjs");
+const { p3Request, readP3InstalledApply, readP3Probe, runP3 } = await import(
+	"../deploy/ack/p3-release.mjs"
+);
+const { historyFixture } = await import("./support/p3-executor-history.mjs");
+const { approvedBytes, p3Release } = await import(
+	"./support/p3-preview-release.mjs"
+);
 
 const repo = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
@@ -1816,6 +1824,7 @@ function nativeCaller(t, f = setup(t)) {
 		)
 			return original.exec(program, args, options);
 		state.requests.push({ program, args, timeout: options.timeout });
+		state.observe?.(state.requests.at(-1));
 		if (program === "/Applications/Orca.app/Contents/Resources/bin/orca") {
 			assert.deepEqual(args.slice(-3), ["--environment", "local", "--json"]);
 			state.onOrca?.(args);
@@ -3242,9 +3251,1010 @@ function remainingInstall(t, change, now, fixture = reviewedP3Fixture) {
 	};
 }
 
+// First create the reservation with the old hook. Preserve its six originals,
+// the reservation and the unfilled exclusive claim throughout the handoff.
+// Only the synthetic filesystem clock for that inode is translated.
+async function stoppedInstall(t, execution, completed = true) {
+	return handoffNetwork(await stoppedOriginals(t, execution), completed);
+}
+
+async function stoppedOriginals(t, execution) {
+	const f = remainingInstall(t, undefined, undefined, reservedMeasurement);
+	const { dir, originals } = f;
+	assert.equal(await f.reserve(), null);
+	const old = f.review;
+	const path = join(dir, "submit.deploy");
+	const anchorFile = dir + "-first-anchor.json";
+	const anchor = {
+		uid: "item-synthetic",
+		owner: "owner",
+		after: "e700",
+		version: 31,
+	};
+	writeFileSync(anchorFile, JSON.stringify(anchor) + "\n", {
+		flag: "wx",
+		mode: 0o600,
+	});
+	writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+	for (const name of ["deploy.intent", "submit.deploy"])
+		originals.set(name, readFileSync(join(dir, name)));
+	const stat = fs.fstatSync;
+	const before = fs.lstatSync(path, { bigint: true });
+	const fixed = fs.lstatSync(anchorFile, { bigint: true });
+	const mock = t.mock.method(fs, "fstatSync", (fd, opts) => {
+		const file = stat(fd, opts);
+		if (
+			file.dev === fixed.dev &&
+			file.ino === fixed.ino &&
+			file.ctimeNs === fixed.ctimeNs
+		)
+			file.birthtimeMs = file.ctimeMs = file.mtimeMs = 1798500666324n;
+		if (
+			file.dev === before.dev &&
+			file.ino === before.ino &&
+			file.ctimeNs === before.ctimeNs
+		) {
+			file.birthtimeMs = 1798500666323n;
+			file.birthtimeNs = file.mtimeNs = 1798500666323247000n;
+		}
+		return file;
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		mock.mock.restore();
+		syncBuiltinESMExports();
+	});
+	await assert.rejects(f.submit());
+	assert.deepEqual(await f.reconcile("deploy"), {
+		stem: "deploy",
+		submission: "unconfirmed",
+	});
+	f.noNew();
+	const review = firstSubmissionFixture({
+		bindingSha256: old.record.bindingSha256,
+		namespaceUid,
+		execution,
+	});
+	const scope = readReviewedP3Scope(
+		review.get,
+		review.executorSha,
+		"deploy",
+		review.now,
+	);
+	return { f, review, scope, anchorFile };
+}
+
+function handoffNetwork({ f, review, scope, anchorFile }, completed, sealed) {
+	const { dir, state, sources, facts, review: old } = f;
+	const network = networkReceipt(review, scope, undefined, false, sealed, {
+		beforeSubmit: true,
+	});
+	const fence = dir + "-first-network";
+	mkdirSync(fence, { mode: 0o700 });
+	const group = {
+		measurement: scope.measurement.executorSha,
+		executorSha: scope.executorSha,
+		reviewId: scope.reviewId,
+		reservedAt: scope.measurement.reservedAt,
+	};
+	const { observedAt, expiresAt } = network.record;
+	const save = (name, value) =>
+		writeFileSync(join(fence, name), JSON.stringify(value) + "\n", {
+			flag: "wx",
+			mode: 0o600,
+		});
+	save("group", group);
+	if (completed) save("complete", { ...group, observedAt, expiresAt });
+	const grant = {
+		...JSON.parse(review.submission.bytes),
+		executor: review.executorSha,
+		reviewedHead: review.reviewedHead,
+		softwareCommentId: 101,
+		permitCommentId: network.record.p,
+		checkedAt: review.now - 1000,
+		until: at(36, 55),
+		release: {
+			exitCode: 1,
+			code: "P3_REQUEST_UNVERIFIED",
+			stopped: true,
+			preserved: true,
+			unsent: true,
+			exclusive: true,
+			pending: false,
+			unknown: false,
+			authorize: true,
+		},
+		installer: {
+			pairs: 30,
+			sealed: true,
+			configurationWritten: true,
+			materialSucceeded: true,
+			configurationCurrent: true,
+			materialCurrent: true,
+		},
+		supplier: { delivery: 28, retained: true, current: true },
+		...network.locked,
+	};
+	const authority = {
+		item: {
+			number: 134,
+			uid: "item-synthetic",
+			version: 32,
+			status: "in_progress",
+			owner: { botId: "owner" },
+			assignee: { kind: "bot", botId: "owner" },
+			chat: { kind: "chat", id: creator },
+			links: [
+				{ kind: "dispatch", ref: "ctx_123", latest: "completed" },
+				{ kind: "dispatch", ref: facts.dispatch.id, latest: null },
+				{ kind: "url", ref: "https://github.com/" + repo + "/issues/6182" },
+			],
+			lastEventId: "e701",
+			updatedAt: review.now - 500,
+		},
+		events: [
+			{
+				id: "e701",
+				at: review.now - 500,
+				kind: "commented",
+				actor: { kind: "bot", botId: "owner", chatId: creator },
+				data: { text: JSON.stringify(grant) },
+			},
+		],
+	};
+	const comments = [];
+	for (const [id, role] of [
+		[101, "Software"],
+		[grant.permitCommentId, "First-Submit"],
+	]) {
+		const stamp = new Date(review.mergedAt - 3000)
+			.toISOString()
+			.replace(".000Z", "Z");
+		const comment = {
+			id,
+			user: { id: 9, type: "User" },
+			issue_url:
+				"https://api.github.com/repos/" +
+				repo +
+				"/issues/" +
+				review.submission.number,
+			html_url:
+				"https://github.com/" +
+				repo +
+				"/pull/" +
+				review.submission.number +
+				"#issuecomment-" +
+				id,
+			body: "Synthetic\nP3-" + role + ": PASS " + review.reviewedHead,
+			created_at: stamp,
+			updated_at: stamp,
+		};
+		review.responses.set("issues/comments/" + id, comment);
+		comments.push(comment);
+	}
+	for (const [route, response] of review.responses)
+		old.responses.set(route, response);
+	review.responses = old.responses;
+	for (const [route, row] of [...f.files])
+		f.files.set(route.replace(old.executorSha, review.executorSha), row);
+	// The original checkout is still a historical root for reconciliation.
+	const permitRoute = "contents/" + permit + "?ref=" + old.executorSha;
+	old.responses.set(permitRoute, sources.github(f.prefix + permitRoute));
+	facts.now = review.now;
+	facts.branch = review.responses.get("branches/main");
+	facts.history = review.responses.get(
+		"commits?sha=" + review.executorSha + "&path=" + permit + "&per_page=2",
+	);
+	const native = sources.orca;
+	const handoffs = [];
+	sources.orca = (...args) => {
+		if (args[0] !== "bot") return native(...args);
+		handoffs.push(args);
+		assert.deepEqual(args, ["bot", "item", "show", "134", "--after", "e700"]);
+		state.beforeEvent?.(handoffs.length);
+		authority.events[0].data.text = JSON.stringify(grant);
+		return authority;
+	};
+	state.requests.length = 0;
+	return {
+		...f,
+		review,
+		old,
+		network,
+		authority,
+		grant,
+		handoffs,
+		comments,
+		anchorFile,
+		fence,
+		first: join(dir, "first.deploy"),
+	};
+}
+
+test("independent measurement interlock requires the same completed installation at each gate", async (t) => {
+	const f = await stoppedInstall(t);
+	const { fence } = f;
+	const file = join(fence, "complete");
+	const complete = readFileSync(file);
+	const refuse = async () => {
+		denied(await f.reserve());
+		await assert.rejects(f.submit());
+		f.noNew();
+	};
+	fs.unlinkSync(file);
+	await refuse();
+	const save = (bytes) =>
+		writeFileSync(file, bytes, { mode: 0o600, flag: "wx" });
+	for (const change of [
+		(v) => (v.measurement = f.review.executorSha),
+		(v) => v.reservedAt++,
+		(v) => (v.executorSha = f.old.executorSha),
+		(v) => (v.reviewId += "x"),
+		(v) => v.observedAt--,
+		(v) => v.expiresAt++,
+		(v) => (v.status = "closed"),
+	]) {
+		const value = JSON.parse(complete);
+		change(value);
+		save(JSON.stringify(value) + "\n");
+		await refuse();
+		fs.unlinkSync(file);
+	}
+	save(complete);
+	fs.chmodSync(file, 0o640);
+	await refuse();
+	fs.chmodSync(file, 0o600);
+	const extra = join(fence, "copy");
+	fs.linkSync(file, extra);
+	await refuse();
+	fs.unlinkSync(extra);
+	fs.renameSync(file, file + ".saved");
+	symlinkSync(file + ".saved", file);
+	await refuse();
+	fs.unlinkSync(file);
+	fs.renameSync(file + ".saved", file);
+	assert.equal(await f.reserve(), null);
+	const count = f.handoffs.length;
+	f.state.beforeEvent = (n) => {
+		if (n === count + 2) {
+			fs.unlinkSync(file);
+			save(complete);
+		}
+	};
+	await assert.rejects(f.submit());
+	assert.equal(f.handoffs.length, count + 2);
+	f.noNew();
+});
+
+test("first receipt: signed permit ID and the complete native 1996-byte boundary precede any POST", async (t) => {
+	const original = await stoppedOriginals(t);
+	const f = handoffNetwork(original, true);
+	const { grant, comments, review, network } = f;
+	const use = (a, b, c, size, change) => {
+		const next = networkReceipt(
+			review,
+			original.scope,
+			change,
+			false,
+			undefined,
+			{
+				beforeSubmit: true,
+				permit: b,
+				networkId: c,
+			},
+		);
+		for (const [i, id] of [a, b].entries()) {
+			review.responses.set("issues/comments/" + id, {
+				...comments[i],
+				id,
+				html_url:
+					"https://github.com/" +
+					repo +
+					"/pull/" +
+					review.submission.number +
+					"#issuecomment-" +
+					id,
+			});
+		}
+		Object.assign(
+			grant,
+			{ softwareCommentId: a, permitCommentId: b },
+			next.locked,
+		);
+		if (size) {
+			assert.equal(JSON.parse(grant.networkEvidence.split("\n")[1]).p, b);
+			assert.equal(Buffer.byteLength(JSON.stringify(grant)), size);
+		}
+		return next;
+	};
+	const refused = async () => {
+		denied(await f.reserve());
+		await assert.rejects(f.submit());
+		f.noNew();
+	};
+	const a = 1000000101;
+	const b = 1000000102;
+	const c = 1000000990;
+	use(a, b, c, undefined, (v) => {
+		delete v.p;
+	});
+	await refused();
+	use(a, b, c, undefined, (v) => {
+		v.p++;
+	});
+	await refused();
+	use(a, b * 10, c, 1997);
+	await refused();
+	use(1000000000000101, 1000000000000102, 1000000000000990, 2019);
+	await refused();
+	const correct = use(a, b, c, 1995);
+	assert.equal(correct.issue.body.length, 1130);
+	assert.equal(await f.reserve(), null);
+	f.noNew();
+	// Both signatures and the comment text are intact, but the holder
+	// handed off a different native comment with the same body.
+	grant.permitCommentId = b + 1;
+	review.responses.set("issues/comments/" + (b + 1), {
+		...comments[1],
+		id: b + 1,
+		html_url:
+			"https://github.com/" +
+			repo +
+			"/pull/" +
+			review.submission.number +
+			"#issuecomment-" +
+			(b + 1),
+	});
+	await refused();
+	use(a * 10, b, c, 1996);
+	assert.equal(network.baseline.route + 1, correct.baseline.route + 1);
+	assert.equal(await f.reserve(), null);
+	assert.equal((await f.submit()).submission, "received");
+	assert.equal(f.state.posts.length, 1);
+});
+
+test("first receipt: each native handoff binds the same two fields and the current original before the sole submission", async (t) => {
+	const f = await stoppedInstall(t);
+	const {
+		review,
+		network: { locked, baseline, issue },
+	} = f;
+	const route = baseline.route + 1;
+	const { grant } = f;
+	const grantBytes = (id, body = locked.networkEvidence) =>
+		Buffer.byteLength(
+			JSON.stringify({
+				...grant,
+				softwareCommentId: id,
+				permitCommentId: grant.permitCommentId,
+				...locked,
+				networkEvidenceId: id,
+				networkEvidence: body,
+			}),
+		);
+	assert.equal(grantBytes(1000000000, ""), 781);
+	assert.equal(Buffer.byteLength(locked.networkEvidence), 1130);
+	assert.equal(locked.networkEvidence.split("\n").length, 3);
+	assert.equal(JSON.stringify(locked.networkEvidence).length - 2 - 1130, 84);
+	assert.equal(grantBytes(1000000000), 1995);
+	assert.equal(grantBytes(Number.MAX_SAFE_INTEGER), 2007);
+	for (const change of [
+		{},
+		{ networkEvidenceId: 990 },
+		{ networkEvidence: issue.body },
+		{ ...locked, networkEvidenceId: 991 },
+		{ ...locked, networkEvidence: issue.body + "\n" },
+		{ ...locked, networkEvidenceId: "990" },
+	]) {
+		delete grant.networkEvidenceId;
+		delete grant.networkEvidence;
+		Object.assign(grant, change);
+		denied(await f.reserve());
+		await assert.rejects(f.submit());
+		f.noNew();
+	}
+	Object.assign(grant, locked);
+	const paths = [];
+	const reader = f.sources.github;
+	f.sources.github = (key) => {
+		paths.push(key);
+		return reader(key);
+	};
+	for (const rows of [
+		[],
+		[issue, { ...issue, id: 991 }],
+		[issue, baseline.row()],
+	]) {
+		review.responses.set(route, rows);
+		denied(await f.reserve());
+		await assert.rejects(f.submit());
+		f.noNew();
+	}
+	review.responses.set(route, [issue]);
+	const address = "issues/comments/990";
+	review.responses.set(address, { ...issue, body: issue.body + " " });
+	await assert.rejects(f.submit());
+	f.noNew();
+	review.responses.set(address, issue);
+	paths.length = 0;
+	const calls = f.handoffs.length;
+	assert.equal(await f.reserve(), null);
+	assert.equal((await f.submit()).submission, "received");
+	assert.equal(paths.filter((path) => path.endsWith(address)).length, 2);
+	assert.equal(f.handoffs.length - calls, 3);
+	assert.equal(f.state.posts.length, 1);
+	await assert.rejects(f.submit());
+	assert.equal(f.state.posts.length, 1);
+	f.untouched();
+});
+
+test("first delivery: the original hook refuses a stopped claim and the new hook cannot spend it", async (t) => {
+	const f = await stoppedInstall(t);
+	assert.equal(await f.reserve(), null);
+	assert.equal(f.handoffs.length, 1);
+	f.noNew();
+	const result = await f.submit();
+	assert.deepEqual(result, { id: f.state.id, submission: "received" });
+	assert.equal(f.handoffs.length, 3);
+	assert.equal(f.state.posts.length, 1);
+	assert.equal(
+		f.state.posts[0].filter((x) => x === "inputs[browser_declaration]=" + bytes)
+			.length,
+		1,
+	);
+	assert.equal(Buffer.byteLength(bytes), 457);
+	const recorded = JSON.parse(readFileSync(f.first, "utf8"));
+	assert.equal(recorded.head, f.review.executorSha);
+	assert.equal(recorded.at, f.facts.now);
+	assert.equal(f.state.current.head_sha, recorded.head);
+	const verdict = JSON.parse(readFileSync(join(f.dir, "response.deploy")));
+	assert.equal(
+		verdict.submission,
+		createHash("sha256").update(readFileSync(f.first)).digest("hex"),
+	);
+	await assert.rejects(f.submit());
+	denied(await f.reserve());
+	assert.equal(f.state.posts.length, 1);
+	f.untouched();
+});
+
+test("first delivery: a working assignment, old failure or forwarded text cannot attest a current handoff", async (t) => {
+	const f = await stoppedInstall(t);
+	const { authority, grant, comments } = f;
+	const deny = async () => {
+		denied(await f.reserve());
+		await assert.rejects(f.submit());
+		f.noNew();
+	};
+	for (const change of [
+		(a) => (a.item.uid = "other"),
+		(a) => a.item.number++,
+		(a) => a.item.version++,
+		(a) => a.item.updatedAt++,
+		(a) => (a.item.status = "done"),
+		(a) => (a.item.chat.id = chat),
+		(a) => (a.item.assignee.kind = "user"),
+		(a) => (a.item.assignee.botId = "other"),
+		(a) => (a.item.owner.botId = "other"),
+		(a) => (a.item.lastEventId = "e702"),
+		(a) => (a.item.links[1].ref = "ctx_bbb"),
+		(a) => (a.item.links[1].latest = "completed"),
+		(a) => delete a.item.links[1].latest,
+		(a) => (a.item.links[0].latest = null),
+		(a) => a.item.links.pop(),
+		(a) => (a.events[0].actor.kind = "human"),
+		(a) => (a.events[0].actor.chatId = chat),
+		(a) => (a.events[0].actor.botId = "replacement"),
+		(a) => (a.events[0].kind = "edited"),
+		(a) => a.events.push(structuredClone(a.events[0])),
+		(a) => {
+			while (a.events.length < 50) a.events.push(structuredClone(a.events[0]));
+			a.nextCursor = "e750";
+			a.item.lastEventId = "e751";
+		},
+		(a) => (a.nextCursor = "e702"),
+		(a) => (a.nextCursor = null),
+	]) {
+		const previous = structuredClone(authority);
+		change(authority);
+		await deny();
+		delete authority.nextCursor;
+		Object.assign(authority, previous);
+	}
+	for (const change of [
+		(g) => (g.purpose = "other"),
+		(g) => (g.executor = g.measurement),
+		(g) => (g.measurement = g.executor),
+		(g) => g.reservedAt++,
+		(g) => g.evidence++,
+		(g) => (g.reviewedHead = g.executor),
+		(g) => (g.checkedAt = f.review.mergedAt - 1),
+		(g) => (g.checkedAt = f.facts.now),
+		(g) => (g.until = f.facts.now),
+		(g) => (g.until *= 1000),
+		(g) => (g.release.stopped = false),
+		(g) => (g.release.pending = true),
+		(g) => (g.release.unknown = true),
+		(g) => (g.release.unsent = false),
+		(g) => (g.release.authorize = false),
+		(g) => (g.release.preserved = false),
+		(g) => (g.release.exclusive = false),
+		(g) => (g.release.exitCode = 0),
+		(g) => (g.release.code = "UNCONFIRMED"),
+		(g) => (g.installer.pairs = 29),
+		(g) => (g.installer.sealed = false),
+		(g) => (g.installer.configurationWritten = false),
+		(g) => (g.installer.materialSucceeded = false),
+		(g) => (g.installer.materialCurrent = false),
+		(g) => (g.installer.configurationCurrent = false),
+		(g) => (g.supplier.delivery = 29),
+		(g) => (g.supplier.retained = false),
+		(g) => (g.supplier.current = false),
+		(g) => (g.permitCommentId = g.softwareCommentId),
+	]) {
+		const previous = structuredClone(grant);
+		change(grant);
+		await deny();
+		Object.assign(grant, previous);
+	}
+	for (const comment of comments) {
+		for (const change of [
+			(c) => (c.body += "\nOther"),
+			(c) => (c.body = c.body.replace("PASS", "BLOCK")),
+			(c) => (c.body = c.body.replace(grant.reviewedHead, grant.executor)),
+			(c) => (c.updated_at = new Date(f.facts.now).toISOString()),
+			(c) =>
+				(c.created_at = c.updated_at =
+					new Date(f.review.mergedAt).toISOString()),
+			(c) => c.user.id++,
+			(c) => (c.issue_url += "/other"),
+			(c) => (c.html_url += "/other"),
+			(c) => c.id++,
+		]) {
+			const original = structuredClone(comment);
+			change(comment);
+			await deny();
+			Object.assign(comment, original);
+		}
+	}
+});
+
+test("first delivery: changed facts after independent admission prevent even the new exclusive open", async (t) => {
+	for (const [name, change] of [
+		["later status", (f) => f.authority.item.version++],
+		[
+			"repeated grant",
+			(f) => {
+				f.authority.item.lastEventId = f.authority.events[0].id = "e702";
+				f.authority.item.version++;
+			},
+		],
+		[
+			"appended withdrawal",
+			(f) => f.authority.events.push({ kind: "commented" }),
+		],
+		["replaced event", (f) => f.grant.checkedAt--],
+		[
+			"replaced claim",
+			(f) => fs.chmodSync(join(f.dir, "submit.deploy"), 0o400),
+		],
+		[
+			"missing anchor",
+			(f) => fs.renameSync(f.anchorFile, f.anchorFile + ".absent"),
+		],
+		[
+			"orphan response",
+			(f) => writeFileSync(join(f.dir, "response.deploy"), "{}"),
+		],
+		[
+			"other claim",
+			(f) => {
+				// A concurrent owner exits after exclusive creation and before
+				// writing. Its descriptor is gone, but the claim is permanent.
+				const owner = childProcess.spawnSync(
+					process.execPath,
+					[
+						"-e",
+						'require("node:fs").openSync(process.argv[1],"wx",0o600)',
+						f.first,
+					],
+					{ env: {}, cwd: f.dir, timeout: 5000 },
+				);
+				f.state.otherExit = owner.status;
+			},
+		],
+		["earlier actual end", (f) => (f.facts.now = f.grant.until)],
+		["exact submit limit", (f) => (f.facts.now = at(36, 55))],
+	]) {
+		await t.test(name, async (t) => {
+			const f = await stoppedInstall(t);
+			if (name === "earlier actual end") f.grant.until = f.facts.now + 1000;
+			if (name === "exact submit limit") f.grant.until += 1000;
+			f.state.beforeEvent = (n) => {
+				if (n === 2) change(f);
+			};
+			await assert.rejects(f.submit());
+			assert.equal(f.handoffs.length, 2);
+			assert.equal(f.state.posts.length, 0);
+			assert.equal(existsSync(f.first), name === "other claim");
+			if (name === "other claim") {
+				assert.equal(f.state.otherExit, 0);
+				await assert.rejects(f.submit());
+				assert.equal(readFileSync(f.first).length, 0);
+				assert.equal(f.state.posts.length, 0);
+			}
+			f.untouched();
+		});
+	}
+});
+
+test("first delivery: only one of two issuers can enter POST and the exclusive record survives process exit", async (t) => {
+	const f = await stoppedInstall(t);
+	const results = await Promise.allSettled([f.submit(), f.submit()]);
+	assert.deepEqual(results.map((row) => row.status).sort(), [
+		"fulfilled",
+		"rejected",
+	]);
+	assert.equal(f.state.posts.length, 1);
+	const record = readFileSync(f.first);
+	const child = childProcess.spawnSync(
+		process.execPath,
+		[
+			"-e",
+			'try {require("node:fs").openSync(process.argv[1],"wx",0o600);process.exit(1)} catch(e){require("node:assert/strict").equal(e.code,"EEXIST")}',
+			f.first,
+		],
+		{ env: {}, cwd: f.dir, timeout: 5000 },
+	);
+	assert.equal(child.status, 0);
+	assert.deepEqual(readFileSync(f.first), record);
+	await assert.rejects(f.submit());
+	assert.equal(f.state.posts.length, 1);
+	f.untouched();
+});
+
+test("first delivery: original receipt determines the run even across a later withdrawal", async (t) => {
+	for (const [removed, wrongOrigin] of [
+		[measurementFile, false],
+		[".github/p3-first-submit-6045.json", false],
+		[".github/p3-first-submit-6045.json", "F"],
+		[".github/p3-first-submit-6045.json", "current execution"],
+	]) {
+		await t.test(
+			wrongOrigin
+				? "deletion followed by " + wrongOrigin + " cannot replace E"
+				: removed,
+			async (t) => {
+				const f = await stoppedInstall(t);
+				const { facts, state, review, prefix } = f;
+				const path = review.submission.file;
+				state.onSubmit = () => {
+					facts.branch = {
+						name: "main",
+						protected: true,
+						commit: { sha: blob },
+					};
+					state.additional = new Map([
+						[prefix + "branches/main", facts.branch],
+						[
+							prefix + "commits?sha=" + blob + "&path=" + path + "&per_page=2",
+							[
+								...(removed === path ? [{ sha: blob }] : []),
+								{
+									sha:
+										wrongOrigin === "F"
+											? review.submission.previousExecution
+											: wrongOrigin
+												? review.executorSha
+												: review.submission.predecessor,
+								},
+							],
+						],
+						[
+							prefix +
+								"commits?sha=" +
+								blob +
+								"&path=" +
+								measurementFile +
+								"&per_page=2",
+							[{ sha: blob }, { sha: review.submission.measuredMerge }],
+						],
+						[
+							prefix + "commits/" + blob,
+							{ sha: blob, files: [{ filename: removed, status: "removed" }] },
+						],
+					]);
+				};
+				const result = await f.submit();
+				const revoked = removed === path && !wrongOrigin;
+				if (revoked) assert.equal(result.cancellation, "accepted");
+				else assert.equal(result.submission, "received");
+				assert.equal(state.posts.length, revoked ? 2 : 1);
+				assert.equal(state.current.head_sha, review.executorSha);
+				assert.notEqual(state.current.head_sha, review.submission.predecessor);
+				assert.notEqual(
+					state.current.head_sha,
+					review.submission.previousExecution,
+				);
+				const current = await f.reconcile();
+				assert.equal(current.original, "in_progress");
+				await assert.rejects(f.cancel(state.id + 1));
+				f.revoke();
+				assert.equal((await f.cancel()).cancellation, "accepted");
+				f.finish("cancelled");
+				assert.equal((await f.reconcile()).original, "cancelled");
+				assert.equal(state.posts.length, 2);
+				assert.equal(
+					state.posts[1].at(-1),
+					prefix + "actions/runs/" + state.id + "/cancel",
+				);
+				f.untouched();
+			},
+		);
+	}
+});
+
+test("first delivery: a failed record or a lost answer permits reconciliation only", async (t) => {
+	for (const fault of ["write", "flush", "deadline after flush", "answer"]) {
+		await t.test(fault, async (t) => {
+			const f = await stoppedInstall(t);
+			if (fault === "answer") {
+				f.state.noReceipt = true;
+				assert.equal((await f.submit()).submission, "unconfirmed");
+			} else {
+				if (fault === "deadline after flush") f.grant.until = at(36, 55) + 1;
+				const method = fault === "write" ? "writeFileSync" : "fsyncSync";
+				const perform = fs[method];
+				const injected = t.mock.method(fs, method, (fd, ...args) => {
+					if (
+						typeof fd === "number" &&
+						existsSync(f.first) &&
+						fs.fstatSync(fd).ino === fs.lstatSync(f.first).ino
+					) {
+						if (fault !== "deadline after flush")
+							throw new Error("simulated local failure");
+						perform(fd, ...args);
+						f.facts.now = at(36, 55);
+						return;
+					}
+					return perform(fd, ...args);
+				});
+				syncBuiltinESMExports();
+				try {
+					await assert.rejects(f.submit());
+				} finally {
+					injected.mock.restore();
+					syncBuiltinESMExports();
+				}
+			}
+			const original = readFileSync(f.first);
+			assert.equal(original.length === 0, fault === "write");
+			assert(!existsSync(join(f.dir, "response.deploy")));
+			assert(!existsSync(join(f.dir, "deploy.run")));
+			assert.deepEqual(await f.reconcile("deploy"), {
+				stem: "deploy",
+				submission: "unconfirmed",
+			});
+			await assert.rejects(f.cancel());
+			await assert.rejects(f.submit());
+			denied(await f.reserve());
+			assert.deepEqual(readFileSync(f.first), original);
+			assert.equal(f.state.posts.length, fault === "answer" ? 1 : 0);
+			f.untouched();
+		});
+	}
+});
+
+test("first delivery: final main drift after the original network comment stops both issuers", async (t) => {
+	for (const phase of ["hook", "cli"]) {
+		await t.test(phase, async (t) => {
+			const f = await stoppedInstall(t);
+			const read = f.sources.github;
+			let original = false;
+			let final = 0;
+			f.sources.github = (path) => {
+				const row = read(path);
+				if (
+					path.endsWith(
+						"/issues/comments/" + f.network.locked.networkEvidenceId,
+					)
+				)
+					original = true;
+				if (original && path.endsWith("/branches/main")) {
+					final++;
+					return { ...row, commit: { sha: f.review.reviewedHead } };
+				}
+				return row;
+			};
+			if (phase === "hook") denied(await f.reserve());
+			else await assert.rejects(f.submit());
+			assert.equal(final, 1);
+			f.noNew();
+			f.untouched();
+		});
+	}
+});
+
+for (const [full, cost] of [
+	[false, 880],
+	[true, 880],
+	[false, 892],
+])
+	test(
+		"first delivery: monotonic admission has one 55s budget and verifies the complete network record " +
+			(full ? "after a full page" : "on a short page") +
+			" at " +
+			cost +
+			"ms",
+		async (t) => {
+			const f = await stoppedInstall(t);
+			if (full) {
+				const { issue, baseline } = f.network;
+				const rows = Array.from({ length: 19 }, (_, i) =>
+					baseline.row(i + 1, "other", f.review.now - 8000),
+				);
+				f.review.responses.set(baseline.route + 1, [...rows, issue]);
+				f.review.responses.set(baseline.route + 2, []);
+			}
+			let elapsed = 0;
+			let stage;
+			t.mock.method(performance, "now", () => elapsed);
+			const observe = ({ program, args, timeout }) => {
+				if (args.includes("POST")) {
+					assert(existsSync(f.first));
+					stage.atPost = elapsed;
+					return;
+				}
+				if (stage.atPost !== undefined) return;
+				assert(!existsSync(f.first));
+				assert(timeout > 0 && timeout <= 5000);
+				if (program.endsWith("/orca")) {
+					stage.local++;
+					elapsed += 100;
+				} else {
+					stage.github++;
+					elapsed += cost;
+				}
+			};
+			f.state.observe = observe;
+			for (const phase of ["hook", "cli"]) {
+				elapsed = 0;
+				stage = { github: 0, local: 0 };
+				const call = phase === "hook" ? f.reserve() : f.submit();
+				if (full || cost === 892) {
+					if (phase === "hook") denied(await call);
+					else await assert.rejects(call);
+					t.diagnostic(
+						phase + " exhausted " + JSON.stringify({ ...stage, elapsed }),
+					);
+					assert.equal(stage.github, full ? 61 : 60);
+					assert(elapsed >= 55000);
+					f.noNew();
+					continue;
+				}
+				const result = await call;
+				t.diagnostic(phase + " " + JSON.stringify({ ...stage, elapsed }));
+				assert.equal(stage.local, phase === "hook" ? 17 : 18);
+				assert.equal(stage.github, 60);
+				assert.equal(elapsed, stage.local * 100 + stage.github * cost);
+				if (phase === "hook") assert.equal(result, null);
+				else {
+					assert.equal(result.submission, "received");
+					assert.equal(stage.atPost, elapsed);
+				}
+				assert(elapsed < 55000);
+			}
+			assert.equal(f.state.posts.length, full || cost === 892 ? 0 : 1);
+			f.untouched();
+		},
+	);
+
+test("first delivery: single-read timeout and cumulative expiry stop before the exclusive open", async (t) => {
+	for (const fault of ["one read", "total", "submillisecond"]) {
+		await t.test(fault, async (t) => {
+			const f = await stoppedInstall(t);
+			let elapsed = 0;
+			t.mock.method(performance, "now", () => elapsed);
+			f.state.observe = ({ timeout }) => {
+				if (fault === "one read") {
+					assert.equal(timeout, 5000);
+					throw new Error("simulated timeout");
+				}
+				assert(timeout <= 5000 && timeout > 0);
+				if (fault === "total") elapsed += 1000;
+			};
+			if (fault === "submillisecond")
+				f.state.beforeEvent = (n) => {
+					if (n === 2) elapsed = 54999.25;
+				};
+			await assert.rejects(f.submit());
+			if (fault === "total") assert.equal(elapsed, 55000);
+			if (fault === "submillisecond") assert.equal(f.handoffs.length, 2);
+			f.noNew();
+		});
+	}
+});
+
+test("first delivery: a missing or changed last page, new work or an assignment revocation never spends the claim", async (t) => {
+	const f = await stoppedInstall(t);
+	const { facts, sources, state } = f;
+	const read = sources.github;
+	const rows = Array.from({ length: 100 }, (_, i) => ({
+		id: i + 1,
+		display_title: "deploy-preview | p2 | deploy",
+	}));
+	let defect;
+	const pages = [];
+	sources.github = (route) => {
+		if (!route.includes("&created=")) return read(route);
+		const query = new URLSearchParams(route.split("?")[1]);
+		assert.equal(query.get("created"), ">=" + facts.pr.merged_at);
+		const page = Number(query.get("page") ?? "1");
+		const tail = facts.runs.slice();
+		pages.push(page);
+		if (pages.length === 4) {
+			if (defect === "lost") throw Error("synthetic second page lost");
+			if (defect === "duplicate") tail[1] = rows[0];
+			if (defect === "short") tail.pop();
+			if (defect === "changed") tail[0] = { ...tail[0], id: prepared + 5 };
+			if (defect === "revoked") f.revoke();
+		}
+		return {
+			total_count: 100 + facts.runs.length,
+			workflow_runs: page === 1 ? rows : tail,
+		};
+	};
+	for (defect of ["lost", "duplicate", "short", "changed", "revoked"]) {
+		pages.length = 0;
+		await assert.rejects(f.submit());
+		assert.deepEqual(pages, [1, 2, 1, 2]);
+		f.noNew();
+	}
+	assert.equal(state.posts.length, 0);
+});
+
+test("first delivery: actual writer activity, altered bytes or another head cannot authorize the old reservation", async (t) => {
+	const f = await stoppedInstall(t);
+	for (const status of [
+		"queued",
+		"in_progress",
+		"waiting",
+		"pending",
+		"requested",
+	]) {
+		f.github.busy.push({
+			id: 77,
+			status,
+			display_title: "deploy-preview | p3 | deploy",
+		});
+		await assert.rejects(f.submit());
+		f.noNew();
+		f.github.busy.length = 0;
+	}
+	const expected = f.facts.branch.commit.sha;
+	f.facts.branch.commit.sha = f.old.executorSha;
+	await assert.rejects(f.submit());
+	f.facts.branch.commit.sha = expected;
+	await assert.rejects(runP3(["submit", "deploy", bytes + " "]));
+	f.noNew();
+	for (const name of f.originals.keys()) {
+		const file = join(f.dir, name);
+		const original = readFileSync(file);
+		fs.appendFileSync(file, " ");
+		await assert.rejects(f.submit());
+		assert.deepEqual(
+			readFileSync(file),
+			Buffer.concat([original, Buffer.from(" ")]),
+		);
+		assert(!existsSync(f.first));
+		assert.equal(f.state.posts.length, 0);
+		writeFileSync(file, original);
+	}
+});
+
 // Run the actual two ends of the narrow process boundary. The pre-existing
 // test Orca database and synthetic native responses never use a real account.
-function probePublisher(t) {
+function probePublisher(t, independent = false) {
 	const inherited = process.env;
 	const originalExec = childProcess.execFileSync;
 	t.after(() => {
@@ -3257,19 +4267,34 @@ function probePublisher(t) {
 	});
 	// nativeCaller supplies the synthetic home and original worker thread.
 	process.env = { PATH: inherited.PATH };
-	const f = remainingInstall(t);
+	return independent
+		? stoppedInstall(t, undefined, false).then((f) =>
+				localProbeReader(t, f, inherited, originalExec),
+			)
+		: localProbeReader(t, remainingInstall(t), inherited, originalExec);
+}
+
+function localProbeReader(t, f, inherited, originalExec) {
 	const { review, state, sources } = f;
 	const history = historyFixture(sources.home, review, { standalone: true });
-	mockMeasurementCheckout(t);
+	mockMeasurementCheckout(
+		t,
+		review.previous && review.bytes,
+		review.interrupted?.bytes,
+	);
 	const execute = childProcess.execFileSync;
 	const read = fs.readFileSync;
 	const requests = [];
+	const probes = [];
 	const child = join(process.cwd(), "deploy/ack/p3-release.mjs");
-	t.mock.method(fs, "readFileSync", (file, ...args) =>
-		file?.href?.endsWith("/" + remainingPath)
-			? review.bytes
-			: read(file, ...args),
-	);
+	t.mock.method(fs, "readFileSync", (file, ...args) => {
+		if (file?.href?.endsWith("/" + remainingPath))
+			return review.previous?.bytes ?? review.bytes;
+		if (file?.href?.endsWith("/" + measurementFile)) return review.bytes;
+		if (file?.href?.endsWith("/" + interruptedFile))
+			return review.interrupted.bytes;
+		return read(file, ...args);
+	});
 	t.mock.method(childProcess, "execFileSync", (program, args, options) => {
 		if (program === "git") return history.run(args, options);
 		if (program === process.execPath && args[0] === child) {
@@ -3283,10 +4308,15 @@ function probePublisher(t) {
 				"ORCA_STRUCTURED_SESSION",
 				"ORCA_TERMINAL_HANDLE",
 			]);
+			// Both entry points run here. Only the process boundary is simulated.
+			const call = { mode: args[1] };
+			probes.push(call);
 			const reply = readP3Probe(args.slice(1));
+			call.reply = reply;
 			if (args[1] === "probe-review") {
 				assert.deepEqual(Object.keys(reply).sort(), [
 					"remaining",
+					...(review.submission ? ["reservation"] : []),
 					"scope",
 					"stamp",
 					"taskDeadline",
@@ -3328,9 +4358,83 @@ function probePublisher(t) {
 	});
 	return Object.assign(f, {
 		requests,
+		probes,
 		current: (action) => currentP3Scope(review.executorSha, action),
 	});
 }
+
+test("independent measurement publisher checks the original eight and the executing review, never submits", async (t) => {
+	const f = await probePublisher(t, true);
+	const { review, requests } = f;
+	const check = () => f.current("probe");
+	const scope = check();
+	assert.equal(f.probes.length, 1);
+	const { mode, reply } = f.probes.shift();
+	assert.equal(mode, "probe-review");
+	const decoded = JSON.parse(JSON.stringify(reply));
+	assert.deepEqual(decoded, reply);
+	assert.deepEqual(scope, decoded.scope);
+	assert.notEqual(scope, reply.scope);
+	assert(isolatedScope.isFirstSuccessor(reply.scope));
+	assert(!isolatedScope.isFirstSuccessor(decoded.scope));
+	assert.throws(() => reviewedP3Window(decoded.scope));
+	assert.equal(scope.measurement.executorSha, f.old.executorSha);
+	assert.equal(scope.executorSha, review.executorSha);
+	assert.equal(scope.submissionPr, review.submission.number);
+	assert.equal(scope.merge, review.submission.predecessor);
+	assert.notEqual(scope.executorSha, review.submission.previousExecution);
+	assert.equal(scope.measurement.mergedAt, review.mergedAt);
+	assert(isolatedScope.isFirstSuccessor(scope));
+	assert(!isolatedScope.isFirstSuccessor(structuredClone(scope)));
+	assert.deepEqual(requests.splice(0), [
+		"user",
+		...[
+			"commits/" + review.executorSha + "/pulls?per_page=2",
+			"commits/" +
+				review.reviewedHead +
+				"/check-runs?check_name=PR%20Gate&filter=all&per_page=2",
+			"branches/main",
+		].map((path) => f.prefix + path),
+	]);
+	const window = reviewedP3Window(scope);
+	const current = { mode: "probe-current", reply: reply.stamp };
+	assert.deepEqual(f.probes.splice(0), [current]);
+	window.check();
+	assert.deepEqual(f.probes.splice(0), [current]);
+	assert.deepEqual(requests, []);
+	const reject = () => {
+		assert.throws(window.check, /PREVIEW_P3_SCOPE_UNVERIFIED/);
+		assert.throws(check, /PREVIEW_P3_SCOPE_UNVERIFIED/);
+		assert.deepEqual(
+			f.probes.splice(0).map((call) => call.mode),
+			["probe-current", "probe-review"],
+		);
+		assert.deepEqual(requests, []);
+	};
+	for (const path of [
+		f.first,
+		join(f.dir, "response.deploy"),
+		join(f.fence, "complete"),
+	]) {
+		writeFileSync(path, "", { mode: 0o600, flag: "wx" });
+		reject();
+		fs.unlinkSync(path);
+	}
+	// A timed-out individual read cannot be retried inside the decision.
+	f.response = () => {
+		throw Object.assign(new Error("unavailable"), { code: "ETIMEDOUT" });
+	};
+	assert.throws(check, /PREVIEW_P3_SCOPE_UNVERIFIED/);
+	assert.deepEqual(requests.splice(0), ["user"]);
+	assert.deepEqual(f.probes.splice(0), [{ mode: "probe-review" }]);
+	delete f.response;
+	// Revocation after a successful public read also stops the local caller.
+	window.check();
+	assert.deepEqual(f.probes.splice(0), [current]);
+	f.revoke();
+	reject();
+	f.noNew();
+});
 
 test("probe publisher binds the original account, live worker and each fixed request to the checkout", (t) => {
 	const f = probePublisher(t);
@@ -4574,48 +5678,40 @@ async function currentSource(
 		trial,
 		large = false,
 		measured = false,
+		submitted = false,
+		historicalOnly = false,
+		beforeOrigin,
 	} = {},
 ) {
 	isolateCurrent(t);
 	const originalExec = childProcess.execFileSync;
 	const attach = await installerSelector(t, dispatched);
-	const installedAt = Date.parse(
-		measured ? "2026-12-29T09:00:00Z" : "2026-12-25T23:59:30Z",
-	);
-	const f = remainingInstall(
-		t,
-		measured
-			? undefined
-			: (record) => {
-					record.expiresAt = installedAt + 900000;
-				},
-		installedAt,
-		measured ? measurementFixture : reviewedP3Fixture,
-	);
-	const { facts, state, review } = f;
+	const installedAt = submitted
+		? at(25, 45)
+		: Date.parse(measured ? "2026-12-29T09:00:00Z" : "2026-12-25T23:59:30Z");
+	const original = submitted
+		? await stoppedOriginals(t, "a".repeat(40))
+		: remainingInstall(
+				t,
+				measured
+					? undefined
+					: (record) => {
+							record.expiresAt = installedAt + 900000;
+						},
+				installedAt,
+				measured ? measurementFixture : reviewedP3Fixture,
+			);
+	const { review } = original;
 	const { installationId, clusterUid, record, executorSha } = review;
 	const { materialVersion, configurationVersion, namespace } = record;
 	const { reviewId, creation } = readReviewedP3Scope(
 		review.get,
 		executorSha,
-		"reserve",
+		submitted ? "deploy" : "reserve",
 		installedAt,
 	);
-	assert.equal(await f.reserve(), null);
-	facts.now += 1000;
-	assert.deepEqual(await f.submit(), { id: state.id, submission: "received" });
-	f.finish("success");
-	const run = state.id;
-	const revision = 9;
-	const completedAt = facts.now + 8000;
-	for (const row of [state.current, state.first]) {
-		row.run_started_at = row.created_at;
-		row.updated_at = new Date(completedAt).toISOString();
-		row.workflow_id = facts.runs[0].workflow_id;
-	}
-	const jobs = deploymentJobs(state.current, revision);
-	state.jobs.set(run, jobs);
-	const apply = jobs.jobs.find((job) => job.name === "write / apply");
+	const submitAt = installedAt + 1000;
+	const completedAt = submitAt + 8000;
 	const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 	const digestOf = (values) => hash(JSON.stringify(values));
 	const b64 = (value) =>
@@ -4738,7 +5834,7 @@ async function currentSource(
 			namespace: {
 				initialNetwork: {
 					applicationSha: source,
-					executorSha,
+					executorSha: review.submission?.measuredMerge ?? executorSha,
 					inputsSha256: initialInputsSha256(before),
 				},
 			},
@@ -4746,6 +5842,51 @@ async function currentSource(
 	const archived = gzipSync(JSON.stringify(before), { level: 1 });
 	const originalBinding = previewConfigurationPackageBinding(before, archived);
 	const configuration = originalBinding.packageSha256;
+	// Seal the exact historical package before the handoff. The material
+	// registration stays at RV0 even when source and target both carry RV1.
+	const registration = {
+		uid: "11111111-1111-4111-8111-111111111111",
+		resourceVersion: "10",
+	};
+	const seal = submitted
+		? sealedTestInput(review, original.scope, {
+				configuration: originalBinding,
+				uid: registration.uid,
+				rv0: registration.resourceVersion,
+				rv1: "11",
+			})
+		: undefined;
+	const f = submitted ? handoffNetwork(original, true, seal) : original;
+	const { facts, state } = f;
+	assert.equal(await f.reserve(), null);
+	facts.now = submitAt;
+	assert.deepEqual(await f.submit(), { id: state.id, submission: "received" });
+	const handover = seal && !historicalOnly;
+	const sourceIdentity = handover ? seal.input.source : registration;
+	let firstReceipt;
+	if (handover) {
+		const receipt = releaseReceipt(
+			{ ...review, received: state.current, now: submitAt + 5000 },
+			original.scope,
+			(r) => {
+				r.purpose = "6045-p3-first-submit-receipt-v2";
+				r.networkEvidenceId = f.network.locked.networkEvidenceId;
+			},
+		);
+		firstReceipt = receipt.raw;
+		review.responses.set(receipt.route + 1, [f.network.issue, receipt.row()]);
+	}
+	f.finish("success");
+	const run = state.id;
+	const revision = 9;
+	for (const row of [state.current, state.first]) {
+		row.run_started_at = row.created_at;
+		row.updated_at = new Date(completedAt).toISOString();
+		row.workflow_id = facts.runs[0].workflow_id;
+	}
+	const jobs = deploymentJobs(state.current, revision);
+	state.jobs.set(run, jobs);
+	const apply = jobs.jobs.find((job) => job.name === "write / apply");
 	const deployment = {
 		slot: "p3",
 		command: "deploy",
@@ -4792,17 +5933,15 @@ async function currentSource(
 	const old = object(
 		"p3-input-source",
 		"1",
-		"10",
+		sourceIdentity.resourceVersion,
 		{
+			...(handover && { [firstNetworkKey]: seal.input.encoded }),
 			[previewConfigurationPackageKey]: archived.toString("base64"),
 			[previewConfigurationBindingKey]: b64(originalBinding),
 		},
 		{ [previewConfigurationMarker]: installationId },
 	);
-	const sourceIdentity = {
-		uid: old.metadata.uid,
-		resourceVersion: old.metadata.resourceVersion,
-	};
+	assert.equal(old.metadata.uid, sourceIdentity.uid);
 	const files = {
 		...before.files,
 		[previewConfigurationArchivePath]: configurationArchiveBytes(
@@ -4829,6 +5968,7 @@ async function currentSource(
 		sha256: hash(packed),
 		reviewId,
 		sourceIdentity,
+		...(handover && { firstReceipt, ...f.network.locked }),
 	};
 	const supplied = Buffer.from(JSON.stringify({ synthetic: true }));
 	const operation = initialRegistryOperation(
@@ -4856,6 +5996,7 @@ async function currentSource(
 		"1",
 	);
 	const target = object("p3-deploy-input", "2", "20", {
+		...(handover && { [firstNetworkKey]: seal.input.encoded }),
 		"inputs.gz": packed.toString("base64"),
 		"binding.json": b64(binding),
 	});
@@ -4880,7 +6021,7 @@ async function currentSource(
 		namespace,
 	);
 	const materialBinding = JSON.stringify({
-		initialRegistry: { source: sourceIdentity, encoded: retained },
+		initialRegistry: { source: registration, encoded: retained },
 		initialTrial,
 		...material,
 		configSha256: digestOf({
@@ -5074,7 +6215,7 @@ async function currentSource(
 	const reviewed = postInstallOriginFixture(
 		t,
 		Buffer.from(JSON.stringify(rule, null, 2) + "\n"),
-		{ advance: true, now: installedAt + 5000, initial, provider },
+		{ advance: true, now: installedAt + 5000, initial, provider, beforeOrigin },
 	);
 	const path =
 		".github/p3-post-install-6045-" +
@@ -5115,12 +6256,14 @@ async function currentSource(
 		puts: [],
 		reads: [],
 		current: structuredClone(old),
+		archiveReads: 0,
 		rights: "yes",
 	};
 	t.mock.method(childProcess, "execFileSync", (bin, args, opts) => {
 		if (bin === "git" || bin === "/usr/bin/curl") {
 			if (bin === "/usr/bin/curl") io.beforePublic?.(reviewed.reads.length + 1);
-			return publicRead(bin, args, opts);
+			const answer = publicRead(bin, args, opts);
+			return bin === "git" && io.gitReply ? io.gitReply(args, answer) : answer;
 		}
 		if (bin === "kubectl") {
 			assert.deepEqual(args.slice(0, 3), [
@@ -5145,6 +6288,7 @@ async function currentSource(
 					? ["list", "--all", "--filter", "^agent-infra$"]
 					: ["get", "values", "agent-infra", "--revision", String(revision)],
 			);
+			if (!list) io.archiveReads++;
 			return JSON.stringify(list ? releases : values);
 		}
 		return native(bin, args, opts);
@@ -7589,6 +8733,259 @@ for (const removed of [remainingPath, interruptedFile, measurementFile]) {
 		},
 	);
 }
+
+const successorInstall = { measured: true, submitted: true, trial: () => {} };
+
+function postInstallReads(f) {
+	const { reviewed, review } = f;
+	assert.deepEqual(reviewed.reads, [
+		"commits/" + reviewed.merge + "/pulls?per_page=2",
+		"commits/" +
+			reviewed.reviewedHead +
+			"/check-runs?check_name=PR%20Gate&filter=all&per_page=2",
+		"branches/main",
+	]);
+	assert.equal(f.state.current.head_sha, review.executorSha);
+	assert.equal(f.approval.previousApply.executorSha, review.executorSha);
+	assert.notEqual(review.executorSha, review.submission.predecessor);
+	assert.notEqual(review.executorSha, review.submission.previousExecution);
+	const calls = reviewed.history.calls.map(({ args }) => args);
+	assert(calls.some((args) => args.at(-1) === review.executorSha + "^@"));
+	return calls;
+}
+
+test("first delivery: installed Apply requires its live decision before reading a successor origin", async (t) => {
+	const f = await currentSource(t, successorInstall);
+	delete globalThis.testP3Decision;
+	await assert.rejects(
+		f.provision(),
+		/PREVIEW_P3_CURRENT_DECISION_UNAVAILABLE/,
+	);
+	assert.deepEqual(f.reviewed.reads, []);
+	assert.deepEqual(f.selected.paths, []);
+	assert.equal(f.io.archiveReads, 0);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.io.puts, []);
+	assert.deepEqual(f.journal(), []);
+	f.untouched();
+});
+
+test("first delivery: installed Apply rejects a substituted E, F or execution before selection", async (t) => {
+	for (const fault of [
+		"wrong parent",
+		"two parents",
+		"wrong H parent",
+		"wrong G parent",
+		"wrong H object",
+		"wrong G object",
+		"wrong F parent",
+		"two F parents",
+		"execution skips F",
+		"execution not an ancestor",
+		"F not an ancestor",
+		"wrong E object",
+		"wrong F object",
+		"wrong execution object",
+		"wrong current object",
+		"mode",
+		"changed and restored",
+		"merged side branch restored",
+	]) {
+		await t.test(fault, async (t) => {
+			const path = ".github/p3-first-submit-6045.json";
+			const f = await currentSource(t, {
+				...successorInstall,
+				beforeOrigin({ history, run, commit }) {
+					if (fault.endsWith("not an ancestor")) {
+						const fork =
+							fault === "F not an ancestor"
+								? history.ids.predecessor
+								: history.ids.previousExecution;
+						run("checkout", "-qb", "sibling", fork);
+						assert.equal(run("merge-base", "HEAD", history.ids.merge), fork);
+					}
+					if (!fault.endsWith("restored")) return;
+					const side = fault.startsWith("merged");
+					if (side) run("checkout", "-qb", "side");
+					const name = join(history.source, path);
+					const original = readFileSync(name);
+					writeFileSync(name, "changed");
+					commit("change permit");
+					writeFileSync(name, original);
+					commit("restore permit");
+					if (side) {
+						run("checkout", "-q", "main");
+						run("merge", "--no-ff", "-qm", "integrate side branch", "side");
+					}
+					assert.equal(
+						run("rev-parse", "HEAD:" + path),
+						run("rev-parse", history.ids.predecessor + ":" + path),
+					);
+					assert(
+						run("rev-list", "--full-history", "HEAD", "--", path).split("\n")
+							.length > 1,
+					);
+				},
+			});
+			const {
+				predecessor,
+				previousExecution,
+				stoppedExecution,
+				install,
+				base,
+				blob,
+			} = f.review.submission;
+			const executor = f.review.executorSha;
+			const current = f.reviewed.executorSha;
+			const target = {
+				"wrong E object": predecessor,
+				"wrong H object": install,
+				"wrong G object": stoppedExecution,
+				"wrong F object": previousExecution,
+				"wrong execution object": executor,
+				"wrong current object": current,
+				mode: current,
+			}[fault];
+			let hits = 0;
+			f.io.gitReply = (args, answer) => {
+				let changed;
+				if (args.at(-1) === executor + "^@") {
+					if (fault === "wrong parent") changed = base + "\n";
+					if (fault === "execution skips F") changed = predecessor + "\n";
+					if (fault === "two parents")
+						changed = previousExecution + "\n" + predecessor + "\n";
+				}
+				if (args.at(-1) === install + "^@" && fault === "wrong H parent")
+					changed = previousExecution + "\n";
+				if (
+					args.at(-1) === stoppedExecution + "^@" &&
+					fault === "wrong G parent"
+				)
+					changed = predecessor + "\n";
+				if (args.at(-1) === previousExecution + "^@") {
+					if (fault === "wrong F parent") changed = base + "\n";
+					if (fault === "two F parents")
+						changed = predecessor + "\n" + base + "\n";
+				}
+				if (
+					target &&
+					args.includes("ls-tree") &&
+					args.at(-3) === target &&
+					args.at(-1) === path
+				)
+					changed =
+						fault === "mode"
+							? answer.replace("100644", "100755")
+							: answer.replace(blob, base);
+				if (!changed) return answer;
+				assert.notEqual(changed, answer);
+				hits++;
+				return changed;
+			};
+			await assert.rejects(
+				f.provision(),
+				/PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/,
+			);
+			const calls = postInstallReads(f);
+			if (fault.endsWith("restored"))
+				assert(
+					calls.some(
+						(args) => args.includes("--full-history") && args.at(-1) === path,
+					),
+				);
+			else if (fault.endsWith("not an ancestor"))
+				assert(
+					calls.some(
+						(args) =>
+							args.includes("merge-base") &&
+							args.at(-2) === executor &&
+							args.at(-1) === current,
+					),
+				);
+			else assert.equal(hits, 1);
+			assert.equal(f.io.currentReads, 1);
+			assert.deepEqual(f.selected.paths, []);
+			assert.deepEqual(f.io.reads, []);
+			assert.equal(f.io.archiveReads, 0);
+			assert.deepEqual(f.io.puts, []);
+			assert.deepEqual(f.journal(), []);
+			f.untouched();
+		});
+	}
+});
+
+test("first delivery: installed Apply refuses the historical two-key target without the current handover", async (t) => {
+	const f = await currentSource(t, {
+		measured: true,
+		submitted: true,
+		historicalOnly: true,
+		trial: () => {},
+	});
+	assert.deepEqual(Object.keys(f.target.data).sort(), [
+		"binding.json",
+		"inputs.gz",
+	]);
+	await assert.rejects(f.provision(), /PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/);
+	assert.equal(f.io.archiveReads, 0);
+	assert.deepEqual(f.io.puts, []);
+	assert.deepEqual(f.journal(), []);
+	f.untouched();
+});
+
+test("first delivery: installed Apply verifies the v2 handover before preserving the protected attachment", async (t) => {
+	const f = await currentSource(t, {
+		measured: true,
+		submitted: true,
+		trial: () => {},
+	});
+	const material = JSON.parse(
+		Buffer.from(f.materials.data["binding.json"], "base64"),
+	);
+	const [title, body] = f.binding.firstReceipt.split("\n");
+	const receipt = JSON.parse(body);
+	assert.equal(title, "P3-First-Submit-Receipt-v2");
+	assert.equal(receipt.run, f.state.current.id);
+	assert.equal(receipt.executor, f.review.executorSha);
+	assert.equal(receipt.measurement, f.review.submission.measuredMerge);
+	assert.equal(receipt.networkEvidenceId, f.network.issue.id);
+	assert.equal(f.binding.networkEvidence, f.network.issue.body);
+	assert.equal(f.target.data[firstNetworkKey], f.old.data[firstNetworkKey]);
+	assert.deepEqual(material.initialRegistry.source, {
+		uid: f.binding.sourceIdentity.uid,
+		resourceVersion: "10",
+	});
+	assert.equal(f.binding.sourceIdentity.resourceVersion, "11");
+	assert.equal(f.target.metadata.resourceVersion, "20");
+	// Only the historical inspection is authorized. A source update cannot
+	// discard, rewrite or implicitly retain the protected attachment.
+	await assert.rejects(f.provision(), /PREVIEW_P3_PROTECTED_SOURCE_UNVERIFIED/);
+	assert(
+		f.io.reads.some((cmd) =>
+			cmd.startsWith("get secret p3-deploy-material-source "),
+		),
+	);
+	const calls = postInstallReads(f);
+	for (const ref of [
+		f.review.submission.predecessor,
+		f.review.submission.previousExecution,
+		f.review.executorSha,
+		f.reviewed.executorSha,
+	])
+		assert(
+			calls.some(
+				(args) =>
+					args.includes("ls-tree") &&
+					args.at(-3) === ref &&
+					args.at(-1) === f.review.submission.file,
+			),
+		);
+	assert(f.selected.paths.includes("actions/runs/42"));
+	assert.equal(f.io.archiveReads, 1);
+	assert.deepEqual(f.io.current, f.old);
+	assert.deepEqual(f.io.puts, []);
+	assert.deepEqual(f.journal(), []);
+	f.untouched();
+});
 
 test("6178 installed Apply keeps the original create, stopped review and new review separate", async (t) => {
 	const f = await currentSource(t, { measured: true, trial: () => {} });

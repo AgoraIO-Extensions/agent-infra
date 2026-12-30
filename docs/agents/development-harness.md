@@ -153,7 +153,7 @@ PR Gate 的跳过理由见对应 GitHub Actions Summary。复现性质测试时�
    依次取 `creator_orca_session_id`、`run_id`、`task_id`、`id`（Dispatch）、`assignee_orca_session_id`、
    `adopted_native_id`、`worktreeId`、`assignee_handle`、`dispatched_at`（UTC 原串）。
    双侧结果须相同。无提示、`unverified`、多项、缺页、超时或冲突均停止。仅共享指纹和核对结论。
-   用 `node --test tests/p3-release.test.mjs` 复算[合成向量和声明](../../tests/p3-release.test.mjs)。
+   原负责主会话用 `node --test tests/p3-release.test.mjs` 复算[合成向量和声明](../../tests/p3-release.test.mjs)。
 4. 原上线负责人核对原组、正式用途及[交接范围](https://github.com/AgoraIO-Extensions/agent-infra/issues/6030#issuecomment-7961847925)。
    许可 PR 只首次添加 `.github/p3-release-6045.json`，按 [reviewedPermit](../../deploy/ack/p3-release.mjs) 的
    `expected` 字段顺序用两空格缩进和一个尾换行，`bindingSha256` 取本次双侧实核值。走[同头核验与合入](../architecture/SPEC-ai-native-development-workflow.md#9-合并)。

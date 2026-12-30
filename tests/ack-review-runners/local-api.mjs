@@ -40,7 +40,7 @@ export async function eventually(probe, description) {
 	throw new Error(description, { cause: last });
 }
 
-export async function localApi(t, assets) {
+export async function localApi(t, assets, users = []) {
 	const directory = mkdtempSync(join(tmpdir(), "review-admission-"));
 	const processes = [];
 	t.after(async () => {
@@ -83,9 +83,39 @@ export async function localApi(t, assets) {
 	);
 	const cert = readFileSync(join(directory, "cert.pem"));
 	const token = randomBytes(24).toString("hex");
+	const tokens = new Map(
+		users.map((name) => [name, randomBytes(24).toString("hex")]),
+	);
+	const audit = join(directory, "audit.log");
+	if (users.length)
+		writeFileSync(
+			join(directory, "policy.json"),
+			JSON.stringify({
+				apiVersion: "audit.k8s.io/v1",
+				kind: "Policy",
+				omitStages: ["RequestReceived"],
+				omitManagedFields: true,
+				rules: [
+					{
+						level: "RequestResponse",
+						verbs: ["create", "update", "delete"],
+						resources: [
+							{ group: "" },
+							{ group: "coordination.k8s.io" },
+							{ group: "rbac.authorization.k8s.io" },
+							{ group: "admissionregistration.k8s.io" },
+							{ group: "certificates.k8s.io" },
+						],
+					},
+				],
+			}),
+		);
 	writeFileSync(
 		join(directory, "tokens.csv"),
-		`${token},fixture-admin,fixture-admin,system:masters\n`,
+		`${token},fixture-admin,fixture-admin,system:masters\n` +
+			[...tokens]
+				.map(([name, key]) => `${key},${name},${name},fixture-users\n`)
+				.join(""),
 		{ mode: 0o600 },
 	);
 	const [apiPort, etcdPort, peerPort] = await localPorts();
@@ -158,6 +188,13 @@ export async function localApi(t, assets) {
 		"--service-cluster-ip-range=10.245.0.0/20",
 		"--cert-dir=.",
 		"--profiling=false",
+		...(users.length
+			? [
+					"--audit-policy-file=policy.json",
+					`--audit-log-path=${audit}`,
+					"--audit-log-mode=blocking",
+				]
+			: []),
 	]);
 	function call(path, body, user, method = body ? "POST" : "GET") {
 		return new Promise((fulfill, reject) => {
@@ -165,7 +202,9 @@ export async function localApi(t, assets) {
 				Authorization: `Bearer ${token}`,
 				"Content-Type": "application/json",
 			};
-			if (user) headers["Impersonate-User"] = user;
+			if (tokens.has(user))
+				headers.Authorization = `Bearer ${tokens.get(user)}`;
+			else if (user) headers["Impersonate-User"] = user;
 			const req = request(
 				{
 					host: loopback,
@@ -204,5 +243,5 @@ export async function localApi(t, assets) {
 			`${error.message}\n${processes.map(({ errors }) => errors).join("\n")}`,
 		);
 	}
-	return Object.assign(call, { kubeconfig });
+	return Object.assign(call, { kubeconfig, audit, tokens });
 }

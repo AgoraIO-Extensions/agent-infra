@@ -6,8 +6,8 @@ import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isAsyncFunction, isPromise } from "node:util/types";
 import type { RuntimeEventReplayResponseV4, RuntimeOperationFactV2, RuntimeOperationResponseV4, RuntimeSubmitTurnRequestV4, RuntimeSubmitTurnTransportV4 } from "../../packages/contracts/src/runtime/index.ts";
-import type { P3Scope } from "./preview-p3-scope.ts";
-import { initialTrialReference } from "./preview-initial-evidence.ts";
+import { trialUseUntil, type P3Scope } from "./preview-p3-scope.ts";
+import { initialTrialReference, renewedEvidenceFile } from "./preview-initial-evidence.ts";
 import { privateBytesSync } from "./private-input.ts";
 import { preflightDiagnosticMaxLength, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
@@ -105,6 +105,7 @@ function trialBinding(material: TrialMaterial, directory: string, job: InitialSu
 	if (material.nativeOnly) assert(reviewed?.action === "apply"
 		? initialTrialReference(reviewed, directory)
 		: reviewed?.action === "model" && job.transport === undefined);
+	if (reviewed?.measurement) assert(material.nativeOnly);
 	const matches = reviewed ? material.scope?.filter(item => item.issued?.templateId === templateId) : [material];
 	assert(matches?.length === 1);
 	const binding = matches[0]!;
@@ -115,9 +116,8 @@ function trialBinding(material: TrialMaterial, directory: string, job: InitialSu
 	const { clusterUid, namespaceUid, installationId } = job.validationContext;
 	const { configurationVersion, materialVersion } = reviewed ?? namedVersions(directory, job.validationContext);
 	const { validFrom, expiresAt, keyVersion, subject, payer, keySha256 } = issued;
-	const now = Date.now();
-	assert(Number.isSafeInteger(validFrom) && Number.isSafeInteger(expiresAt) && validFrom <= now && now < expiresAt &&
-		typeof keySha256 === "string" && /^[a-f0-9]{64}$/u.test(keySha256) &&
+	trialUseUntil(reviewed, issued);
+	assert(typeof keySha256 === "string" && /^[a-f0-9]{64}$/u.test(keySha256) &&
 		isDeepStrictEqual(issued, {
 			reference: "material/relay-key", configurationVersion, materialVersion, clusterUid, namespaceUid, installationId,
 			templateId, modelId, modelOptionId, runtimeConfigVersion, reasoningLevel,
@@ -162,9 +162,7 @@ export async function checkInitialTrialSupply(directory: string, reviewed: P3Sco
 		const check = () => {
 			try {
 				checkTrialScope(material, originals);
-				const now = Date.now();
-				for (const { validFrom, expiresAt } of originals.values())
-					assert(validFrom <= now && now < expiresAt);
+				for (const issued of originals.values()) trialUseUntil(reviewed, issued);
 			} catch { throw new Error(unavailable); }
 		};
 		check();
@@ -238,7 +236,8 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 	try {
 		const { reviewed } = window;
 		const evidence = process.env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE;
-		assert(typeof evidence === "string" && evidence.endsWith("/.secrets/p3/evidence.json") &&
+		assert(typeof evidence === "string" && (evidence.endsWith("/.secrets/p3/evidence.json") ||
+			reviewed?.measurement && evidence.endsWith("/"+renewedEvidenceFile)) &&
 			(window.named ? !reviewed : reviewed?.action === "model"));
 		const readInitialTrialMaterial = await trialReader(reviewed);
 		const { validateRuntimePrivateRelayKeyFieldV1 } = await import("../../packages/contracts/src/runtime/index.ts");
@@ -250,7 +249,8 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 		const directory = dirname(evidence);
 		const material = readInitialTrialMaterial(directory);
 		const { issued, binding: { receiver: original } } = trialBinding(material, directory, job, selection, reviewed);
-		const { validFrom, expiresAt, keySha256 } = issued;
+		const { keySha256 } = issued;
+		const expiresAt = trialUseUntil(reviewed, issued);
 		const { grantId, requestDigest } = claims;
 		assert(current !== "closed" && (!current || current.intentSha256 === intentSha256));
 		const checkCurrent = () => {
@@ -258,7 +258,7 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 			if (current) assert(current === connection);
 			if (current || material.nativeOnly) assert(process.connected);
 			const now = Date.now();
-			assert(validFrom <= now && now < expiresAt && claims.issuedAt <= now && now < claims.expiresAt);
+			assert(trialUseUntil(reviewed, issued) === expiresAt && claims.issuedAt <= now && now < claims.expiresAt);
 		};
 		const submit = () => {
 			checkCurrent();

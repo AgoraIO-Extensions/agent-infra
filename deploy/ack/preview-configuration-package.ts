@@ -10,8 +10,8 @@ import { isDeepStrictEqual } from "node:util";
 import { assertP3InstallInputs, p3Application, p3PackageStage, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
 import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
 import { marker as previewInputInstallationMarker } from "./preview-input-guards.ts";
-import { initialEvidenceFile, initialInputsSha256, verifyInitialEvidence } from "./preview-initial-evidence.ts";
-import { hasReviewedMeasurement, type P3Scope } from "./preview-p3-scope.ts";
+import { initialEvidenceFile, initialInputsSha256, inspectInstallationEvidence, verifyInitialEvidence } from "./preview-initial-evidence.ts";
+import { hasReviewedMeasurement, isFirstSuccessor, type P3Scope } from "./preview-p3-scope.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { ordinaryDiffStage, parsePreviewOrdinaryDiff, previewOrdinaryDiffError, previewOrdinaryDiffPath, previewOrdinaryReclaimAnnotation, verifyPreviewOrdinaryDiffContinuation, verifyPreviewOrdinaryDiffGate } from "./preview-ordinary-diff.ts";
 
@@ -362,6 +362,169 @@ export function protectedPackagePath(path: string) {
 	return stat;
 }
 
+// The separate first-install evidence is never a member of a configuration
+// package or inputs.gz. Both Secrets already exist. Count every retained key
+// once, after replacement, and also bound the *whole* serialized documents.
+export const firstNetworkKey = "p3-first-network-v1.json";
+const fullResponseLimit = 12 * 1024 * 1024;
+const dataLimit = 1024 * 1024;
+const protectedSource = "PREVIEW_P3_PROTECTED_SOURCE_UNVERIFIED";
+
+export function firstNetworkData(data: Record<string, string>) {
+	try {
+		assert(object(data) && Object.keys(data).length > 0);
+		let total = 0;
+		for (const [name, encoded] of Object.entries(data)) {
+			assert(/^[a-zA-Z0-9._-]{1,253}$/u.test(name) && typeof encoded === "string");
+			const decoded = Buffer.from(encoded, "base64");
+			total += decoded.length;
+			assert(total <= dataLimit && encoded.length === 4 * Math.ceil(decoded.length / 3) &&
+				decoded.toString("base64") === encoded);
+		}
+	} catch { throw new Error(protectedSource); }
+}
+
+type ProtectedSnapshot = {
+	apiVersion: "v1"; kind: "Secret"; type: "Opaque"; immutable?: boolean;
+	metadata: { name: string; namespace: string; uid: string; resourceVersion: string;
+		annotations?: Record<string, string>; managedFields?: unknown; deletionTimestamp?: string };
+	data: Record<string, string>;
+};
+
+export function firstNetworkSnapshot(text: string, name: "p3-input-source" | "p3-deploy-input" | "p3-deploy-material-source"): ProtectedSnapshot {
+	try {
+		assert(typeof text === "string" && Buffer.byteLength(text) <= fullResponseLimit);
+		const snapshot = JSON.parse(text);
+		const meta = snapshot?.metadata;
+		assert(snapshot?.kind === "Secret" && snapshot.apiVersion === "v1" && snapshot.type === "Opaque" &&
+			meta?.name === name && meta.namespace === previewConfigurationControlNamespace && !meta.deletionTimestamp &&
+			typeof meta.uid === "string" && meta.uid.length && typeof meta.resourceVersion === "string" &&
+			/^[1-9]\d{0,30}$/u.test(meta.resourceVersion) && !Object.hasOwn(snapshot,"stringData"));
+		firstNetworkData(snapshot.data);
+		return snapshot;
+	} catch { throw new Error(protectedSource); }
+}
+
+// No read/replace adapter is introduced here. The installer and publisher
+// keep their distinct existing transports. A lost response may be followed by
+// one read for reconciliation, but can never be upgraded into a confirmation.
+export function firstNetworkUpdate(before: ProtectedSnapshot, additions: Record<string,string>) {
+	try {
+		before = structuredClone(before);
+		const { name, uid, resourceVersion } = before.metadata;
+		assert(name === previewConfigurationSourceName || name === "p3-deploy-input");
+		firstNetworkSnapshot(JSON.stringify(before), name);
+		assert((before.immutable === undefined || before.immutable === false) && !Object.hasOwn(before.data, firstNetworkKey) &&
+			additions[firstNetworkKey] && isDeepStrictEqual(Object.keys(additions).sort(), name === previewConfigurationSourceName
+				? [firstNetworkKey] : ["binding.json","inputs.gz",firstNetworkKey]));
+		const data = { ...before.data, ...additions };
+		assert(Buffer.from(data[firstNetworkKey], "base64").length > 0);
+		firstNetworkData(data);
+		const request = JSON.stringify(name === previewConfigurationSourceName ? { ...before, data } :
+			{ metadata: { uid, resourceVersion }, data: additions });
+		assert(Buffer.byteLength(request) <= fullResponseLimit);
+		// A small patch does not bound the response. Secret data are limited
+		// separately. Keep room for the normal JSON envelope, RV and managed
+		// fields even when a client reads indented output instead of compact.
+		const projected = JSON.stringify({ ...before, data }, null, 4);
+		assert(Buffer.byteLength(projected) + dataLimit < fullResponseLimit);
+		const stable = (value: ProtectedSnapshot) => {
+			const { resourceVersion: _version, managedFields: _managed, ...metadata } = value.metadata;
+			return { ...value, metadata, data };
+		};
+		const expected = stable(before);
+		const match = (text: string) => {
+			const live = firstNetworkSnapshot(text, name);
+			assert(live.metadata.uid === uid && live.metadata.resourceVersion !== resourceVersion &&
+				isDeepStrictEqual(stable(live), expected) && isDeepStrictEqual(live.data, data));
+			return live;
+		};
+		return { request, received(response: string, readback: string) {
+			try {
+				const actual = match(response);
+				const live = match(readback);
+				assert(actual.metadata.resourceVersion === live.metadata.resourceVersion);
+				return live;
+			} catch { throw new Error(protectedSource); }
+		} };
+	} catch { throw new Error(protectedSource); }
+}
+
+
+// A comparison in the installation holder's domain. Do not turn two GETs
+// into a historical write response. In particular 29.done has no Secret
+// identity. Material stability is knowable only over this observation.
+export async function firstNetworkSource(sourceText: string, materialText: string, history: {
+	seal: { step: string; sealed: string; output: string };
+	configured: { step: string; uid: string; resourceVersion: string; packageSha256: string };
+	supply: { step: string; delivery: string };
+	materials: { step: string };
+}, original: { pullRevision: string; inboxFile: string; delivery: Buffer }, scope: P3Scope) {
+	try {
+		const source = firstNetworkSnapshot(sourceText, "p3-input-source");
+		const material = firstNetworkSnapshot(materialText, "p3-deploy-material-source");
+		const { uid, resourceVersion } = source.metadata;
+		assert(scope.measurement && isFirstSuccessor(scope) && !source.immutable && !Object.hasOwn(source.data,firstNetworkKey));
+		const { package: value, binding } = currentConfiguration(source);
+		const encoded = source.data[initialRegistryKey]!;
+		const origin = initialRegistryOrigin(value,uid,encoded,scope);
+		const { seal, configured, supply, materials } = history;
+		const inputs = initialInputsSha256(value);
+		const spec = JSON.parse(base64(value.files["environments/p3/deploy-materials.json"]).toString());
+		assert(spec.initialTrialSha256 && isAbsolute(original.inboxFile) && original.pullRevision);
+		assert(seal.step === "seal" && seal.sealed === packageSha256(Buffer.from(JSON.stringify(value))) &&
+			isAbsolute(seal.output) && isDeepStrictEqual(configured,{ step:"configuration",uid,resourceVersion,
+				packageSha256:binding.packageSha256 }) && isDeepStrictEqual(supply,{step:"supply",delivery:packageSha256(Buffer.from(JSON.stringify([
+				"6045-next-measurement",origin.operation,scope.measurement.executorSha,scope.measurement.reviewId,inputs,
+				spec.initialTrialSha256,original.pullRevision,original.inboxFile,packageSha256(original.delivery)])))}) &&
+			isDeepStrictEqual(materials,{step:"materials"}));
+		assert(material.metadata.annotations?.["agent-infra.agora.io/preview-deploy-material-source"] === "p3" &&
+			Object.keys(material.data).sort().join(",") === "binding.json,material.json");
+		const registration = JSON.parse(Buffer.from(material.data["binding.json"]!,"base64").toString("utf8"));
+		const delivery = JSON.parse(original.delivery.toString("utf8"));
+		assert(isDeepStrictEqual(registration.initialRegistry,{ source:{ uid,resourceVersion },encoded }) &&
+			registration.version === scope.materialVersion && registration.installationId === value.installationId &&
+			registration.namespaceUid === value.namespaceUid && registration.initialTrial === delivery.initialTrial &&
+			isDeepStrictEqual(delivery.files,JSON.parse(Buffer.from(material.data["material.json"]!,"base64").toString("utf8"))));
+		const { initialRegistry: _link, ...registered } = registration;
+		const { matchesInstalledP3MaterialBinding } = await import("./preview-deploy-materials.ts");
+		assert(await matchesInstalledP3MaterialBinding(value,registered,delivery.files));
+		const retained = (text: string) => {
+			const live = firstNetworkSnapshot(text, "p3-deploy-material-source");
+			assert(isDeepStrictEqual(live,material));
+		};
+		// Only an in-memory comparison plan. No write capability, signing,
+		// or durable reservation is provided by the comparison itself.
+		let planned = false;
+		return (evidence: Buffer) => {
+			try {
+				assert(!planned);
+				planned = true;
+				const encoded = evidence.toString("base64");
+				const attached = inspectInstallationEvidence(value,scope,{ configuration:binding,source:{uid,resourceVersion},encoded });
+				const update = firstNetworkUpdate(source,{ [firstNetworkKey]:encoded });
+				let received = false;
+				return { request:update.request, received(answer: string, read: string, currentMaterial: string) {
+					try {
+						assert(!received);
+						received = true;
+						const confirmed = update.received(answer,read);
+						assert(Date.now() < Date.parse(attached.expiresAt));
+						retained(currentMaterial);
+						return (next: string, nextMaterial: string) => {
+							try {
+								assert(Date.now() < Date.parse(attached.expiresAt));
+								assert(isDeepStrictEqual(firstNetworkSnapshot(next,"p3-input-source"),confirmed));
+								retained(nextMaterial);
+							} catch { throw new Error(protectedSource); }
+						};
+					} catch { throw new Error(protectedSource); }
+				} };
+			} catch { throw new Error(protectedSource); }
+		};
+	} catch { throw new Error(protectedSource); }
+}
+
 type Kube = (args: string[], input?: string) => string;
 type Secret = { apiVersion?: string; kind?: string; type?: string; metadata?: { name?: string; namespace?: string; uid?: string; resourceVersion?: string; annotations?: Record<string, string>; deletionTimestamp?: string }; data?: Record<string, string> };
 export type { Secret as PreviewConfigurationSnapshot };
@@ -390,8 +553,18 @@ function deployInputBinding(kube: Kube, source: Secret, prior: ReturnType<typeof
 	};
 	try {
 		const target = read();
-		const binding: unknown = JSON.parse(base64(target.data["binding.json"]).toString("utf8"));
+		const bound = base64(target.data["binding.json"]);
+		const binding: unknown = JSON.parse(bound.toString("utf8"));
 		assert(object(binding), invalid);
+		const attached = Object.hasOwn(target.data,firstNetworkKey);
+		assert(attached === Object.hasOwn(source.data!,firstNetworkKey) &&
+			attached === Object.hasOwn(binding,"networkEvidence") && attached === Object.hasOwn(binding,"networkEvidenceId"),invalid);
+		if (attached) {
+			assert(reviewed?.measurement && binding.p3Stage === "install" && bound.equals(Buffer.from(JSON.stringify(binding))) &&
+				source.data![firstNetworkKey] === target.data[firstNetworkKey],invalid);
+			firstNetworkData(source.data!);
+			firstNetworkData(target.data);
+		}
 		const { p3Stage: stage, run, previousRun, previousVersion } = binding;
 		assert(binding.slot === "p3" && typeof stage === "string" && typeof run === "string" && /^[1-9]\d{0,15}$/u.test(run) &&
 			Number.isSafeInteger(Number(run)) && binding.attempt === "1" && binding.previousAttempt === 1 &&
@@ -435,7 +608,8 @@ function deployInputBinding(kube: Kube, source: Secret, prior: ReturnType<typeof
 			// after validation and preserve the original UID/RV for replace.
 			assert(isDeepStrictEqual(read(), target) && isDeepStrictEqual(sourceSecret(kube), source), invalid);
 		};
-		return { stage, run: Number(run), previousRun, binding, target: { uid: target.uid, resourceVersion: target.resourceVersion }, checkCurrent };
+		return { stage, run: Number(run), previousRun, binding, target: { uid: target.uid, resourceVersion: target.resourceVersion },
+			...(attached && { sealed:target.data[firstNetworkKey] }),checkCurrent };
 	} catch {
 		throw new Error(invalid);
 	}
@@ -453,7 +627,7 @@ function currentConfiguration(secret: Secret, reviewed?: ReviewedPackage) {
 // This key belongs to the installer's named source, never to the archive.
 // Neither the package nor the later dispatch can provide a create response.
 export const initialRegistryKey = "initial-registry.json";
-type InstallReview = Pick<P3Scope, "reviewId" | "executorSha" | "creation">;
+type InstallReview = Pick<P3Scope, "reviewId" | "executorSha" | "creation" | "measurement">;
 type Origin = { reviewId: string; executorSha: string; previousVersion: string; operation: string; receipt: string; supplied: string };
 type SourceIdentity = { uid: string; resourceVersion: string };
 const invalidOrigin = "PREVIEW_INITIAL_REGISTRY_INVALID";
@@ -483,7 +657,7 @@ export function initialRegistryOrigin(value: PreviewConfigurationPackageV1, uid:
 		const evidence = JSON.parse(base64(value.files[initialEvidenceFile]).toString("utf8")).namespace.initialNetwork;
 		assert(uuid.test(uid) && uuid.test(previousVersion) && previousVersion !== value.version && value.namespaceUid &&
 			reviewed.executorSha !== executorSha && reviewed.reviewId !== reviewId &&
-			evidence.executorSha === reviewed.executorSha && evidence.applicationSha === p3Application &&
+			evidence.executorSha === (reviewed.measurement?.executorSha ?? reviewed.executorSha) && evidence.applicationSha === p3Application &&
 			evidence.inputsSha256 === initialInputsSha256(value), invalidOrigin);
 	}
 	return origin;
@@ -533,6 +707,7 @@ function replaceConfiguration(packageInput: PreviewConfigurationPackageV1 | Uint
 		requireP3RecoveryCoverage();
 	const before = sourceSecret(kube);
 	if (!before) throw new Error("PREVIEW_CONFIGURATION_SOURCE_MISSING");
+	assert(!Object.hasOwn(before.data!,firstNetworkKey),protectedSource);
 	if (expected?.version) assert(uuid.test(expected.version));
 	assert(before.metadata?.uid && expected?.resourceVersion && expected.resourceVersion === before.metadata.resourceVersion);
 	assert(Object.hasOwn(before.data!, previewConfigurationPackageKey) === Object.hasOwn(before.data!, previewConfigurationBindingKey),
@@ -676,7 +851,9 @@ function replaceConfiguration(packageInput: PreviewConfigurationPackageV1 | Uint
 export async function provisionPreviewConfigurationFile() {
 	const [operation, slot, packageFile, version, resourceVersion] = process.argv.slice(2);
 	assert(operation === "provision" && slot === "p3" && packageFile && isAbsolute(packageFile) && !process.env.GITHUB_ACTIONS && process.env.AGENT_INFRA_KUBECONFIG);
-	const kube: Kube = (args, input) => execFileSync("kubectl", ["--kubeconfig", process.env.AGENT_INFRA_KUBECONFIG!, "--request-timeout=20s", ...args], { input, encoding: "utf8", timeout: 30_000, stdio: ["pipe", "pipe", "pipe"] }).trim();
+	const kube: Kube = (args, input) => execFileSync("kubectl", ["--kubeconfig", process.env.AGENT_INFRA_KUBECONFIG!, "--request-timeout=20s", ...args], { input, encoding: "utf8", timeout: 30_000,
+		...(args[0] === "get" && args[1] === "secret" && [previewConfigurationSourceName,"p3-deploy-input","p3-deploy-material-source"].includes(args[2]!) &&
+			args.includes(previewConfigurationControlNamespace) && { maxBuffer: fullResponseLimit }), stdio: ["pipe", "pipe", "pipe"] }).trim();
 	const { openPostInstallSource } = await import("./preview-p3-post-install.ts");
 	const reviewed = await openPostInstallSource(kube);
 	if (!reviewed) {
@@ -708,6 +885,9 @@ export async function provisionPreviewConfigurationFile() {
 		published.previousRun === 51381248649 && !["ordinarySource", "ordinaryDiffDigest", "ordinaryReclaim"]
 			.some(key => Object.hasOwn(published.binding, key)), invalid);
 	const verify = await reviewed.installed(old, published, source, retained);
+	// Reading the complete handover does not authorize retaining, removing
+	// or rewriting the protected attachment in a subsequent operation.
+	assert(!Object.hasOwn(before.data,firstNetworkKey),protectedSource);
 	// The original authorization and prior live observations precede even
 	// decoding the proposed descriptor. Public codecs keep the old cutoff.
 	protectedPackagePath(packageFile);

@@ -9,27 +9,57 @@ import test from "node:test";
 import { gzipSync } from "node:zlib";
 import { parse } from "yaml";
 import {
+	at,
+	postInstallOriginFixture as createOrigin,
+	firstSubmissionFixture,
+	fixturePr,
+	fullSchedule,
+	interruptedFile,
+	isolatedSubmission,
+	measurementFile,
+	measurementFixture,
+	minute,
+	mockMeasurementCheckout,
+	networkReceipt,
+	networkTestPin,
+	otherPr,
+	overlapFixture,
+	receiptPublicPin,
+	releaseReceipt,
+	reservedMeasurement,
+	reviewedP3Fixture,
+	sealedTestInput,
+	takeoverFixture,
+} from "./support/p3-reviewed-scope.mjs";
+
+const isolatedScope = await isolatedSubmission();
+const {
 	NetworkPolicyProbeError,
-	main as probe,
-} from "../deploy/ack/networkpolicy-probe.mjs";
-import {
+	settleProbeV1,
+	main: probe,
+} = await import("../deploy/ack/networkpolicy-probe.mjs");
+const {
+	firstNetworkSnapshot,
+	firstNetworkSource,
+	firstNetworkUpdate,
+	firstNetworkKey,
 	decodePreviewConfigurationPackage,
 	encodePreviewConfigurationPackage,
 	packageSha256,
-} from "../deploy/ack/preview-configuration-package.ts";
-import { deployPreview } from "../deploy/ack/preview-deploy.ts";
-import {
-	checkBrowserSiteBeforeImages,
-	publishInputs,
-	readInputs,
-} from "../deploy/ack/preview-deployment-inputs.ts";
-import {
+} = await import("../deploy/ack/preview-configuration-package.ts");
+const { deployPreview } = await import("../deploy/ack/preview-deploy.ts");
+const { checkBrowserSiteBeforeImages, publishInputs, readInputs } =
+	await import("../deploy/ack/preview-deployment-inputs.ts");
+const {
 	checkInitialApply,
 	initialMaterialWindow,
 	initialPreflightWindow,
 	initialScope,
-} from "../deploy/ack/preview-initial-evidence.ts";
-import {
+} = await import("../deploy/ack/preview-initial-evidence.ts");
+const { supplyApplyHistory, supplyExecutorHistory } = await import(
+	"../deploy/ack/preview-p3-history.ts"
+);
+const {
 	checkProbeBudget,
 	currentP3Scope,
 	p3NamespaceUidSha256,
@@ -38,37 +68,33 @@ import {
 	readPublisherP3Scope,
 	readReviewedP3Scope,
 	reviewedP3Window,
-} from "../deploy/ack/preview-p3-scope.ts";
-import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
-import {
-	cluster,
-	virtualNode,
-} from "./support/networkpolicy-probe-cluster.mjs";
-import {
-	liveCluster,
-	measureInitialPackage,
-	ordinary,
-} from "./support/p3-initial-network.mjs";
-import { initialImage, initialStatus } from "./support/p3-initial-probe.mjs";
-import { p3Release } from "./support/p3-preview-release.mjs";
-import {
-	at,
-	fullSchedule,
-	interruptedFile,
-	measurementFile,
-	measurementFixture,
-	minute,
-	mockMeasurementCheckout,
-	overlapFixture,
-	postInstallOriginFixture,
-	reviewedP3Fixture,
-	takeoverFixture,
-} from "./support/p3-reviewed-scope.mjs";
-import {
-	fixtureClusterUid,
-	fixtureNamespaceUid,
-	publisher,
-} from "./support/preview-input-publisher.mjs";
+	reviewedPrepareClock,
+} = isolatedScope;
+const { p3Deadline } = await import("../deploy/ack/preview-p3-sequence.ts");
+const { cluster, virtualNode } = await import(
+	"./support/networkpolicy-probe-cluster.mjs"
+);
+const {
+	git: fixtureGit,
+	historyFixture: createHistory,
+	pristineHistories,
+} = await import("./support/p3-executor-history.mjs");
+const prepareHistory = pristineHistories(test.after);
+const historyFixture = (dir, f, options) =>
+	createHistory(dir, f, { ...options, prepare: prepareHistory });
+const postInstallOriginFixture = (t, bytes, options) =>
+	createOrigin(t, bytes, { ...options, prepare: prepareHistory });
+const { liveCluster, measureInitialPackage, ordinary } = await import(
+	"./support/p3-initial-network.mjs"
+);
+const { initialImage, initialStatus } = await import(
+	"./support/p3-initial-probe.mjs"
+);
+const { p3Release } = await import("./support/p3-preview-release.mjs");
+
+const { fixtureClusterUid, fixtureNamespaceUid, publisher } = await import(
+	"./support/preview-input-publisher.mjs"
+);
 
 const invalid = /PREVIEW_P3_SCOPE_UNVERIFIED/;
 const parent = "51381248650";
@@ -635,26 +661,7 @@ for (const [name, bytes] of [
 	);
 }
 
-// A real, isolated squash graph. Bind the fixture's four public commit names
-// at the Git boundary only. Trees, changes, parents and blobs are native Git.
-function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
-	const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-probe-")));
-	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-	const git = (...args) =>
-		execute("git", ["-C", root, ...args], {
-			env: {
-				PATH: process.env.PATH,
-				GIT_CONFIG_NOSYSTEM: "1",
-				GIT_CONFIG_GLOBAL: "/dev/null",
-				GIT_ALLOW_PROTOCOL: "",
-				GIT_NO_LAZY_FETCH: "1",
-				GIT_AUTHOR_NAME: "Fixture",
-				GIT_AUTHOR_EMAIL: "p3@example.invalid",
-				GIT_COMMITTER_NAME: "Fixture",
-				GIT_COMMITTER_EMAIL: "p3@example.invalid",
-			},
-			encoding: "utf8",
-		}).trim();
+function createProbeHistory(root, git, f, mode) {
 	git("init", "-q", "-b", "main", "--template=");
 	let file = join(root, ".github/p3-remaining-6045.json");
 	const original = join(root, ".github/p3-release-6045.json");
@@ -735,6 +742,34 @@ function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
 		merge = git("commit-tree", tree, "-p", base, "-p", side, "-m", "merge");
 		git("update-ref", "HEAD", merge);
 	}
+	return { app, old, previous, base, head, merge };
+}
+
+// A real, isolated squash graph. Bind the fixture's four public commit names
+// at the Git boundary only. Trees, changes, parents and blobs are native Git.
+function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
+	const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-probe-")));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const git = (...args) =>
+		execute("git", ["-C", root, ...args], {
+			env: {
+				PATH: process.env.PATH,
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_ALLOW_PROTOCOL: "",
+				GIT_NO_LAZY_FETCH: "1",
+				GIT_AUTHOR_NAME: "Fixture",
+				GIT_AUTHOR_EMAIL: "p3@example.invalid",
+				GIT_COMMITTER_NAME: "Fixture",
+				GIT_COMMITTER_EMAIL: "p3@example.invalid",
+			},
+			encoding: "utf8",
+		}).trim();
+	const build = () => createProbeHistory(root, git, f, mode);
+	const { app, old, previous, base, head, merge } =
+		mode === "complete"
+			? prepareHistory(root, f, ["probe", mode, process.env.PATH], build)
+			: build();
 	const pr = f.responses.get(`commits/${f.executorSha}/pulls?per_page=2`)[0];
 	pr.base.sha = base;
 	if (f.previous) {
@@ -766,7 +801,8 @@ function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
 		);
 	if (mode === "shallow")
 		fs.writeFileSync(join(root, ".git/shallow"), base + "\n");
-	if (mode === "untracked") fs.writeFileSync(extra, "untracked\n");
+	if (mode === "untracked")
+		fs.writeFileSync(join(root, "extra"), "untracked\n");
 	if (mode === "replace") git("update-ref", "refs/replace/" + head, merge);
 	if (mode === "graft") {
 		fs.mkdirSync(join(root, ".git/info"), { recursive: true });
@@ -844,8 +880,14 @@ function protectedTree(t, f, local, lost, checkout) {
 		t,
 		f.previous && !f.omitNext && f.bytes,
 		f.omitInterrupted ? undefined : f.interrupted?.bytes,
+		() => f.submission && { size: f.submission.bytes.length },
 	);
 	t.mock.method(fs, "readFileSync", (path, ...args) => {
+		if (
+			f.submission &&
+			path?.href === new URL("../" + f.submission.file, import.meta.url).href
+		)
+			return Buffer.from(f.submission.bytes);
 		if (f.draft && path === f.draft) f.draftReads++;
 		if (f.previous && path?.href === extra.href) return Buffer.from(f.bytes);
 		if (f.interrupted && path?.href === stopped.href)
@@ -900,16 +942,52 @@ function protectedTree(t, f, local, lost, checkout) {
 				},
 				performance.now() + options.timeout,
 			);
-			return JSON.stringify({ ...checked, stamp });
+			return JSON.stringify({
+				...checked,
+				stamp,
+				...(checked.scope.measurement && {
+					reservation: f.reservation ?? "8".repeat(64),
+				}),
+			});
 		}
 		if (local && bin === "gh") {
 			f.executorRequests.push(args);
 			throw checkoutBoundary;
 		}
+		if (
+			f.gate &&
+			bin === "git" &&
+			args[0] === "-C" &&
+			args[1] === f.graph.source
+		)
+			return f.graph.run(["--no-replace-objects", ...args], {
+				...options,
+				env: {
+					PATH: "/usr/bin:/bin",
+					GIT_ALLOW_PROTOCOL: "",
+					GIT_NO_LAZY_FETCH: "1",
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_CONFIG_GLOBAL: "/dev/null",
+				},
+			});
+		if (
+			f.gate &&
+			bin === process.execPath &&
+			args[0] ===
+				join(f.graph.source, "deploy/ack/networkpolicy-enforcement.mjs")
+		)
+			return f.gate(execute, args, options);
 		if (checkout && bin === "git" && args.includes("--no-replace-objects"))
 			return checkout(args, options);
 		if (checkout && bin === "tar" && args[0] === "-xf")
 			return execute(bin, args, options);
+		if (bin === "kubectl" && f.networkWrite) {
+			assert(options.env.PATH.startsWith(join(local.dir, "fake-bin") + ":"));
+			if (args.includes("patch"))
+				return simulateProtectedWrite(f, local, args, options);
+			if (args.includes("secret"))
+				f.networkWrite.reads.push(args[args.indexOf("secret") + 1]);
+		}
 		if (bin === "kubectl" && lost && options.env.PATH === lost.env.PATH) {
 			const result = execute(bin, args, options);
 			if (args.includes("patch")) throw new Error("response lost");
@@ -919,7 +997,8 @@ function protectedTree(t, f, local, lost, checkout) {
 			local &&
 			((bin === "git" && ["rev-parse", "archive"].includes(args[0])) ||
 				(bin === "tar" && args[0] === "-xf") ||
-				(bin === "helm" && args[0] === "template") ||
+				(bin === "helm" &&
+					(args[0] === "template" || (f.gate && args[0] === "lint"))) ||
 				(bin === process.execPath &&
 					["--permission", "--check"].includes(args[0])) ||
 				(bin === "kubectl" &&
@@ -933,19 +1012,1340 @@ function protectedTree(t, f, local, lost, checkout) {
 		assert(args.at(-1).startsWith(origin));
 		const route = args.at(-1).slice(origin.length);
 		const json = JSON.stringify(f.get(route));
+		if (args.includes("--header")) {
+			assert.equal(args[args.indexOf("--header") + 1], "@-");
+			assert.equal(options.input, "Authorization: Bearer inert\n");
+			assert(!args.some((value) => value.includes("inert")));
+			assert(
+				options.timeout > 0 &&
+					options.timeout <= 5000 &&
+					options.maxBuffer === 512 * 1024,
+			);
+			assert(!args.includes("--location") && !args.includes("-L"));
+			assert(
+				/^(?:commits\?|commits\/[a-f0-9]{40}$|contents\/\.github\/p3-)/u.test(
+					route,
+				),
+			);
+			f.contentsReads ??= [];
+			f.contentsReads.push(route);
+			return f.contentsAnswer
+				? f.contentsAnswer(route, json, options)
+				: json + "\n200 core 1000 999|";
+		}
+		assert.equal(options.input, undefined);
 		if (args.at(-2) === "\n%{http_code}") return json + "\n200";
-		assert.equal(
-			args.at(-2),
-			"\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}",
-		);
-		const remaining = 59 - probeRoutes(f).indexOf(route);
-		return json + "\n" + (f.quota?.(route) ?? "200 core 60 " + remaining);
+		const quota =
+			"\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}";
+		const remaining = 59 - Math.max(0, probeRoutes(f).indexOf(route));
+		const status = f.quota?.(route) ?? "200 core 60 " + remaining;
+		if (args.at(-2) === quota + "|%header{link}") {
+			assert(
+				/^(?:issues\/6045\/comments\?|actions\/runs\/)/u.test(route) ||
+					route.startsWith("issues/" + f.submission.number + "/comments?"),
+			);
+			assert(
+				options.timeout > 0 &&
+					options.timeout <= 5000 &&
+					options.maxBuffer === 512 * 1024,
+			);
+			return json + "\n" + status + "|" + (f.pageLinks?.(route) ?? "");
+		}
+		assert.equal(args.at(-2), quota);
+		return json + "\n" + status;
 	});
 	syncBuiltinESMExports();
 	t.after(() => {
 		t.mock.restoreAll();
 		syncBuiltinESMExports();
 	});
+}
+
+// Use the ordinary commands against a fresh, disconnected four-node API.
+// The caller's first terminal records are separate from steps/*.done.
+// Mutations are pre-effect refusals or observations on a retained copy.
+async function independentMeasurement(t, h, batch, io, scope) {
+	const {
+		provideFirstNetworkMeasurement,
+		confirmFirstNetworkHandoff,
+		initialProbeInputs,
+	} = await import("../deploy/ack/preview-initial-network.ts");
+	const { f } = batch;
+	const {
+		executorSha,
+		reviewId,
+		measurement: { reservedAt },
+	} = scope;
+	const key = { executorSha, reviewId, reservedAt };
+	const runId = "nw" + executorSha.slice(0, 10);
+	// Changing the entire native PR association cannot take over this group.
+	moveAssociation(f, otherPr);
+	const switched = readReviewedP3Scope(f.get, executorSha, "deploy", f.now);
+	moveAssociation(f, fixturePr);
+	assert.notEqual(switched.reviewId, reviewId);
+	const dir = join(
+		h.root,
+		".local/state/agent-infra/private/p3-6045-first-network",
+	);
+	const parent = join(h.root, ".local/state/dev-agents/agent-infra");
+	const shared = join(parent, "p3-6045-first-network");
+	for (const path of [dir, parent])
+		fs.mkdirSync(path, { recursive: true, mode: 0o700 });
+	const old = () =>
+		fs
+			.readdirSync(h.fence)
+			.sort()
+			.map((name) => [name, fs.readFileSync(join(h.fence, name))]);
+	const historical = old();
+	const prior = new Map();
+	const held = h.state.retained;
+	const fixed = {
+		...key,
+		installationSha256: scope.installationSha256,
+		bindingSha256: scope.bindingSha256,
+		validFrom: scope.start,
+		expiresAt: scope.expiresAt,
+		workflows: [],
+		cancellations: [],
+		unresolved: [],
+	};
+	const release = join(shared, "complete");
+	const counters = {
+		current: 0,
+		originals: 0,
+		answer: 0,
+		kube: 0,
+		deletes: 0,
+		samples: 0,
+	};
+	const readings = () => [
+		f.identities,
+		f.reads.length,
+		f.guards,
+		...Object.values(counters),
+	];
+	const rows = [];
+	const rounds = new Map();
+	const read = (round, method) => {
+		assert(Object.isFrozen(round));
+		assert.deepEqual(Object.keys(round), ["end", "until"]);
+		assert(Number.isSafeInteger(round.until) && round.until > Date.now());
+		assert(
+			round.end > performance.now() && round.end <= performance.now() + 55_000,
+		);
+		const sequence = rounds.get(round) ?? [];
+		sequence.push(method);
+		rounds.set(round, sequence);
+	};
+	const measure = async (step, callback) => {
+		const start = readings();
+		const before = rounds.size;
+		const began = performance.now();
+		let value;
+		try {
+			value = await callback();
+		} catch (error) {
+			t.diagnostic(
+				"independent step " +
+					step +
+					" stopped at " +
+					JSON.stringify(readings().map((n, i) => n - start[i])),
+			);
+			throw error;
+		}
+		const delta = readings().map((n, i) => n - start[i]);
+		rows.push([step, ...delta, Math.round(performance.now() - began)]);
+		const decisions = [...rounds.values()].slice(before);
+		const noReview = ["cleanup", "confirm"].includes(step);
+		const samples = delta[8];
+		const count =
+			step === "cleanup"
+				? 0
+				: step === "confirm"
+					? 2
+					: step === "render" || step.startsWith("retire-")
+						? 5
+						: 4 + 2 * samples;
+		assert.equal(delta[3], count, step);
+		assert.equal(decisions.length, count, step);
+		if (!noReview) {
+			assert.deepEqual(decisions[0], ["current", "originals"]);
+			const first = step === "render" ? 2 : 1;
+			const answers = [...prior.keys()].filter((name) => name !== "cleanup");
+			if (step === "handoff") answers.push("cleanup");
+			assert.deepEqual(decisions[first], [...answers, "current"]);
+			for (const [i, calls] of decisions.entries())
+				if (i && i !== first) assert.deepEqual(calls, ["current"]);
+		} else if (step === "confirm") {
+			const answers = [...prior.keys()].filter((name) => name !== "cleanup");
+			assert.deepEqual(decisions, [
+				["current"],
+				[...answers, "cleanup", "current"],
+			]);
+		}
+		assert.equal(delta[0], noReview ? 0 : 1);
+		assert.equal(delta[1], noReview ? 0 : 3);
+		assert.equal(delta[4], noReview ? 0 : 1);
+		if (noReview) assert.equal(delta[2], 0);
+		else assert.deepEqual(f.reads.slice(-3), probeRoutes(f));
+		return value;
+	};
+	t.after(() =>
+		t.diagnostic(
+			"independent rows: step, account, repo, probe-current, current, originals, answer, kube-reads, deletes, exec, ms " +
+				JSON.stringify(rows),
+		),
+	);
+	process.env.ACK_P3_EXECUTOR_SHA = executorSha;
+	const world = cluster();
+	// This is a separate generation of objects. Preserve the candidate nodes.
+	for (let n = 0; n < 40; n++)
+		world.apply({
+			kind: "NetworkPolicy",
+			metadata: { name: "historical", labels: {} },
+		});
+	world.objects.clear();
+	world.nodes.push(
+		virtualNode("virtual-kubelet-cn-hangzhou-k", 3),
+		virtualNode("virtual-kubelet-cn-hangzhou-l", 4),
+	);
+	const api = liveCluster(h.next, world, "51381248649/1");
+	const tools = {
+		kubectl(args, body) {
+			if (args[0] === "delete") counters.deletes++;
+			else {
+				assert.equal(args[0], "get");
+				counters.kube++;
+			}
+			return api.kubectl(args, body);
+		},
+		async exec(request) {
+			const sample = ++counters.samples;
+			const value = await world.exec(request);
+			// nonWorker on the first node: 2 blocked, error, then 3 blocked.
+			return sample === 4 ? JSON.stringify({ outcome: "error" }) : value;
+		},
+		sleep: async (ms) => {
+			assert.equal(ms, 5000);
+			t.mock.timers.tick(ms);
+		},
+		readChart: () => join(process.cwd(), "deploy/ack/chart"),
+	};
+	const launch = (command, ...args) =>
+		probe([command, "--dir", dir, ...args], tools);
+	const turn = async (step, command, ...args) => {
+		assert(!prior.has(step));
+		const result = await measure(step, () => launch(command, ...args));
+		prior.set(step, {
+			...key,
+			runId,
+			step,
+			exitCode: 0,
+			signal: null,
+			result: structuredClone(result),
+		});
+		return result;
+	};
+	let alterAnswer;
+	let alterSource;
+	let alterCurrent;
+	const detach = provideFirstNetworkMeasurement({
+		originals(request, round) {
+			read(round, "originals");
+			assert.deepEqual(request, key);
+			counters.originals++;
+			const result = {
+				source: JSON.stringify(io.source, null, 2) + "\n",
+				material: JSON.stringify(io.material) + "\n",
+				inboxFile: held.inboxFile,
+				pullRevision: held.pullRevision,
+			};
+			alterSource?.(result);
+			return result;
+		},
+		current(request, round) {
+			read(round, "current");
+			assert.deepEqual(request, key);
+			counters.current++;
+			const response = structuredClone(fixed);
+			alterCurrent?.(response, round);
+			return response;
+		},
+		answer(request, round) {
+			read(round, request.step);
+			assert.deepEqual(request, { ...key, runId, step: request.step });
+			counters.answer++;
+			const response = structuredClone(prior.get(request.step));
+			alterAnswer?.(response);
+			return response;
+		},
+	});
+	t.after(detach);
+	const atProbe = f.now - 120_000 - 16_000 - 19 * 5_000;
+	const boundary = scope.applyDeadline - (420 + 80) * minute;
+	for (const action of ["probe", "retire-deny", "retire-recovery"]) {
+		t.mock.timers.setTime(boundary - 1);
+		const admitted = currentP3Scope(executorSha, action);
+		assert.equal(admitted.action, action);
+		const clock = reviewedP3Window(admitted);
+		t.mock.timers.setTime(boundary);
+		assert.throws(clock.check, invalid);
+		assert.throws(() => currentP3Scope(executorSha, action), invalid);
+	}
+	t.mock.timers.setTime(atProbe);
+	assert.throws(() => currentP3Scope(executorSha, "acquire"), invalid);
+	const render = () => launch("render", "--run-id", runId);
+	for (const field of ["workflows", "cancellations", "unresolved"]) {
+		fixed[field].push("unknown");
+		await assert.rejects(render);
+		fixed[field].pop();
+	}
+	for (const change of [
+		(v) => (v.source = v.source.slice(0, -2)),
+		(v) => (v.material = v.material.slice(0, -2)),
+		(v) => (v.pullRevision += "x"),
+		(v) => (v.inboxFile = h.files.draft),
+		(v) => {
+			const s = JSON.parse(v.source);
+			s.metadata.resourceVersion = "99";
+			v.source = JSON.stringify(s);
+		},
+	]) {
+		alterSource = change;
+		await assert.rejects(render);
+	}
+	alterSource = undefined;
+	await assert.rejects(() => launch("render", "--run-id", "test2026"));
+	assert(!fs.existsSync(shared));
+	assert.deepEqual(fs.readdirSync(dir), []);
+	// Freshness is checked after the callback, including equality. No
+	// history, source, grant or running holder enables a second claim.
+	const monotonic = performance.now.bind(performance);
+	let late;
+	const clock = t.mock.method(performance, "now", () => late ?? monotonic());
+	try {
+		const approved = currentP3Scope(executorSha, "probe");
+		f.guard = () => {
+			late = monotonic() + 20_000;
+			return "8".repeat(64);
+		};
+		assert.throws(() => reviewedP3Window(approved), invalid);
+		delete f.guard;
+		late = undefined;
+		f.left = (route) => {
+			if (route === "branches/main") late = monotonic() + 20_000;
+			return 4999;
+		};
+		assert.throws(() => currentP3Scope(executorSha, "probe"), invalid);
+		assert.notEqual(late, undefined);
+		delete f.left;
+		late = undefined;
+		// Both calls name the same synthetic group. The FULL execution head
+		// must nevertheless change, even for a constant-byte fixture.
+		const otherHead =
+			executorSha.slice(0, -1) + (executorSha.endsWith("a") ? "b" : "a");
+		assert.notEqual(otherHead, executorSha);
+		assert.equal("nw" + otherHead.slice(0, 10), runId);
+		for (const [label, change] of [
+			[
+				"monotonic deadline",
+				(v, r) => {
+					late = r.end;
+				},
+			],
+			["wall deadline", (v, r) => t.mock.timers.setTime(r.until)],
+			[
+				"different full head",
+				(v) => {
+					v.executorSha = otherHead;
+				},
+			],
+			[
+				"different comparison at claim",
+				(v) => {
+					v.reviewId = switched.reviewId;
+				},
+			],
+			[
+				"missing unresolved",
+				(v) => {
+					delete v.unresolved;
+				},
+			],
+			[
+				"extra run",
+				(v) => {
+					v.workflows.push("new run on the last page");
+				},
+			],
+		]) {
+			const before = { ...counters };
+			let seen = 0;
+			let applied = false;
+			alterCurrent = (response, round) => {
+				if (++seen !== 2) return;
+				change(response, round);
+				applied = true;
+			};
+			await assert.rejects(render, /PREVIEW_INITIAL_NETWORK_INVALID/, label);
+			assert.equal(seen, 2, label);
+			assert(applied, label);
+			late = undefined;
+			t.mock.timers.setTime(atProbe);
+			assert.equal(counters.originals - before.originals, 1, label);
+			assert.equal(counters.answer, before.answer, label);
+			assert.equal(counters.samples, before.samples, label);
+			assert.equal(counters.deletes, before.deletes, label);
+			assert(!fs.existsSync(shared), label);
+			assert.deepEqual(fs.readdirSync(dir), [], label);
+			assert.deepEqual(old(), historical, label);
+		}
+	} finally {
+		clock.mock.restore();
+		alterCurrent = undefined;
+	}
+	const rendered = await turn("render", "render", "--run-id", runId);
+	assert.equal(rendered.nodes.length, 4);
+	assert.equal(rendered.files, 20);
+	assert.deepEqual(fs.readdirSync(shared), ["group"]);
+	const plan = JSON.parse(fs.readFileSync(join(dir, "run.json")));
+	assert.equal(plan.reviewId, scope.reviewId);
+	assert.equal(plan.initialNetwork.executorSha, executorSha);
+	assert.notEqual(plan.runId, "test2026");
+	const empty = join(h.root, "other-run");
+	fs.mkdirSync(empty, { mode: 0o700 });
+	await assert.rejects(() =>
+		probe(["render", "--dir", empty, "--run-id", runId], tools),
+	);
+	assert.deepEqual(fs.readdirSync(empty), []);
+	// Challenge the same pre/post sample checks without a cluster, a
+	// second operation, or opening a journal slot for a false result.
+	for (const mode of [
+		"wait",
+		"after",
+		"lost",
+		"expired",
+		"settle-wait",
+		"settle-return",
+	]) {
+		const inputs = initialProbeInputs(
+			process.env,
+			tools.kubectl,
+			tools.readChart,
+			"probe",
+			{ dir, command: "probe", node: 0, step: "allow" },
+		);
+		await inputs.measurement.verifySource();
+		let calls = 0;
+		let waits = 0;
+		const before = counters.current;
+		await assert.rejects(() =>
+			settleProbeV1({
+				expect: "connected",
+				beforeSample: inputs.window.check,
+				acceptSample: inputs.window.accepted,
+				sample: async () => {
+					calls++;
+					if (mode === "lost") throw Error("lost original");
+					if (mode === "after") fixed.cancellations.push("withdrawn");
+					if (mode === "expired") t.mock.timers.setTime(boundary);
+					if (mode === "settle-return") t.mock.timers.tick(120_000);
+					return mode === "wait" || mode === "settle-wait"
+						? "timeout"
+						: "connected";
+				},
+				sleep: async (ms) => {
+					assert.equal(ms, 5000);
+					waits++;
+					if (mode === "settle-wait") t.mock.timers.tick(120_000);
+					else fixed.unresolved.push("last page changed");
+				},
+			}),
+		);
+		assert.equal(calls, 1);
+		assert.equal(waits, mode.endsWith("wait") ? 1 : 0);
+		assert.equal(
+			counters.current - before,
+			mode === "wait" ? 3 : mode === "after" || mode === "settle-wait" ? 2 : 1,
+		);
+		t.mock.timers.setTime(atProbe);
+		fixed.cancellations.length = 0;
+		fixed.unresolved.length = 0;
+		assert(!fs.existsSync(join(dir, "steps", "1.start")));
+	}
+	const first = () => launch("probe", "--node", "0", "--step", "allow");
+	for (const [label, change] of [
+		[
+			"exit",
+			(v) => {
+				v.exitCode = 1;
+			},
+		],
+		[
+			"signal",
+			(v) => {
+				v.signal = "SIGTERM";
+			},
+		],
+		[
+			"historical head",
+			(v) => {
+				v.executorSha = scope.measurement.executorSha;
+			},
+		],
+		[
+			"different comparison on original answer",
+			(v) => {
+				v.reviewId = switched.reviewId;
+			},
+		],
+		[
+			"historical run",
+			(v) => {
+				v.runId = "test2026";
+			},
+		],
+		[
+			"reservation",
+			(v) => {
+				v.reservedAt++;
+			},
+		],
+		[
+			"output",
+			(v) => {
+				v.result.files--;
+			},
+		],
+		[
+			"lost",
+			(v) => {
+				delete v.result;
+			},
+		],
+	]) {
+		const before = { ...counters };
+		let original;
+		alterAnswer = (response) => {
+			change(response);
+			original = response;
+		};
+		await assert.rejects(first, /PREVIEW_INITIAL_NETWORK_INVALID/, label);
+		assert.equal(counters.answer - before.answer, 1, label);
+		assert.equal(original.step, "render", label);
+		assert.notDeepEqual(original, prior.get("render"), label);
+		assert.equal(counters.samples, before.samples, label);
+		assert.equal(counters.deletes, before.deletes, label);
+		assert(!fs.existsSync(join(dir, "steps", "1.start")), label);
+	}
+	alterAnswer = undefined;
+	assert.equal(counters.samples, 0);
+	assert(!fs.existsSync(join(dir, "steps", "1.start")));
+	for (const { index, names } of plan.nodes) {
+		const apply = (file) =>
+			world.apply(
+				parse(
+					fs.readFileSync(
+						join(dir, "manifests/n" + index, file + ".yaml"),
+						"utf8",
+					),
+				),
+			);
+		const sample = (step) => {
+			t.mock.timers.tick(1000);
+			return turn(
+				"probe-" + index + "-" + step,
+				"probe",
+				"--node",
+				String(index),
+				"--step",
+				step,
+			);
+		};
+		const retire = (step) =>
+			turn(
+				"retire-" + step + "-" + index,
+				"retire-policy",
+				"--node",
+				String(index),
+				"--step",
+				step,
+			);
+		for (const file of [
+			"target.deployment",
+			"source-worker.pod",
+			"source-other.pod",
+			"policy-original",
+		])
+			apply(file);
+		initialStatus(world, names, h.next.namespace);
+		await sample("allow");
+		await sample("nonWorker");
+		const a = await retire("deny");
+		apply("policy-deny");
+		await sample("deny");
+		const b = await retire("recovery");
+		apply("policy-original");
+		await sample("recovery");
+		const measured = JSON.parse(
+			fs.readFileSync(join(dir, "results/n" + index + ".json")),
+		);
+		if (index === 0)
+			assert.deepEqual(
+				measured.steps.nonWorker.samples.map((item) => item.outcome),
+				["timeout", "timeout", "error", "timeout", "timeout", "timeout"],
+			);
+		assert.equal(
+			new Set([a.uid, b.uid, measured.steps.recovery.policyUid]).size,
+			3,
+		);
+		assert(a.resourceVersion && b.resourceVersion);
+	}
+	assert.equal(counters.samples, 35);
+	const assembly = await turn("assemble", "assemble", "--valid-hours", "24");
+	assert.equal(assembly.gate, "passed");
+	assert.equal(counters.deletes, 8);
+	const raw = fs.readFileSync(join(dir, "evidence.json"));
+	assert.equal(Date.parse(JSON.parse(raw).observedAt), f.now - 120_000);
+	assert.equal(assembly.evidenceSha256, packageSha256(raw));
+	assert.deepEqual(
+		raw,
+		Buffer.from(JSON.stringify(JSON.parse(raw), null, 2) + "\n"),
+	);
+	const output = join(h.inbox, "forbidden.json");
+	await assert.rejects(() =>
+		launch(
+			"seal",
+			"--out",
+			output,
+			"--evidence-sha256",
+			assembly.evidenceSha256,
+		),
+	);
+	assert(!fs.existsSync(output));
+	// Cleanup is governed by its own authority and runs outside the new
+	// work admission path. A subsequent empty observation cannot replace it.
+	fixed.unresolved.push("new action prohibited");
+	const cleaned = await turn("cleanup", "cleanup");
+	fixed.unresolved.pop();
+	assert.equal(cleaned.deleted.length, 16);
+	assert.equal(new Set(cleaned.deleted.map((record) => record.uid)).size, 16);
+	assert(
+		cleaned.deleted.every((r) => r.resourceVersion && r.status === "absent"),
+	);
+	assert.equal(world.objects.size, 0);
+	assert.equal(counters.deletes, 24);
+	assert(!fs.existsSync(release));
+	const beforeCleanupAnswer = counters.answer;
+	alterAnswer = (v) => {
+		if (v.step === "cleanup") v.result.deleted.pop();
+	};
+	await assert.rejects(
+		() => launch("handoff"),
+		/PREVIEW_INITIAL_NETWORK_INVALID/,
+	);
+	assert.equal(counters.answer - beforeCleanupAnswer, 27);
+	assert(!fs.existsSync(release));
+	alterAnswer = undefined;
+	await assert.rejects(() => launch("handoff", "--out", output));
+	assert(!fs.existsSync(join(dir, "steps", "26.start")));
+	assert.deepEqual(await turn("handoff", "handoff"), {
+		status: "handed-off",
+		runId,
+	});
+	assert(!fs.existsSync(release));
+	const handed = await measure("confirm", () => confirmFirstNetworkHandoff());
+	assert.deepEqual(handed, raw);
+	assert.deepEqual(fs.readdirSync(shared).sort(), ["complete", "group"]);
+	assert.equal(prior.size, 28);
+	assert.equal(rows.length, 29);
+	assert.equal(
+		rows.reduce((n, row) => n + row[1] + row[2], 0),
+		108,
+	);
+	assert.equal(
+		rows.reduce((n, row) => n + row[4], 0),
+		119 + 2 * counters.samples,
+	);
+	assert.equal(
+		rows.reduce((n, row) => n + row[5], 0),
+		27,
+	);
+	assert.equal(
+		rows.reduce((n, row) => n + row[6], 0),
+		380,
+	);
+	assert.throws(confirmFirstNetworkHandoff);
+	assert.deepEqual(old(), historical);
+	io.verify();
+	t.mock.timers.setTime(f.now);
+	return handed;
+}
+
+// Extend the original, synthetic four-node measurement. The old package,
+// both registration records and the material source remain byte-for-byte.
+async function simulateAttachment(
+	h,
+	batch,
+	io,
+	scope,
+	binding,
+	complete,
+	rawMeasurement,
+) {
+	const { f, local } = batch;
+	const source = structuredClone(io.source);
+	const material = structuredClone(io.material);
+	const { verifyNetworkPolicyEvidenceTime } = await import(
+		"../deploy/ack/networkpolicy-evidence.ts"
+	);
+	const { inspectInstallationEvidence } = await import(
+		"../deploy/ack/preview-initial-evidence.ts"
+	);
+	const historical = JSON.parse(
+		Buffer.from(complete.files[".secrets/p3/evidence.json"], "base64"),
+	);
+	const { reservedAt } = scope.measurement;
+	const elapsed = 4 * 4 * 1000;
+	const observedAt = Date.parse(historical.observedAt);
+	assert.equal(observedAt, reservedAt - minute + elapsed);
+	assert(observedAt < reservedAt);
+	assert.equal(
+		verifyNetworkPolicyEvidenceTime(historical, reservedAt).observedAt,
+		observedAt,
+	);
+	// The old fixture started at the reservation. Its last sample was
+	// 16 seconds too late. Keep that case as an explicit refusal.
+	const future = {
+		...historical,
+		observedAt: new Date(reservedAt + elapsed).toISOString(),
+		expiresAt: new Date(
+			Date.parse(historical.expiresAt) + minute,
+		).toISOString(),
+	};
+	assert.throws(() => verifyNetworkPolicyEvidenceTime(future, reservedAt), {
+		code: "EVIDENCE_INVALID",
+	});
+	const value = rawMeasurement
+		? JSON.parse(rawMeasurement)
+		: structuredClone(historical);
+	if (rawMeasurement) {
+		assert.equal(value.namespace.initialNetwork.executorSha, f.executorSha);
+		assert.equal(Date.parse(value.observedAt), f.now - 120000);
+	} else {
+		value.namespace.initialNetwork.executorSha = f.executorSha;
+		value.observedAt = new Date(f.now - 120000).toISOString();
+		value.expiresAt = new Date(f.now - 120000 + 86400000).toISOString();
+	}
+	const { uid, resourceVersion: rv0 } = source.metadata;
+	const rv1 = String(Number(rv0) + 1);
+	const options = {
+		uid,
+		rv0,
+		rv1,
+		configuration: binding,
+		bytes: rawMeasurement ?? Buffer.from(JSON.stringify(value, null, 2) + "\n"),
+	};
+	const sealed = sealedTestInput(f, scope, options);
+	const before = { ...sealed.input, source: { uid, resourceVersion: rv0 } };
+	assert.deepEqual(
+		isolatedScope.firstNetworkBeforeUpdate(scope, before),
+		options.bytes,
+	);
+	const inspected = inspectInstallationEvidence(complete, scope, before);
+	assert.equal(inspected.observedAt, value.observedAt);
+	assert.equal(inspected.namespace.initialNetwork.executorSha, f.executorSha);
+	const held = h.state.retained;
+	const original = {
+		pullRevision: held.pullRevision,
+		inboxFile: held.inboxFile,
+		delivery: fs.readFileSync(held.inboxFile),
+	};
+	const read = (step) =>
+		JSON.parse(fs.readFileSync(join(h.fence, step + ".done")));
+	const history = {
+		seal: read(26),
+		configured: read(27),
+		supply: read(28),
+		materials: read(29),
+	};
+	const error = /PREVIEW_P3_PROTECTED_SOURCE_UNVERIFIED/u;
+	const stage = (records = history) =>
+		firstNetworkSource(
+			JSON.stringify(source),
+			JSON.stringify(material),
+			records,
+			original,
+			scope,
+		);
+	for (const change of [
+		(v) => (v.seal.sealed = "0".repeat(64)),
+		(v) => (v.configured.resourceVersion = rv1),
+		(v) => (v.supply.delivery = "0".repeat(64)),
+		(v) => (v.materials.resourceVersion = rv0),
+	]) {
+		const bad = structuredClone(history);
+		change(bad);
+		await assert.rejects(stage(bad), error);
+	}
+	const envelope = Buffer.from(sealed.input.encoded, "base64");
+	const plan = await stage();
+	const operation = plan(envelope);
+	const answer = JSON.parse(operation.request);
+	assert.deepEqual(answer.metadata, source.metadata);
+	assert.deepEqual(answer.data, {
+		...source.data,
+		[firstNetworkKey]: sealed.input.encoded,
+	});
+	answer.metadata.resourceVersion = rv1;
+	const raw = JSON.stringify(answer);
+	const retained = JSON.stringify(material);
+	assert.throws(() => plan(envelope), error);
+	const current = operation.received(raw, raw, retained);
+	assert.throws(() => operation.received(raw, raw, retained), error);
+	current(raw, retained);
+	assert.throws(() => current(raw.slice(0, -1), retained), error);
+	assert.throws(
+		() =>
+			current(
+				raw,
+				JSON.stringify({
+					...material,
+					metadata: { ...material.metadata, resourceVersion: "991" },
+				}),
+			),
+		error,
+	);
+	const different = JSON.stringify({
+		...answer,
+		metadata: { ...answer.metadata, resourceVersion: "992" },
+	});
+	assert.throws(() => current(different, retained), error);
+	for (const [reply, readback, m] of [
+		["", raw, retained],
+		[raw, raw.slice(0, -1), retained],
+		[raw, different, retained],
+		[raw, raw, ""],
+	]) {
+		const trial = (await stage())(envelope);
+		assert.throws(() => trial.received(reply, readback, m), error);
+		assert.throws(() => trial.received(raw, raw, retained), error); // never retry a lost source answer
+	}
+	fs.writeFileSync(local.sourceFile, raw);
+	const target = JSON.parse(fs.readFileSync(local.secretFile));
+	target.apiVersion = "v1";
+	target.kind = "Secret";
+	target.data.kept = Buffer.from("preserved").toString("base64");
+	fs.writeFileSync(local.secretFile, JSON.stringify(target));
+	f.networkWrite = {
+		count: 0,
+		reads: [],
+		target,
+		value,
+		seal: sealed.input.encoded,
+		rv0,
+		rv1,
+		uid,
+	};
+	return networkReceipt(f, scope, undefined, false, sealed).baseline;
+}
+
+function simulateProtectedWrite(f, local, args, options) {
+	const state = f.networkWrite;
+	assert.equal(options.maxBuffer, 12 * 1024 * 1024);
+	assert.equal(args.at(-1), "json");
+	const request = JSON.parse(
+		fs.readFileSync(args[args.indexOf("--patch-file") + 1]),
+	);
+	const target = JSON.parse(fs.readFileSync(local.secretFile));
+	const { uid, resourceVersion } = target.metadata;
+	assert.deepEqual(request.metadata, { uid, resourceVersion });
+	assert.deepEqual(Object.keys(request.data).sort(), [
+		"binding.json",
+		"inputs.gz",
+		firstNetworkKey,
+	]);
+	assert.equal(request.data[firstNetworkKey], state.seal);
+	const binding = JSON.parse(
+		Buffer.from(request.data["binding.json"], "base64"),
+	);
+	assert.deepEqual(binding.sourceIdentity, {
+		uid: state.uid,
+		resourceVersion: state.rv1,
+	});
+	assert.equal(binding.networkEvidenceId, 990);
+	assert.equal(
+		binding.firstReceipt.split("\n")[0],
+		"P3-First-Submit-Receipt-v2",
+	);
+	assert.equal(++state.count, 1);
+	Object.assign(target.data, request.data);
+	target.metadata.resourceVersion = String(Number(resourceVersion) + 1);
+	const reply = JSON.stringify(target);
+	fs.writeFileSync(local.secretFile, reply);
+	if (state.lose) throw Error("lost");
+	return Buffer.from(reply);
+}
+
+// The transport for the real enforcement CLI can answer only the synthetic
+// cluster's named reads. No kubeconfig, live CLI or network is used.
+function syntheticGateReads() {
+	const original = child.execFileSync;
+	const { now, objects, nodes, namespace } = JSON.parse(
+		fs.readFileSync(process.env.P3_OBSERVATIONS),
+	);
+	Date.now = () => now;
+	child.execFileSync = (bin, args, options) => {
+		if (
+			bin === process.execPath &&
+			["--permission", "--check"].includes(args[0])
+		)
+			return original(bin, args, options);
+		if (bin === "helm") {
+			assert.equal(args[0], "template");
+			assert.equal(args[2], process.env.P3_SYNTHETIC_CHART);
+			return original(bin, args, options);
+		}
+		assert.equal(bin, "kubectl");
+		assert.deepEqual(args.slice(0, 4), [
+			"--request-timeout=20s",
+			"--namespace",
+			namespace,
+			"get",
+		]);
+		const [, , , , kind, name] = args;
+		if (kind === "nodes") return JSON.stringify({ items: nodes });
+		if (
+			[
+				"statefulsets,deployments,jobs",
+				"pods,deployments,replicasets",
+				"pods,statefulsets",
+			].includes(kind)
+		)
+			return '{"items":[]}';
+		const obj = objects[kind + "/" + name];
+		if (obj) return JSON.stringify(obj);
+		assert(args.includes("--ignore-not-found"), kind);
+		return "";
+	};
+	syncBuiltinESMExports();
+}
+
+async function renewedHelmGates(t, batch, complete, laneRoot, received) {
+	const { applyPreviewHelm } = await import(
+		"../deploy/ack/preview-helm-write.ts"
+	);
+	const { renderPreviewChart } = await import("../deploy/ack/preview-chart.ts");
+	const { runPreviewNetworkPolicy } = await import(
+		"../deploy/ack/preview-networkpolicy.ts"
+	);
+	const { networkPolicyEnvironment, writeRelease } = await import(
+		"../deploy/ack/preview-deploy.ts"
+	);
+	const { candidateReleaseManifests } = await import(
+		"./support/preview-candidate-archive.mjs"
+	);
+	const { f, local, x } = batch;
+	const work = fs.mkdtempSync(join(local.dir, "render-"));
+	const world = cluster();
+	world.nodes.push(
+		virtualNode("virtual-kubelet-cn-hangzhou-k", 3),
+		virtualNode("virtual-kubelet-cn-hangzhou-l", 4),
+	);
+	const { objects, kubectl, meta } = liveCluster(
+		complete,
+		world,
+		"51381248649/1",
+	);
+	meta.labels["agent-infra.agora.io/preview-status"] = "ready";
+	meta.finalizers = [];
+	const { namespace, namespaceUid } = complete;
+	const window = received.initialWindow;
+	const env = {
+		...batch.env,
+		...networkPolicyEnvironment(laneRoot, "p3", window),
+		GITHUB_WORKSPACE: f.graph.source,
+		AGENT_INFRA_RELEASE_FILE: join(work, "release.json"),
+		AGENT_INFRA_CHART_DIR: join(process.cwd(), "deploy/ack/chart"),
+		AGENT_INFRA_KUBECONFIG: join(work, "fixture"),
+	};
+	const source = JSON.parse(fs.readFileSync(x.output)).source;
+	assert.equal(source.sha, f.record.sourceSha);
+	const images = JSON.parse(
+		Buffer.from(complete.files["environments/p3/lane.json"], "base64"),
+	).images;
+	const manifests = candidateReleaseManifests(source.sha, {
+		codex: undefined,
+		claude: undefined,
+		opencode: undefined,
+		pi: undefined,
+	});
+	writeRelease(
+		env.AGENT_INFRA_RELEASE_FILE,
+		Buffer.from(JSON.stringify({ source, manifests })).toString("base64"),
+		x.inputs.branch,
+		source.sha,
+		images,
+		"p3",
+	);
+	fs.writeFileSync(env.AGENT_INFRA_KUBECONFIG, "{}", {
+		mode: 0o600,
+		flag: "wx",
+	});
+	const evidence = join(laneRoot, ".secrets/p3/p3-first-network-v1.json");
+	const raw = fs.readFileSync(evidence);
+	assert.deepEqual(JSON.parse(raw), f.networkWrite.value);
+	const observations = join(work, "observations.json");
+	objects["namespace/kube-system"] = {
+		metadata: { name: "kube-system", uid: f.clusterUid },
+	};
+	fs.writeFileSync(
+		observations,
+		JSON.stringify({ objects, nodes: world.nodes, namespace, now: Date.now() }),
+	);
+	const init = [
+		'import assert from "node:assert/strict";import child from "node:child_process";',
+		'import fs from "node:fs";import {syncBuiltinESMExports} from "node:module";',
+		"(" + syntheticGateReads.toString() + ")()",
+	].join("\n");
+	const checks = [];
+	const renders = [];
+	const passed = [];
+	const stop = new Error("both gates checked before mutation");
+	f.gate = (execute, [script, ...flags], options) => {
+		const actual = join(
+			process.cwd(),
+			"deploy/ack/networkpolicy-enforcement.mjs",
+		);
+		assert.deepEqual(fs.readFileSync(script), fs.readFileSync(actual));
+		assert.equal(options.env.ACK_NETWORKPOLICY_EVIDENCE_FILE, evidence);
+		assert.deepEqual(fs.readFileSync(evidence), raw);
+		assert.equal(options.env.ACK_RENDERED_MANIFEST_FILE, renders.at(-1).path);
+		assert.deepEqual(flags, checks.length % 2 === 0 ? ["--acs-rollout"] : []);
+		try {
+			const out = execute(
+				process.execPath,
+				[
+					"--import",
+					"data:text/javascript," + encodeURIComponent(init),
+					actual,
+					...flags,
+				],
+				{
+					...options,
+					env: {
+						...options.env,
+						P3_OBSERVATIONS: observations,
+						P3_SYNTHETIC_CHART: env.AGENT_INFRA_CHART_DIR,
+						PATH: process.env.PATH,
+						TMPDIR: work,
+					},
+				},
+			);
+			const result = JSON.parse(out.trim().split("\n").at(-1));
+			if (!flags.length) assert.deepEqual(result.requiredComputes, ["eci"]);
+			checks.push(result.status);
+			return out;
+		} catch (error) {
+			t.diagnostic(
+				"network gate " +
+					checks.length +
+					" " +
+					(error.stderr ?? error.message).toString().slice(0, 280),
+			);
+			throw error;
+		}
+	};
+	const input = {
+		env,
+		work,
+		namespaceUid,
+		log: join(work, "gates.log"),
+		slot: { id: "p3", laneRoot, kubeconfig: env.AGENT_INFRA_KUBECONFIG },
+		approved: { ingressClassName: "fixture-nginx", skillHubEnabled: false },
+		initialWindow: window,
+		initialConfigurationSha256: received.configuration,
+		kube(args) {
+			if (args[0] === "version")
+				return '{"serverVersion":{"gitVersion":"v1.36.0"}}';
+			if (args[0] === "get") {
+				if (args[1] === "secret" && args.includes("--ignore-not-found"))
+					return "";
+				if (args[1] === "ingress") return '{"items":[]}';
+				if (args[1] === "validatingadmissionpolicy") return "";
+				if (args[1] === "namespace")
+					return args[2] === "kube-system" ? f.clusterUid : kubectl(args);
+			}
+			assert.deepEqual(args.slice(0, 2), ["--namespace", namespace]);
+			return kubectl(args.slice(2));
+		},
+		helm(args) {
+			if (args[0] === "list") return "";
+			assert(["lint", "template"].includes(args[0]));
+			return child.execFileSync("helm", args, {
+				encoding: "utf8",
+				stdio: "pipe",
+			});
+		},
+		useMaterialWindow(current) {
+			assert.equal(current.reviewId, window.reviewId);
+			assert.equal(current.deadline, window.deadline);
+			passed.push(renders.at(-1).pending);
+			t.diagnostic(
+				(passed.at(-1) ? "pending" : "final") +
+					" initial and generic Helm gates passed",
+			);
+			if (passed.length === 2) throw stop;
+		},
+	};
+	await assert.rejects(
+		applyPreviewHelm(input, {
+			verifyPreviewPlatformAccess: () => true,
+			previewClusterInventory: () => ({ objects: [] }),
+			previewSingleAgentRelease: () => undefined,
+			bootstrapPreviewRegistryPull: () => {},
+			verifyRenderedPreviewRegistry: () => {},
+			verifyPreviewPullImages: () => {},
+			async renderPreviewChart(args) {
+				const candidate = await renderPreviewChart(args);
+				assert.equal(
+					candidate.manifest,
+					fs.readFileSync(candidate.manifestPath, "utf8"),
+				);
+				renders.push({
+					pending: args.options.pending,
+					path: candidate.manifestPath,
+				});
+				return candidate;
+			},
+			runPreviewNetworkPolicy(args) {
+				assert.equal(args.externalAgentAdmission, true);
+				runPreviewNetworkPolicy(args);
+			},
+			measurePreviewTemplatePreflight(args) {
+				assert.equal(args.initialRelay.reviewId, window.reviewId);
+				fs.writeFileSync(
+					join(
+						laneRoot,
+						".secrets/p3/config/worker/execution-capacity-profiles.json",
+					),
+					"{}",
+					{ mode: 0o600 },
+				);
+			},
+		}),
+		(e) => {
+			if (e !== stop) throw e;
+			return true;
+		},
+	);
+	assert.deepEqual(passed, [true, false]);
+	assert.deepEqual(checks, ["skipped", "passed", "skipped", "passed"]);
+	assert.deepEqual(fs.readFileSync(evidence), raw);
+	assert.notEqual(renders[0].path, renders[1].path);
+	const policy = await import("../deploy/ack/networkpolicy-enforcement.mjs");
+	for (const { path, pending } of renders) {
+		const renderedManifest = fs.readFileSync(path, "utf8");
+		const platformSessionAdmission = policy.readPlatformSessionAdmissionV1(
+			renderedManifest,
+			namespace,
+			kubectl,
+		);
+		const agent = policy.readPlatformAgentAdmissionV1(
+			renderedManifest,
+			namespace,
+			kubectl,
+			"p3",
+		);
+		const rendered = policy.renderedWorkloadPlacementV1(
+			renderedManifest,
+			namespace,
+			platformSessionAdmission,
+		);
+		const observed = policy.collectNetworkPolicyObservedV1(
+			namespace,
+			kubectl,
+			rendered,
+		);
+		const derived = await policy.deriveNetworkPolicyDeploymentConfigV1({
+			renderedManifest,
+			namespace,
+			platformSessionAdmission,
+		});
+		const actual = {
+			renderedManifest,
+			platformSessionAdmission,
+			platformAgentAdmissionSha256: agent.installationSha256,
+			evidence: JSON.parse(raw),
+			observed,
+			deploymentConfig: derived.config,
+			workerConfigurationSha256: derived.workerConfigurationSha256,
+		};
+		const verify = (input) => policy.validateNetworkPolicyEnforcementV1(input);
+		assert.equal(verify(actual).status, "passed");
+		assert.equal(actual.evidence.nodes.length, 4);
+		const probes = actual.evidence.probes;
+		assert.equal(probes.length, 4);
+		assert.equal(new Set(probes.map((p) => p.destination.nodeName)).size, 4);
+		for (const [drift, code] of [
+			[
+				(v) => (v.platformAgentAdmissionSha256 = "0".repeat(64)),
+				"AGENT_ADMISSION_UNPROVEN",
+			],
+			[
+				(v) => (v.observed.namespace.uid = f.clusterUid),
+				"EVIDENCE_SCOPE_MISMATCH",
+			],
+			[
+				(v) =>
+					(v.observed.nodes.find(
+						(n) => n.metadata.name === v.evidence.nodes[3].name,
+					).metadata.uid = namespaceUid),
+				"CANDIDATE_NODE_DRIFT",
+			],
+			[
+				(v) =>
+					(v.evidence.probes[0].policy.instantiatedSha256 = "0".repeat(64)),
+				"PROBE_POLICY_MISMATCH",
+			],
+			// A destination alone contradicts its retained runtime. To exercise
+			// coverage, move both names together and preserve every distinct UID.
+			[
+				(v) =>
+					(v.evidence.probes[0].destination.nodeName = "other-virtual-node"),
+				"EVIDENCE_INVALID",
+			],
+			[
+				(v) => {
+					const [probe, other] = v.evidence.probes;
+					probe.destination.nodeName = probe.runtime.target.nodeName =
+						other.destination.nodeName;
+				},
+				"CANDIDATE_NODE_UNPROBED",
+			],
+			[
+				(v) =>
+					(v.observed.nodes.find(
+						(n) => n.metadata.name === v.evidence.nodes[0].name,
+					).spec.taints = []),
+				"CANDIDATE_NODE_UNPROVEN",
+			],
+			[
+				(v) =>
+					(v.evidence.probes[0].policy.podLabels.target[
+						"agent-infra.agora.io/agent"
+					] = "forbidden"),
+				"PROBE_LABELS_FORBIDDEN",
+			],
+		]) {
+			const bad = structuredClone(actual);
+			drift(bad);
+			assert.throws(() => verify(bad), { code });
+		}
+		// A Service selects the real Worker plus an otherwise allowed probe.
+		// Keep the Worker and probe labels identical in the control.
+		const worker = rendered.documents.find(
+			(doc) =>
+				doc.kind === "Deployment" && doc.metadata.name === "agent-infra-worker",
+		);
+		worker.spec.template.metadata.labels["np/service"] = "worker";
+		const shared = structuredClone(actual);
+		shared.evidence.probes[0].policy.podLabels.target["np/service"] = "worker";
+		shared.renderedManifest = rendered.documents
+			.map((doc) => JSON.stringify(doc))
+			.join("\n---\n");
+		assert.equal(verify(shared).status, "passed");
+		shared.renderedManifest +=
+			"\n---\n" +
+			JSON.stringify({
+				apiVersion: "v1",
+				kind: "Service",
+				metadata: { name: "fixture-overlap", namespace },
+				spec: { selector: { "np/service": "worker" }, ports: [{ port: 80 }] },
+			});
+		assert.throws(() => verify(shared), { code: "PROBE_LABELS_FORBIDDEN" });
+		t.diagnostic(
+			(pending ? "pending" : "final") +
+				" candidate drift, complete node coverage and overlapping Service checks passed",
+		);
+	}
+}
+
+function independentReceiptReads(
+	batch,
+	lane,
+	configuration,
+	receiptIdentity,
+	renewed,
+) {
+	const { x, env, f, local } = batch;
+	const evidence = renewed ? "p3-first-network-v1.json" : "evidence.json";
+	const native = Object.fromEntries(
+		[
+			"GITHUB_RUN_ID",
+			"GITHUB_RUN_ATTEMPT",
+			"GITHUB_ACTOR_ID",
+			"GITHUB_EVENT_NAME",
+			"GITHUB_REPOSITORY",
+			"GITHUB_REF",
+			"GITHUB_REF_PROTECTED",
+			"GITHUB_SHA",
+			"GITHUB_WORKFLOW_REF",
+			"GITHUB_EVENT_PATH",
+			"PREVIEW_PRIVATE_SHA",
+			"PREVIEW_CONFIGURATION_VERSION",
+		].map((name) => [name, env[name]]),
+	);
+	const options = {
+		execution: x.env.GITHUB_SHA,
+		namespaceUid: f.namespaceUid,
+		installationId: f.installationId,
+		clusterUid: f.clusterUid,
+		materialVersion: f.record.materialVersion,
+		configurationVersion: f.record.configurationVersion,
+	};
+	for (const action of ["pending", "model", "final"]) {
+		const work = fs.mkdtempSync(join(local.dir, "review-"));
+		const payload = {
+			pin: receiptPublicPin(),
+			network: networkTestPin(),
+			options,
+			configuration,
+			root: lane,
+			work,
+			action,
+			reject: true,
+			env: {
+				...native,
+				AGENT_INFRA_P3_RECEIPT_IDENTITY: receiptIdentity,
+				AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: join(
+					lane,
+					".secrets/p3",
+					evidence,
+				),
+			},
+		};
+		const result = child.spawnSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				'import fs from "node:fs";import {receiptChild} from "./tests/support/p3-reviewed-scope.mjs"; console.log(await receiptChild(JSON.parse(fs.readFileSync(0,"utf8"))));',
+			],
+			{
+				input: JSON.stringify(payload),
+				env: {
+					PATH: process.env.PATH,
+					GIT_ALLOW_PROTOCOL: "",
+					TMPDIR: local.dir,
+				},
+				encoding: "utf8",
+				timeout: 30000,
+			},
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(result.stdout, action + "\n");
+	}
 }
 
 function publisherBatch(t, lost, scope = reviewedP3Fixture) {
@@ -1016,7 +2416,13 @@ function publisherBatch(t, lost, scope = reviewedP3Fixture) {
 	function selectReview(review) {
 		commands.clear();
 		Object.assign(f, review);
-		checkout = probeCheckout(t, f, "complete", execute);
+		if (f.submission) {
+			const graph = historyFixture(fs.realpathSync(local.dir), f, {
+				standalone: true,
+			});
+			checkout = graph.run;
+			if (f.withGate) f.graph = graph;
+		} else checkout = probeCheckout(t, f, "complete", execute);
 	}
 	return { x, f, local, env, previous, selectReview };
 }
@@ -1930,6 +3336,4425 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 });
 
 const prepareRoom = 5 * 30_000 + 1;
+
+test("first delivery retains the measured grant and reserves only eight strict successors", () => {
+	const f = firstSubmissionFixture();
+	const { reservedAt, measuredMerge, blob } = f.submission;
+	const read = (action, time) =>
+		readReviewedP3Scope(f.get, f.executorSha, action, time);
+	const reserved = readReviewedP3Scope(
+		f.get,
+		measuredMerge,
+		"reserve",
+		reservedAt,
+	);
+	const grant = read("deploy", f.now);
+	assert.equal(grant.measurement.executorSha, measuredMerge);
+	assert.equal(grant.measurement.reviewId, reserved.reviewId);
+	assert.equal(grant.measurement.blob, reserved.blob);
+	assert.equal(grant.measurement.reservedAt, reservedAt);
+	assert.equal(grant.blob, blob);
+	assert.equal(grant.merge, f.submission.predecessor);
+	assert.equal(grant.executorSha, f.executorSha);
+	assert.equal(grant.submissionPr, f.submission.number);
+	assert.equal(grant.measurement.mergedAt, f.mergedAt);
+	assert(isolatedScope.isFirstSuccessor(grant));
+	assert(!isolatedScope.isFirstSuccessor({ ...grant }));
+	assert.notEqual(grant.reviewId, reserved.reviewId);
+	assert.equal(grant.start, f.mergedAt);
+	assert.equal(grant.applyDeadline, at(43, 55));
+	assert.equal(JSON.parse(f.bytes).workMs.prepare, 600 * minute);
+	assert.equal(
+		grant.expiresAt - grant.deadline - grant.closeoutMs,
+		435 * minute,
+	);
+	assert.equal(grant.closeoutMs, 3600000);
+	assert.throws(() => read("deploy", f.mergedAt - 1), invalid);
+	for (const stage of [
+		"acquire",
+		"probe",
+		"retire-deny",
+		"retire-recovery",
+		"seal",
+		"configuration",
+		"materials",
+		"reserve",
+	])
+		assert.throws(() => read(stage, f.now), invalid);
+	for (const [stage, stop] of [
+		["deploy", at(36, 55)],
+		["precheck", at(37, 0)],
+		["prepare", at(37, 10)],
+		["publish", at(39, 40)],
+		["apply", at(42, 10)],
+		["pending", at(42, 20)],
+		["model", at(42, 35)],
+		["final", at(43, 55)],
+	]) {
+		assert.equal(read(stage, stop - 1).reviewId, grant.reviewId);
+		assert.throws(() => read(stage, stop), invalid, stage);
+	}
+});
+
+// A synthetic intersection only. A later issuer or an earlier real
+// stop must not acquire time from the 24-hour upper bound.
+test("first delivery uses eight intact steps for a later intersection, without spending a probe or a prepared candidate twice", async () => {
+	const current = await isolatedSubmission((grant) => {
+		grant.issuedAt = at(28, 0);
+		grant.validFrom = at(28, 1);
+		grant.stopNewAt = at(48, 58);
+		grant.expiresAt = at(51, 58);
+	});
+	const f = firstSubmissionFixture({ now: at(30, 0), mergedAt: at(29, 10) });
+	const read = (stage, time) =>
+		current.readReviewedP3Scope(f.get, f.executorSha, stage, time);
+	const granted = read("deploy", f.now);
+	assert.equal(granted.applyDeadline, at(48, 58));
+	assert.equal(
+		granted.expiresAt - granted.deadline - granted.closeoutMs,
+		435 * minute,
+	);
+	for (const [stage, stop] of [
+		["deploy", at(41, 58)],
+		["precheck", at(42, 3)],
+		["prepare", at(42, 13)],
+		["publish", at(44, 43)],
+		["apply", at(47, 13)],
+		["pending", at(47, 23)],
+		["model", at(47, 38)],
+		["final", at(48, 58)],
+	]) {
+		assert.equal(read(stage, stop - 1).reviewId, granted.reviewId);
+		assert.throws(() => read(stage, stop), invalid);
+	}
+	assert.throws(() => read("deploy", at(28, 1)), invalid);
+});
+
+test("first delivery keeps the UTC stop and closeout after crediting only the current Prepare once", async () => {
+	const current = await isolatedSubmission((grant) => {
+		grant.issuedAt = at(30, 56);
+		grant.validFrom = grant.issuedAt;
+		grant.stopNewAt = at(49, 3);
+		grant.expiresAt = at(52, 3);
+	});
+	const f = firstSubmissionFixture({ now: at(39, 0), mergedAt: at(38, 55) });
+	const read = (stage, time) =>
+		current.readReviewedP3Scope(f.get, f.executorSha, stage, time);
+	const scope = read("deploy", f.now);
+	assert.equal(scope.applyDeadline, at(49, 3));
+	assert.equal(scope.closeoutMs, 60 * minute);
+	assert.equal(JSON.parse(f.bytes).workMs.prepare, 600 * minute);
+	assert.equal(scope.applyDeadline - (420 + 80) * minute, at(40, 43));
+	for (const [stage, stop, reserved] of [
+		["deploy", at(42, 3), 420],
+		["precheck", at(42, 8), 415],
+		["prepare", at(42, 18), 405],
+		["publish", at(44, 48), 255],
+		["apply", at(47, 18), 105],
+		["pending", at(47, 28), 95],
+		["model", at(47, 43), 80],
+		["final", at(49, 3), 0],
+	]) {
+		assert.equal(stop + reserved * minute, scope.applyDeadline);
+		assert.equal(read(stage, stop - 1).reviewId, scope.reviewId);
+		assert.throws(() => read(stage, stop), invalid);
+	}
+});
+
+// The signer and the merge are synthetic. Keep the dated successor
+// window separate from the first submission's earlier UTC intersection.
+const successorWindow = {
+	issuedAt: 1798562427208,
+	validFrom: 1798562427208,
+	stopNewAt: 1798620300000,
+	expiresAt: 1798631100000,
+};
+const successorClock = (overrides) =>
+	isolatedSubmission((grant) =>
+		Object.assign(grant, successorWindow, overrides),
+	);
+
+test("first delivery successor UTC window closes every stage and cannot reopen the retired clock", async () => {
+	const active = await successorClock();
+	const f = firstSubmissionFixture({ mergedAt: at(42, 10), now: at(43, 0) });
+	const get = (action, now) =>
+		active.readReviewedP3Scope(f.get, f.executorSha, action, now);
+	const start = get("deploy", f.now);
+	const original = JSON.parse(f.bytes).workMs;
+	assert.equal(start.measurement.previousStop, at(41, 10));
+	assert.equal(
+		start.measurement.previousStop - successorWindow.validFrom,
+		1772792,
+	);
+	assert.equal(start.measurement.mergedAt, f.mergedAt);
+	assert.equal(start.start, f.mergedAt);
+	assert.equal(start.applyDeadline, at(56, 45));
+	assert.equal(start.expiresAt, at(59, 45));
+	assert.equal(start.closeoutMs, 60 * minute);
+	assert.equal(original.prepare - (120 + 30) * minute, 450 * minute);
+	for (const [stage, stop, lead] of [
+		["deploy", at(49, 45), 420],
+		["precheck", at(49, 50), 415],
+		["prepare", at(50, 0), 405],
+		["publish", at(52, 30), 255],
+		["apply", at(55, 0), 105],
+		["pending", at(55, 10), 95],
+		["model", at(55, 25), 80],
+		["final", at(56, 45), 0],
+	]) {
+		assert.equal(stop + lead * minute, start.applyDeadline);
+		const allowed = get(stage, stop - 1);
+		assert.equal(allowed.reviewId, start.reviewId);
+		assert.equal(
+			allowed.deadline,
+			start.expiresAt - start.closeoutMs - original.final - lead * minute,
+		);
+		assert.throws(() => get(stage, stop), invalid);
+		assert.throws(() => get(stage, stop + 1), invalid);
+	}
+	for (const delta of [-1, 0, 1]) {
+		const edge = start.measurement.previousStop + delta;
+		const shifted = await successorClock({ issuedAt: edge, validFrom: edge });
+		const check = () =>
+			shifted.readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
+		if (delta < 0) assert.equal(check().start, f.mergedAt);
+		else assert.throws(check, invalid);
+	}
+	const late = await successorClock({
+		validFrom: start.measurement.previousStop,
+	});
+	assert.throws(
+		() => late.readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now),
+		invalid,
+	);
+});
+
+// Only the two historical windows are dated facts. The conditional issue
+// time, later merge and coverage are synthetic and confer no authority.
+const conditionalWindow = {
+	issuedAt: at(48, 0),
+	validFrom: at(48, 0),
+	stopNewAt: at(61, 30),
+	expiresAt: at(64, 30),
+};
+const conditionalClock = (overrides, prior, alter) =>
+	isolatedSubmission(
+		(grant) => Object.assign(grant, conditionalWindow, overrides),
+		alter,
+		undefined,
+		undefined,
+		(first, stopped, times) => {
+			Object.assign(first, {
+				issuedAt: 1798527400532,
+				validFrom: 1798527400532,
+				stopNewAt: at(49, 3),
+				expiresAt: at(52, 3),
+			});
+			Object.assign(stopped, successorWindow, prior);
+			times.addition = Date.parse("2026-12-29T16:07:07Z");
+			times.execution = Date.parse("2026-12-29T18:27:36Z");
+		},
+	);
+
+test("first delivery conditional UTC admission uses only F's remaining window, including its earlier closeout", async () => {
+	const f = firstSubmissionFixture({ mergedAt: at(49, 0), now: at(49, 1) });
+	const active = await conditionalClock();
+	const get = (action, now) =>
+		active.readReviewedP3Scope(f.get, f.executorSha, action, now);
+	const start = get("deploy", f.now);
+	assert.equal(start.measurement.previousStop, at(41, 10));
+	assert(conditionalWindow.validFrom > start.measurement.previousStop);
+	assert.equal(start.start, f.mergedAt);
+	assert.equal(start.applyDeadline, at(61, 30));
+	assert.equal(start.expiresAt, at(64, 30));
+	assert.equal(start.closeoutMs, 60 * minute);
+	const original = JSON.parse(f.bytes).workMs;
+	assert.equal(original.prepare - (120 + 30) * minute, 450 * minute);
+	assert.equal(
+		start.applyDeadline + original.final + start.closeoutMs,
+		at(62, 45),
+	);
+	for (const [stage, stop, lead] of [
+		["deploy", at(54, 30), 420],
+		["precheck", at(54, 35), 415],
+		["prepare", at(54, 45), 405],
+		["publish", at(57, 15), 255],
+		["apply", at(59, 45), 105],
+		["pending", at(59, 55), 95],
+		["model", at(60, 10), 80],
+		["final", at(61, 30), 0],
+	]) {
+		assert.equal(stop + lead * minute, start.applyDeadline);
+		const allowed = get(stage, stop - 1);
+		assert.equal(allowed.reviewId, start.reviewId);
+		assert.equal(
+			allowed.deadline,
+			start.expiresAt - start.closeoutMs - original.final - lead * minute,
+		);
+		assert.throws(() => get(stage, stop), invalid);
+		assert.throws(() => get(stage, stop + 1), invalid);
+	}
+	// Both orderings are observable with the same genuine signature checks.
+	// Pick a late action so the first-submit budget cannot mask a bad gap.
+	for (const [prior, edge] of [
+		[{}, at(54, 30)],
+		[{ expiresAt: at(57, 29) }, at(54, 29)],
+		[{ stopNewAt: at(54, 28) }, at(54, 28)],
+	]) {
+		for (const delta of [-1, 0, 1]) {
+			const module = await conditionalClock({ validFrom: edge + delta }, prior);
+			const read = (now) =>
+				module.readReviewedP3Scope(f.get, f.executorSha, "pending", now);
+			if (delta < 0) {
+				assert.throws(() => read(edge - 2), invalid);
+				assert.equal(read(edge - 1).start, edge - 1);
+				assert.equal(read(at(57, 0)).applyDeadline, start.applyDeadline);
+			} else assert.throws(() => read(at(57, 0)), invalid);
+		}
+	}
+	for (const delta of [-1, 0, 1]) {
+		const edge = start.measurement.previousStop + delta;
+		const module = await conditionalClock(
+			{},
+			{ issuedAt: edge, validFrom: edge },
+		);
+		const read = () =>
+			module.readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
+		if (delta < 0) assert.equal(read().start, f.mergedAt);
+		else assert.throws(read, invalid);
+	}
+});
+
+test("first delivery successor UTC measurement reserves all four nodes before recovery and respects the earlier assignment", async (t) => {
+	await checkMeasurementClock(
+		t,
+		await successorClock(),
+		at(42, 10),
+		at(48, 25),
+	);
+});
+
+test("first delivery conditional UTC measurement retains all four nodes and subtracts each outstanding handoff", async (t) => {
+	await checkMeasurementClock(
+		t,
+		await conditionalClock(),
+		at(49, 0),
+		at(53, 10),
+	);
+});
+
+async function checkMeasurementClock(t, active, mergedAt, recovery) {
+	const f = firstSubmissionFixture({ mergedAt, now: mergedAt + 50 * minute });
+	const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-clock-")));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const history = historyFixture(dir, f, { standalone: true });
+	const records = new Map();
+	protectedTree(t, f, undefined, undefined, (args, options) => {
+		const key = JSON.stringify(args);
+		if (!records.has(key)) records.set(key, history.run(args, options));
+		return records.get(key);
+	});
+	const caller = {
+		bindingSha256: f.record.bindingSha256,
+		start: f.record.start,
+		expiresAt: null,
+	};
+	const read = (action, time) => {
+		t.mock.timers.setTime(time);
+		const answer = { limit: 5000, left: 4999 };
+		return active.readPublisherP3Scope(
+			{
+				identity: () => answer,
+				get: (key) => ({ ...answer, value: f.get(key) }),
+			},
+			f.executorSha,
+			action,
+			caller,
+			performance.now() + 20_000,
+		);
+	};
+	const sealStop = recovery + 80 * minute;
+	for (const action of ["probe", "retire-deny", "retire-recovery"]) {
+		const { scope } = read(action, recovery - 1);
+		assert.equal(scope.applyDeadline - recovery, (420 + 80) * minute);
+		assert.throws(() => read(action, recovery));
+	}
+	const seal = read("seal", sealStop - 1);
+	assert.equal(
+		seal.scope.deadline - read("probe", recovery - 1).scope.deadline,
+		80 * minute,
+	);
+	assert.throws(() => read("seal", sealStop));
+	// Outstanding handoff/closeout reduces the remaining interval. Never
+	// round the decision up to the next whole second or restart a clock.
+	const earlier = recovery - 121_001;
+	caller.expiresAt = earlier + (500 + 75) * minute;
+	assert.equal(read("probe", earlier - 1).taskDeadline, earlier);
+	assert.throws(() => read("probe", earlier));
+}
+
+test("first delivery successor UTC Prepare enforces the earlier native upload and terminal answers", async (t) => {
+	checkPrepareClock(
+		t,
+		await successorClock(),
+		at(42, 10),
+		at(50, 0),
+		at(51, 50),
+		at(52, 0),
+		at(56, 45),
+	);
+});
+
+test("first delivery conditional UTC Prepare stops at the earlier actual precheck or approved deadline", async (t) => {
+	checkPrepareClock(
+		t,
+		await conditionalClock(),
+		at(49, 0),
+		at(54, 45),
+		at(56, 35),
+		at(56, 45),
+		at(61, 30),
+	);
+});
+
+function checkPrepareClock(
+	t,
+	active,
+	mergedAt,
+	prepareStop,
+	outputStop,
+	successStop,
+	finalStop,
+) {
+	const { env } = p3Release(t);
+	env.GH_TOKEN = "inert";
+	const f = firstSubmissionFixture({
+		execution: env.GITHUB_SHA,
+		mergedAt,
+		now: prepareStop - 1000,
+	});
+	const scope = active.readReviewedP3Scope(
+		f.get,
+		f.executorSha,
+		"prepare",
+		f.now,
+	);
+	const signed = networkReceipt(f, scope, undefined, false, undefined, {
+		receiptUntil: scope.applyDeadline,
+	});
+	const receipt = signed.baseline;
+	const { jobs, jobsPath, item } = signed.candidate;
+	const [prepare, candidate, precheck] = jobs.jobs;
+	env.GITHUB_RUN_ID = String(receipt.record.run);
+	env.GITHUB_ACTOR_ID = String(receipt.record.actorId);
+	protectedTree(t, f);
+	const start = Date.parse(precheck.completed_at);
+	const prepareEnd = start + 120 * minute;
+	const output = prepareEnd - 10 * minute;
+	assert.equal(start, prepareStop - 3000);
+	assert.equal(output, outputStop - 3000);
+	assert.equal(prepareEnd, successStop - 3000);
+	const clock = () =>
+		active.reviewedPrepareClock(
+			f.executorSha,
+			scope.configurationVersion,
+			scope.reviewId,
+			signed.record.expiresAt,
+			env,
+			"resolve",
+		);
+	const get = (key) => receipt.replies.get(key);
+	const remaining = () => 60_000;
+	const resolve = clock();
+	resolve.parent(env, get, remaining);
+	t.mock.timers.setTime(output - 1);
+	resolve.resolveOutput();
+	t.mock.timers.setTime(output);
+	assert.throws(() => resolve.resolveOutput(), invalid);
+	t.mock.timers.setTime(outputStop - 1);
+	const nominal = clock();
+	nominal.resolveOutput();
+	t.mock.timers.setTime(outputStop);
+	assert.throws(() => nominal.resolveOutput(), invalid);
+	const finished = prepareEnd - 1000;
+	item.expires_at = nativeTime(finalStop);
+	receipt.replies.set(jobsPath, jobs);
+	prepare.completed_at = candidate.started_at = nativeTime(finished);
+	Object.assign(candidate, {
+		status: "in_progress",
+		conclusion: null,
+		completed_at: null,
+		steps: [],
+	});
+	const admit = () =>
+		active.firstCandidateWindow(
+			env,
+			(name) => (receipt.replies.has(name) ? get(name) : f.get(name)),
+			remaining,
+			() => {},
+		);
+	t.mock.timers.setTime(finished);
+	assert.equal(admit().deadline, finished + 30 * minute);
+	t.mock.timers.setTime(prepareEnd);
+	prepare.completed_at = candidate.started_at = nativeTime(prepareEnd);
+	assert.throws(admit);
+	t.mock.timers.setTime(successStop);
+	prepare.completed_at = candidate.started_at = nativeTime(successStop);
+	assert.throws(admit);
+	prepare.completed_at = candidate.started_at = nativeTime(finished);
+	t.mock.timers.setTime(finished + 30 * minute);
+	assert.throws(admit);
+}
+
+test("first delivery v4 closes the original entry and enforces the December 30 cutoffs", async () => {
+	const f = firstSubmissionFixture({ mergedAt: at(54, 45), now: at(55, 0) });
+	const read = (module, action, now) =>
+		module.readReviewedP3Scope(f.get, f.executorSha, action, now);
+	const issue = at(54, 30) - 1;
+	const window = {
+		issuedAt: issue,
+		validFrom: issue,
+		stopNewAt: at(64, 15),
+		expiresAt: at(67, 15),
+	};
+	const active = await conditionalClock(window);
+	assert.equal(read(active, "deploy", f.now).action, "deploy");
+	// The checked-in pair can change. Derive each fault from a valid fixture.
+	for (const alter of [
+		(pin) => Object.assign(pin, { body: "", signature: "" }),
+		(pin) => (pin.body = ""),
+		(pin) => (pin.signature = ""),
+		(pin) => {
+			[pin.spki, pin.releaseSpki] = [pin.releaseSpki, pin.spki];
+		},
+	]) {
+		const rejected = await conditionalClock(window, undefined, alter);
+		assert.throws(() => read(rejected, "deploy", f.now), invalid);
+	}
+	for (const [stage, end] of [
+		["deploy", at(57, 15)],
+		["precheck", at(57, 20)],
+		["prepare", at(57, 30)],
+		["publish", at(60, 0)],
+		["apply", at(62, 30)],
+		["pending", at(62, 40)],
+		["model", at(62, 55)],
+		["final", at(64, 15)],
+	]) {
+		assert.equal(read(active, stage, end - 1).action, stage);
+		assert.throws(() => read(active, stage, end), invalid);
+	}
+	for (const fault of [
+		{ issuedAt: issue + 1, validFrom: issue + 1 },
+		{ validFrom: issue + 1 },
+		{ validFrom: issue + 2 },
+		{ stopNewAt: window.stopNewAt + 1 },
+		{ expiresAt: window.expiresAt + 1 },
+	]) {
+		const rejected = await conditionalClock({ ...window, ...fault });
+		assert.throws(() => read(rejected, "deploy", f.now), invalid);
+	}
+});
+
+test("first delivery accepts only the conditionally signed v4 through three historical statements", async () => {
+	const f = firstSubmissionFixture();
+	const read = (module, time = f.now, action = "deploy") =>
+		module.readReviewedP3Scope(f.get, f.executorSha, action, time);
+	for (const change of [
+		(v) => (v.purpose += "-other"),
+		(v) => (v.repository += "-other"),
+		(v) => v.issue++,
+		(v) => (v.issue = "6197"),
+		(v) => (v.issue = 6195),
+		(v) => (v.purpose = "6045-p3-first-submit-remaining-v3"),
+		(v) => (v.predecessorSha = f.submission.stoppedExecution),
+		(v) => (v.issue = 6192),
+		(v) => (v.purpose = "6045-p3-first-submit-remaining-v2"),
+		(v) => (v.predecessorSha = f.submission.predecessor),
+		(v) => (v.predecessorSha = f.submission.previousReview),
+		(v) => (v.executor = f.executorSha),
+		(v) => (v.reviewedHead = f.reviewedHead),
+		(v) => (v.run = v.prepared.run),
+		(v) => (v.pr = f.submission.number),
+		(v) => (v.predecessorSha = f.submission.base),
+		(v) => (v.predecessorSha = v.predecessorSha.slice(0, 8)),
+		(v) => (v.predecessorSha = v.predecessorSha.toUpperCase()),
+		(v) => (v.originalIssuedAt -= 1),
+		(v) => (v.issuedAt = at(24, 10)),
+		(v) => (v.issuedAt = at(24, 20)),
+		(v) => (v.measurement = f.reviewedHead),
+		(v) => v.reservedAt++,
+		(v) => v.evidence++,
+		(v) => (v.application = f.executorSha),
+		(v) => v.prepared.run++,
+		(v) => v.prepared.attempt++,
+		(v) => v.deliveryStep++,
+		(v) => (v.originalIssuedAt = v.reservedAt + 1),
+		(v) => (v.sameUnusedAllocation = false),
+		(v) => v.templates.reverse(),
+		(v) => v.templates[0].count++,
+		(v) => (v.templates[0].count = "1"),
+		(v) => v.templates.pop(),
+		(v) => (v.issuedAt = f.mergedAt + 1),
+		(v) => (v.issuedAt = v.validFrom + 1),
+		(v) => (v.issuedAt = String(v.issuedAt)),
+		(v) => (v.validFrom = v.issuedAt - 1),
+		(v) => (v.stopNewAt = v.expiresAt),
+		(v) => (v.expiresAt = v.validFrom + 86400001),
+		(v) => v.closeoutMs--,
+		(v) => (v.additional = 1),
+		(v) => {
+			const purpose = v.purpose;
+			delete v.purpose;
+			v.purpose = purpose;
+		},
+	]) {
+		const module = await isolatedSubmission(change);
+		assert.throws(() => read(module), invalid, String(change));
+	}
+	for (const alter of [
+		(p, _, __, third) => (p.spki = third.spki),
+		(p, _, __, third) => (third.signature = ""),
+		(p, _, __, third) => Object.assign(p, third),
+		(p) => (p.spki = ""),
+		(p) => (p.spki += "\n"),
+		(p) => (p.signature = ""),
+		(p) => (p.signature = Buffer.alloc(64).toString("base64")),
+		(p) => (p.signature += "="),
+		(p) => (p.body += "\n"),
+		(p) => (p.body = p.body.replace("true", "false")),
+		(p) => (p.body = p.body.replace("codex", "other")),
+		(p) => (p.base = f.submission.measuredMerge),
+		(p) => (p.base = ""),
+	]) {
+		const module = await isolatedSubmission(undefined, alter);
+		assert.throws(() => read(module), invalid, String(alter));
+	}
+	for (const change of [
+		(v) => (v.pr = 6192),
+		(v) => (v.originalIssuedAt -= 1),
+		(v) => (v.validFrom = at(24, 11)),
+		(v) => (v.stopNewAt = at(24, 11)),
+		(v) => (v.sameUnusedAllocation = false),
+	]) {
+		const module = await isolatedSubmission(
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			change,
+		);
+		assert.throws(() => read(module), invalid, String(change));
+	}
+	for (const key of ["spki", "networkSpki", "releaseSpki"]) {
+		for (const retired of ["spki", "networkSpki", "releaseSpki"]) {
+			const module = await isolatedSubmission(undefined, (pin, old) => {
+				assert.notEqual(pin[key], old[retired]);
+				pin[key] = old[retired];
+			});
+			assert.throws(() => read(module), invalid);
+		}
+	}
+	for (const change of [
+		(v) => (v.issue = 6195),
+		(v) => (v.purpose = "6045-p3-first-submit-remaining-v3"),
+		(v) => (v.predecessorSha = f.submission.previousExecution),
+		(v) => v.originalIssuedAt--,
+		(v) => (v.issuedAt = at(24, 10)),
+		(v) => (v.validFrom = at(24, 21)),
+		(v) => (v.stopNewAt = at(24, 31)),
+		(v) => (v.expiresAt = at(27, 31)),
+		(v) => v.reservedAt++,
+		(v) => v.deliveryStep--,
+		(v) => (v.sameUnusedAllocation = false),
+	]) {
+		const module = await isolatedSubmission(
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			(_, stopped) => change(stopped),
+		);
+		assert.throws(() => read(module), invalid, String(change));
+	}
+	for (const alter of [
+		(_, __, past) => (past.signature = ""),
+		(_, __, past) => (past.body += "\n"),
+		(_, __, past) => (past.base = f.submission.previousExecution),
+		(current, _, past) => (current.signature = past.signature),
+		(current, _, past) => Object.assign(current, past),
+	]) {
+		assert.throws(
+			read.bind(null, await isolatedSubmission(undefined, alter)),
+			invalid,
+		);
+	}
+	for (const key of ["spki", "networkSpki", "releaseSpki"]) {
+		for (const reused of ["spki", "networkSpki", "releaseSpki"]) {
+			for (const fromFirst of [false, true]) {
+				const module = await isolatedSubmission(
+					undefined,
+					(pin, old, former) => {
+						const [to, from] = fromFirst ? [former, old] : [pin, former];
+						assert.notEqual(to[key], from[reused]);
+						to[key] = from[reused];
+					},
+				);
+				assert.throws(() => read(module), invalid);
+			}
+		}
+	}
+	const later = await isolatedSubmission((v) => (v.validFrom = f.now));
+	assert.throws(() => read(later, f.now - 1), invalid);
+	assert.equal(read(later).start, f.now);
+	assert.equal(read(later).measurement.mergedAt, f.mergedAt);
+	const gap = await isolatedSubmission((v) => (v.validFrom = at(41, 10) + 1));
+	assert.equal(read(isolatedScope, at(42, 0), "pending").action, "pending");
+	assert.throws(() => read(gap, at(42, 0), "pending"), invalid);
+	const old = await isolatedSubmission((v) => {
+		v.expiresAt = at(44, 10);
+		v.stopNewAt = at(41, 10);
+	});
+	for (const [action, stop] of [
+		["deploy", at(34, 10)],
+		["precheck", at(34, 15)],
+		["prepare", at(34, 25)],
+	]) {
+		assert.equal(read(old, stop - 1, action).action, action);
+		assert.throws(() => read(old, stop, action), invalid);
+	}
+	const earlier = await isolatedSubmission((v) => (v.stopNewAt -= minute));
+	assert.throws(() => read(earlier, at(36, 54)), invalid);
+});
+
+function submissionAssociation(f) {
+	const [prRoute, gateRoute] = probeRoutes(f);
+	const [pr] = f.responses.get(prRoute);
+	const [gate] = f.responses.get(gateRoute).check_runs;
+	const [link] = gate.pull_requests;
+	return { pr, gate, link };
+}
+
+function moveAssociation(f, number) {
+	const { pr, link } = submissionAssociation(f);
+	pr.number = number;
+	pr.url =
+		"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/pulls/" +
+		number;
+	pr.html_url =
+		"https://github.com/AgoraIO-Extensions/agent-infra/pull/" + number;
+	if (link) {
+		link.number = number;
+		link.url = pr.url;
+	}
+}
+
+test("first delivery binds the unique successor to H and the native PR even after the Gate link disappears", () => {
+	const ids = new Set();
+	for (const number of [fixturePr, otherPr]) {
+		const f = firstSubmissionFixture({ number });
+		const {
+			base,
+			measuredMerge,
+			preserved,
+			file,
+			blob,
+			install: comparison,
+		} = f.submission;
+		const { pr, gate, link } = submissionAssociation(f);
+		const other = number === fixturePr ? otherPr : fixturePr;
+		const read = () =>
+			readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
+		assert.equal(pr.base.sha, comparison);
+		assert.equal(link.base.sha, comparison);
+		const grant = read();
+		const fields = [
+			"AgoraIO-Extensions/agent-infra",
+			file,
+			String(number),
+			f.reviewedHead,
+			String(gate.id),
+			String(Date.parse(gate.completed_at)),
+			f.executorSha,
+			String(f.mergedAt),
+			blob,
+		];
+		const digest = (data) =>
+			createHash("sha256").update(JSON.stringify(data)).digest("hex");
+		assert.equal(grant.reviewId, digest([...fields, comparison]));
+		assert.notEqual(grant.reviewId, digest(fields));
+		ids.add(grant.reviewId);
+		assert.equal(f.reads.filter((r) => r === "commits/" + preserved).length, 0);
+		assert(!f.reads.includes("commits/" + f.submission.corrected));
+		assert(!f.reads.includes("commits/" + f.submission.integrated));
+		assert(!f.reads.includes("commits/" + f.submission.revised));
+		assert.equal(
+			f.reads.filter((r) => r === "commits/" + f.reviewedHead).length,
+			1,
+		);
+		assert.equal(
+			f.reads.filter((r) => r === "commits/" + f.executorSha).length,
+			1,
+		);
+		gate.pull_requests = [];
+		assert.equal(read().reviewId, grant.reviewId);
+		moveAssociation(f, other);
+		assert.notEqual(read().reviewId, grant.reviewId);
+		moveAssociation(f, number);
+		gate.pull_requests = [link];
+		for (const [object, field, wrong] of [
+			[pr.base, "sha", base],
+			[link.base, "sha", base],
+			[pr.head, "ref", "LichKing-2234/dev-6182-p3-first-submit"],
+			[pr.head, "ref", "LichKing-2234/dev-6192-p3-first-successor"],
+			[pr.head.repo, "full_name", "other/repo"],
+			[pr.base.repo, "full_name", "other/repo"],
+			[pr, "url", pr.url + "0"],
+			[pr, "html_url", pr.html_url + "0"],
+			[pr, "number", other],
+			[pr, "number", String(number)],
+			[pr, "body", undefined],
+			[pr.head, "ref", "HUI/dev-6197"],
+			[pr.head, "ref", "LichKing-2234/dev-6195-p3-first-conditional"],
+			[pr, "body", "Closes #6195"],
+			[pr, "body", "Refs #6197"],
+			[pr, "body", "Closes #6192"],
+			[pr, "body", "Closes #6182"],
+			[pr, "body", "Closes #6197\nFixes #6182"],
+			[pr, "body", "Closes #6197\nRefs\n#6192"],
+			[pr, "body", "Closes #6197\nCloses #6197"],
+			[pr, "body", "<!--\nCloses #6197\n-->"],
+			[pr, "body", "~~~\nCloses #6197\n~~~"],
+			[link.base, "sha", undefined],
+			[link.base, "ref", "other"],
+			[link.base.repo, "url", "https://api.github.com/repos/other/repo"],
+			[link.head.repo, "url", "https://api.github.com/repos/fork/repo"],
+			[link.head, "sha", preserved],
+			[link.head, "sha", f.submission.integrated],
+			[link.head, "sha", f.submission.revised],
+			[link, "url", link.url + "1"],
+			[link, "number", 6184],
+			[gate, "pull_requests", [link, link]],
+			[gate, "pull_requests", undefined],
+			[gate, "pull_requests", { length: 0 }],
+		]) {
+			const prior = object[field];
+			assert.notDeepEqual(wrong, prior);
+			object[field] = wrong;
+			assert.throws(read, invalid);
+			object[field] = prior;
+		}
+		for (const wrong of [
+			undefined,
+			comparison.slice(0, 8),
+			f.submission.predecessor,
+			f.submission.previousReview,
+			measuredMerge,
+			base,
+			preserved,
+			f.submission.corrected,
+			f.submission.integrated,
+			f.submission.revised,
+			f.submission.pilot,
+			f.submission.validator,
+			f.executorSha,
+		]) {
+			pr.base.sha = wrong;
+			link.base.sha = wrong;
+			assert.throws(read, invalid);
+		}
+		pr.base.sha = comparison;
+		link.base.sha = comparison;
+		assert.equal(read().reviewId, grant.reviewId);
+		const route = probeRoutes(f)[0];
+		f.responses.get(route).push(structuredClone(pr));
+		assert.throws(read, invalid);
+		f.responses.get(route).pop();
+		for (const bad of [
+			0,
+			6185,
+			6192,
+			6194,
+			6195,
+			Number.MAX_SAFE_INTEGER + 1,
+		]) {
+			moveAssociation(f, bad);
+			assert.throws(read, invalid);
+		}
+		moveAssociation(f, number);
+		assert.equal(read().reviewId, grant.reviewId);
+		// No historical comparison can replace the actual parent F.
+		f.responses.get("commits/" + f.executorSha).parents[0].sha = measuredMerge;
+		f.responses.get(
+			"commits?sha=" + f.executorSha + "&path=" + file + "&per_page=2",
+		)[0].parents[0].sha = measuredMerge;
+		assert.throws(read, invalid);
+	}
+	assert.equal(ids.size, 2);
+});
+
+test("first delivery requires the exact public change, ordered parents and unique successful Gate", () => {
+	const caller = "deploy/ack/preview-p3-post-install.ts";
+	const consumer = "tests/support/p3-reviewed-scope.mjs";
+	const scopeFile = "deploy/ack/preview-p3-scope.ts";
+	const named = (files, path) => {
+		const matches = files.filter((file) => file.filename === path);
+		assert.equal(matches.length, 1, path);
+		return matches[0];
+	};
+	const corruptBlob = (file) => {
+		file.sha = file.sha.slice(0, -1) + (file.sha.endsWith("0") ? "1" : "0");
+	};
+	for (const change of [
+		(_, f) =>
+			(f.responses.get("commits/" + f.reviewedHead).parents = [
+				{ sha: f.submission.base },
+				{ sha: f.submission.previousHead },
+			]),
+		(_, f) => f.responses.get("commits/" + f.reviewedHead).parents.pop(),
+		(_, f) =>
+			(f.responses.get("commits/" + f.reviewedHead).parents[0].sha =
+				f.submission.preserved),
+		(_, f) =>
+			(f.responses.get("commits/" + f.reviewedHead).parents = [
+				{ sha: f.submission.corrected },
+				{ sha: f.submission.base },
+			]),
+		(_, f) =>
+			f.responses
+				.get("commits/" + f.reviewedHead)
+				.parents.push({ sha: "1".repeat(40) }),
+		(_, f) =>
+			(f.responses.get("commits/" + f.reviewedHead).parents[0].sha =
+				f.submission.validator),
+		(_, f) =>
+			(f.responses.get("commits/" + f.reviewedHead).parents = [
+				{ sha: f.submission.base },
+				{ sha: f.submission.preserved },
+			]),
+		// Single-sided substitutions, including the retired files, must
+		// disagree even when the path count and status remain unchanged.
+		...firstSubmissionFixture().submission.successorFiles.map(
+			(path) =>
+				({ files }) =>
+					corruptBlob(named(files, path)),
+		),
+		...firstSubmissionFixture().submission.changes.map(
+			(path) =>
+				({ files }, f) => {
+					const retired = f.submission.qBlobs.get(path);
+					assert(retired);
+					if (f.submission.successorFiles.includes(path))
+						named(files, path).sha = retired;
+					else files.push({ filename: path, sha: retired, status: "modified" });
+				},
+		),
+		({ files }) => (named(files, scopeFile).status = "added"),
+		({ files }) => (named(files, scopeFile).previous_filename = caller),
+		({ files }) => (named(files, scopeFile).filename = caller),
+		(_, f) =>
+			(f.responses.get("commits/" + f.reviewedHead).commit.tree.sha =
+				"a".repeat(40)),
+		(_, f) => (f.responses.get(probeRoutes(f)[0])[0].number = 6186),
+		({ files }) => corruptBlob(named(files, caller)),
+		({ files }) => corruptBlob(named(files, consumer)),
+		({ files }) => files.splice(files.indexOf(named(files, caller)), 1),
+		({ files }) =>
+			files.push({ ...named(files, caller), filename: "tests/extra.mjs" }),
+		({ files }) => (named(files, caller).status = "added"),
+		({ files }) =>
+			(named(files, caller).previous_filename = "scripts/other.mjs"),
+		({ files }, f) =>
+			files.push({
+				filename: f.submission.file,
+				sha: f.submission.blob,
+				status: "added",
+			}),
+		({ parents }) => (parents[0].sha = "9".repeat(40)),
+		({ parents }) => parents.push({ sha: "2".repeat(40) }),
+		(_, f) =>
+			f.responses
+				.get(
+					"commits?sha=" +
+						f.executorSha +
+						"&path=" +
+						f.submission.file +
+						"&per_page=2",
+				)[0]
+				.parents.push({ sha: "2".repeat(40) }),
+		(_, f) =>
+			(f.responses.get(
+				"commits?sha=" +
+					f.executorSha +
+					"&path=" +
+					measurementFile +
+					"&per_page=2",
+			)[0].commit.tree.sha = "2".repeat(40)),
+		({ commit }) => (commit.tree.sha = "9".repeat(40)),
+		(_, f) =>
+			f.responses
+				.get(
+					"commits?sha=" +
+						f.executorSha +
+						"&path=" +
+						f.submission.file +
+						"&per_page=2",
+				)
+				.push({}),
+		(_, f) =>
+			(f.responses.get(
+				"commits?sha=" +
+					f.executorSha +
+					"&path=" +
+					measurementFile +
+					"&per_page=2",
+			)[0].sha = f.executorSha),
+		(_, f) =>
+			(f.responses.get(
+				"contents/" + f.submission.file + "?ref=" + f.reviewedHead,
+			).content = "YQ=="),
+		(_, f) => (f.responses.get(probeRoutes(f)[1]).total_count = 2),
+		(_, f) =>
+			(f.responses.get(probeRoutes(f)[1]).check_runs[0].conclusion = "failure"),
+		(_, f) => (f.responses.get(probeRoutes(f)[0])[0].base.sha = "8".repeat(40)),
+	]) {
+		const f = firstSubmissionFixture();
+		const original = structuredClone(f.responses);
+		change(f.responses.get("commits/" + f.executorSha), f);
+		assert.notDeepEqual(f.responses, original, String(change));
+		assert.throws(
+			() => readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now),
+			invalid,
+			String(change),
+		);
+	}
+});
+
+test("first delivery compares both children of H using only the two original commit reads", () => {
+	const f = firstSubmissionFixture();
+	const {
+		base,
+		predecessor,
+		priorReview,
+		pilot,
+		previousExecution,
+		previousReview,
+		successorFiles,
+		file,
+		blob,
+	} = f.submission;
+	const reviewed = f.responses.get("commits/" + f.reviewedHead);
+	const executed = f.responses.get("commits/" + f.executorSha);
+	const added = f.responses.get(
+		"commits?sha=" + f.executorSha + "&path=" + file + "&per_page=2",
+	)[0];
+	const read = () => readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
+	assert.equal(read().reviewedHead, f.reviewedHead);
+	assert.deepEqual(
+		f.reads.filter((key) => /^commits\/[a-f0-9]{40}$/u.test(key)),
+		["commits/" + f.reviewedHead, "commits/" + f.executorSha],
+	);
+	assert.equal(added.sha, predecessor);
+	assert.deepEqual(added.parents, [{ sha: base }]);
+	assert.deepEqual(reviewed.parents, [{ sha: f.submission.install }]);
+	assert.deepEqual(executed.parents, [{ sha: f.submission.install }]);
+	assert.equal(executed.files.length, 6);
+	assert.deepEqual(
+		executed.files.map((row) => row.filename),
+		successorFiles,
+	);
+	assert.deepEqual(executed.files, reviewed.files);
+	const reject = (object, key, value) => {
+		const saved = object[key];
+		assert.notDeepEqual(saved, value);
+		object[key] = value;
+		assert.throws(read, invalid);
+		object[key] = saved;
+	};
+	const { pr } = submissionAssociation(f);
+	for (const old of [
+		f.submission.integrated,
+		f.submission.revised,
+		priorReview,
+		predecessor,
+		previousExecution,
+		previousReview,
+		f.executorSha,
+	])
+		reject(pr.head, "sha", old);
+	for (const row of [reviewed, executed]) {
+		for (const wrong of [
+			base,
+			pilot,
+			priorReview,
+			predecessor,
+			previousReview,
+			f.submission.integrated,
+			f.submission.corrected,
+			f.submission.revised,
+		])
+			reject(row, "parents", [{ sha: wrong }]);
+		reject(row, "parents", []);
+		reject(row, "parents", [{ sha: previousExecution }, { sha: predecessor }]);
+		reject(row, "parents", [{ sha: predecessor }, { sha: previousExecution }]);
+		reject(row, "parents", [{ sha: predecessor }, { sha: base }]);
+		reject(row, "parents", [{ sha: base }, { sha: predecessor }]);
+		reject(row, "files", undefined);
+		reject(row, "files", row.files.slice(1));
+		reject(row, "files", [...row.files, row.files[0]]);
+		reject(row, "files", [...row.files.slice(1), row.files[1]]);
+		reject(row, "files", [
+			...row.files.slice(1),
+			{ filename: file, status: "modified", sha: blob },
+		]);
+	}
+	reject(added, "sha", f.executorSha);
+	reject(added, "sha", priorReview);
+	reject(added, "sha", previousExecution);
+	reject(added, "sha", previousReview);
+	reject(added, "parents", [{ sha: predecessor }]);
+	reject(added.commit.tree, "sha", executed.commit.tree.sha);
+	const old = f.submission.eBlobs;
+	for (const name of successorFiles) {
+		const same = (file) => file.filename === name;
+		const a = reviewed.files.find(same);
+		const b = executed.files.find(same);
+		assert.notEqual(a, b);
+		assert.deepEqual(a, b);
+		for (const row of [a, b]) {
+			reject(row, "status", "added");
+			reject(row, "sha", "0".repeat(40));
+			reject(row, "previous_filename", "other");
+			delete row.previous_filename;
+			for (const prior of new Set([
+				f.submission.uBlobs.get(name),
+				f.submission.vBlobs.get(name),
+				old.get(name),
+				f.submission.fBlobs.get(name),
+			])) {
+				assert.match(prior, /^[a-f0-9]{40}$/u);
+				reject(row, "sha", prior);
+			}
+		}
+		const saved = a.sha;
+		for (const version of [old, f.submission.fBlobs, f.submission.gBlobs]) {
+			a.sha = version.get(name);
+			reject(b, "sha", a.sha);
+			a.sha = saved;
+		}
+	}
+	for (const tree of [
+		f.submission.integratedTree,
+		f.submission.revisedTree,
+		f.submission.baseTree,
+		f.submission.predecessorTree,
+		f.submission.previousExecutionTree,
+		f.submission.stoppedTree,
+		f.submission.installTree,
+	]) {
+		const saved = reviewed.commit.tree.sha;
+		reviewed.commit.tree.sha = tree;
+		reject(executed.commit.tree, "sha", tree);
+		reviewed.commit.tree.sha = saved;
+	}
+	assert.equal(read().merge, predecessor);
+	assert(!f.reads.includes("commits/" + predecessor));
+	assert(!f.reads.includes("commits/" + priorReview));
+	assert(!f.reads.includes("commits/" + previousExecution));
+	assert(!f.reads.includes("commits/" + previousReview));
+});
+
+test("first delivery rejects C, E or any historical comparison as the execution parent", () => {
+	for (const number of [fixturePr, otherPr]) {
+		const f = firstSubmissionFixture({ number });
+		const { base, install, pilot, measuredMerge, file } = f.submission;
+		const read = () =>
+			readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
+		assert.equal(read().reviewedHead, f.reviewedHead);
+		const added = f.responses.get(
+			"commits?sha=" + f.executorSha + "&path=" + file + "&per_page=2",
+		)[0];
+		const rows = [
+			f.responses.get("commits/" + f.executorSha),
+			f.responses.get("commits/" + f.reviewedHead),
+		];
+		for (const old of [
+			base,
+			pilot,
+			measuredMerge,
+			f.submission.predecessor,
+			f.submission.previousExecution,
+			f.submission.stoppedExecution,
+		]) {
+			for (const row of rows) {
+				assert.equal(row.parents[0].sha, install);
+				row.parents[0].sha = old;
+				assert.throws(read, invalid);
+				row.parents[0].sha = install;
+			}
+			for (const row of rows) row.parents[0].sha = old;
+			assert.throws(read, invalid);
+			for (const row of rows) row.parents[0].sha = install;
+			if (old !== base) {
+				added.parents[0].sha = old;
+				assert.throws(read, invalid);
+				added.parents[0].sha = base;
+			}
+			assert.equal(read().reviewedHead, f.reviewedHead);
+		}
+	}
+});
+
+test("first network: the read, acknowledged update and full GET have independent JSON and decoded limits", () => {
+	const full = 12 * 1024 ** 2;
+	const limit = 1024 ** 2;
+	const b64 = (n) => Buffer.alloc(n, 65).toString("base64");
+	const answer = (size, maxBuffer) =>
+		child.execFileSync(
+			process.execPath,
+			[
+				"-e",
+				"process.stdout.write(JSON.stringify({apiVersion:'v1',kind:'Secret',data:{'evidence.json':Buffer.alloc(Number(process.argv[1])).toString('base64')}}))",
+				String(size),
+			],
+			{
+				encoding: "utf8",
+				...(maxBuffer && { maxBuffer }),
+				stdio: ["ignore", "pipe", "pipe"],
+			},
+		);
+	assert.equal(Buffer.byteLength(answer(778240)), 1037719);
+	assert.throws(() => answer(786432), { code: "ENOBUFS" });
+	assert.equal(Buffer.byteLength(answer(786432, full)), 1048639);
+	assert.equal(Buffer.byteLength(answer(limit, full)), 1398167);
+	const error = /PREVIEW_P3_PROTECTED_SOURCE_UNVERIFIED/u;
+	const fixture = (name) => ({
+		apiVersion: "v1",
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			namespace: "agent-infra-preview-control",
+			name,
+			uid: "isolated",
+			resourceVersion: "27",
+			annotations: { text: '汉字\n"' },
+		},
+		data: { keep: b64(1) },
+	});
+	for (const name of ["p3-input-source", "p3-deploy-input"]) {
+		const target = name === "p3-deploy-input";
+		const prior = fixture(name);
+		if (target)
+			Object.assign(prior.data, {
+				"binding.json": b64(600000),
+				"inputs.gz": b64(1000),
+			});
+		const additions = {
+			...(target && { "binding.json": b64(20000), "inputs.gz": b64(640000) }),
+			[firstNetworkKey]: b64(limit - 1 - (target ? 660000 : 0)),
+		};
+		const text = JSON.stringify(prior);
+		const start = firstNetworkSnapshot(text, name);
+		const op = firstNetworkUpdate(start, additions);
+		const request = JSON.parse(op.request);
+		assert.equal(request.metadata.uid, "isolated");
+		assert.equal(request.metadata.resourceVersion, "27");
+		assert.deepEqual(
+			request.data,
+			target ? additions : { ...prior.data, ...additions },
+		);
+		const live = {
+			...prior,
+			metadata: { ...prior.metadata, resourceVersion: "28" },
+			data: { ...prior.data, ...additions },
+		};
+		const raw = JSON.stringify(live);
+		assert.deepEqual(op.received(raw, raw), live);
+		const padded = (s, n) => s + " ".repeat(n - Buffer.byteLength(s));
+		assert.deepEqual(op.received(padded(raw, full), padded(raw, full)), live);
+		assert.throws(
+			() => firstNetworkSnapshot(padded(text, full + 1), name),
+			error,
+		);
+		for (const wrong of [
+			"",
+			raw.slice(0, -1),
+			padded(raw, full + 1),
+			text,
+			...[
+				(x) => (x.metadata.uid = "other"),
+				(x) => (x.metadata.resourceVersion = "27"),
+				(x) => (x.metadata.resourceVersion = "29"),
+				(x) => (x.metadata.namespace = "other"),
+				(x) => (x.metadata.deletionTimestamp = "now"),
+				(x) => (x.metadata.annotations.text = "different"),
+				(x) => (x.data.keep = b64(2)),
+				(x) => (x.data.keep = "AQ"),
+				(x) => (x.data.keep = "QQ=== "),
+				(x) => (x.data.keep = "Qg=="),
+				(x) => delete x.data[firstNetworkKey],
+				(x) => (x.data[firstNetworkKey] = b64(1)),
+				(x) => (x.data.more = ""),
+			].map((change) => {
+				const x = structuredClone(live);
+				change(x);
+				return JSON.stringify(x);
+			}),
+		]) {
+			assert.throws(() => op.received(wrong, raw), error);
+			assert.throws(() => op.received(raw, wrong), error);
+		}
+		assert.throws(() => firstNetworkUpdate(live, additions), error);
+		assert.throws(
+			() => firstNetworkUpdate({ ...prior, immutable: true }, additions),
+			error,
+		);
+		assert.throws(
+			() =>
+				firstNetworkUpdate(
+					{ ...prior, data: { ...prior.data, keep: b64(2) } },
+					additions,
+				),
+			error,
+		);
+		assert.throws(
+			() => firstNetworkUpdate(prior, { ...additions, extra: "" }),
+			error,
+		);
+		const largeMeta = structuredClone(prior);
+		largeMeta.metadata.annotations.text = "\n".repeat(full / 2);
+		assert.throws(() => firstNetworkUpdate(largeMeta, additions), error);
+	}
+});
+
+test("first network: source and target count the entire binary seal before signing off either transfer", (t) => {
+	const { f, scope } = receiptCase(t, "prepare");
+	const overhead = sealedTestInput(f, scope).header.length + 68;
+	const limit = 1024 ** 2;
+	const error = /PREVIEW_P3_PROTECTED_SOURCE_UNVERIFIED/u;
+	for (const n of [
+		778240,
+		786432,
+		limit - 3,
+		limit - 2,
+		limit - 1,
+		limit,
+		limit + 1,
+	]) {
+		const sealed = sealedTestInput(f, scope, {
+			bytes: Buffer.alloc(n - overhead, 65),
+		});
+		const { source, encoded } = sealed.input;
+		assert.equal(Buffer.from(encoded, "base64").length, n);
+		assert.equal(encoded.length, 4 * Math.ceil(n / 3));
+		const { locked } = networkReceipt(f, scope, undefined, false, sealed);
+		const open = () =>
+			isolatedScope.firstNetworkAfterUpdate(
+				scope,
+				sealed.input,
+				locked.networkEvidence,
+				f.now,
+			);
+		if (n > limit) assert.throws(open, invalid);
+		else assert.deepEqual(open().bytes, sealed.bytes);
+		for (const name of ["p3-input-source", "p3-deploy-input"]) {
+			const target = name === "p3-deploy-input";
+			const metadata = {
+				namespace: "agent-infra-preview-control",
+				name,
+				uid: source.uid,
+				resourceVersion: "27",
+			};
+			const before = {
+				apiVersion: "v1",
+				kind: "Secret",
+				type: "Opaque",
+				metadata,
+				data: { keep: "YQ==" },
+			};
+			const additions = {
+				[firstNetworkKey]: encoded,
+				...(target && { "binding.json": "Yg==", "inputs.gz": "Yw==" }),
+			};
+			const prepare = () =>
+				firstNetworkUpdate(
+					firstNetworkSnapshot(JSON.stringify(before), name),
+					additions,
+				);
+			if (n + (target ? 3 : 1) > limit) {
+				assert.throws(prepare, error);
+				continue;
+			}
+			const op = prepare();
+			const reply = {
+				...before,
+				metadata: { ...metadata, resourceVersion: "28" },
+				data: { ...before.data, ...additions },
+			};
+			const raw = JSON.stringify(reply);
+			assert.equal(
+				op.received(raw, JSON.stringify(reply, null, 4)).data[firstNetworkKey],
+				encoded,
+			);
+			assert.throws(() => op.received(raw.slice(0, -1), raw), error);
+			assert.throws(() => op.received(raw, raw.slice(0, -1)), error);
+		}
+	}
+});
+
+test("first network: source RV, sealed evidence and independent installation signatures cannot be substituted", (t) => {
+	const { f, scope } = receiptCase(t, "prepare");
+	const { firstNetworkBeforeUpdate: before, firstNetworkAfterUpdate: after } =
+		isolatedScope;
+	const sealed = sealedTestInput(f, scope);
+	const { input, header, bytes } = sealed;
+	const rv0 = { uid: input.source.uid, resourceVersion: "27" };
+	const initial = { ...input, source: rv0 };
+	const original = networkReceipt(f, scope, undefined, false, sealed);
+	const raw = original.locked.networkEvidence;
+	assert.equal(
+		Buffer.from(input.encoded, "base64").length,
+		4 + header.length + bytes.length + 64,
+	);
+	assert.deepEqual(before(scope, initial), bytes);
+	const at = (item = input, statement = raw, time = f.now) =>
+		after(scope, item, statement, time);
+	assert.deepEqual(at().original, rv0);
+	assert.deepEqual(at().bytes, bytes);
+	const { previousNetworkSource } = isolatedScope;
+	const history = (
+		proof = original,
+		run = proof.baseline.record.run,
+		source = input,
+	) =>
+		previousNetworkSource(
+			scope,
+			proof.baseline.record.actorId,
+			run,
+			f.now,
+			proof.baseline.raw,
+			proof.locked,
+			source,
+		);
+	assert.deepEqual(history(), rv0);
+	assert.throws(
+		() => history(original, original.baseline.record.run + 1),
+		invalid,
+	);
+	assert.throws(
+		() =>
+			history(original, original.baseline.record.run, {
+				...input,
+				source: rv0,
+			}),
+		invalid,
+	);
+	assert.throws(
+		() =>
+			history({
+				...original,
+				locked: { ...original.locked, networkEvidenceId: 991 },
+			}),
+		invalid,
+	);
+	assert.throws(() => before(scope, input), invalid);
+	assert.throws(() => at(initial), invalid);
+	assert.throws(() => at(input, raw, original.record.until), invalid);
+	assert.throws(() => at(input, raw, original.record.checkedAt - 1), invalid);
+	assert.throws(() => at(input, original.run.body), invalid);
+	assert.throws(
+		() => at(input, networkReceipt(f, scope).locked.networkEvidence),
+		invalid,
+	);
+	for (const key of ["uid", "resourceVersion"])
+		assert.throws(
+			() =>
+				at({
+					...input,
+					source: { ...input.source, [key]: input.source[key] + "1" },
+				}),
+			invalid,
+		);
+	for (const key of Object.keys(input.configuration))
+		assert.throws(
+			() =>
+				at({
+					...input,
+					configuration: { ...input.configuration, [key]: "other" },
+				}),
+			invalid,
+		);
+	for (const changeHeader of [
+		(x) => (x.purpose = "6045-p3-first-submit-source-version-v1"),
+		(x) => (x.measurement = x.executor),
+		(x) => (x.executor = x.measurement),
+		(x) => x.reservedAt++,
+		(x) => (x.packageSha256 = "c".repeat(64)),
+		(x) => (x.uid = f.namespaceUid),
+		(x) => (x.installationId = f.namespaceUid),
+		(x) => (x.materialVersion = x.configurationVersion),
+		(x) => (x.nonce = "short"),
+		(x) => (x.attested = true),
+	]) {
+		const tampered = sealedTestInput(f, scope, {
+			nonce: sealed.nonce,
+			changeHeader,
+		});
+		assert.throws(() => at(tampered.input), invalid);
+	}
+	for (const options of [
+		{ signature: sealed.signature },
+		{ foreign: true },
+		{ changeVersion: (x) => (x.uid = f.namespaceUid) },
+		{ changeVersion: (x) => (x.resourceVersion = "29") },
+		{ changeVersion: (x) => (x.record = { ...x.record, p: x.record.p + 1 }) },
+		{
+			changeVersion: (x) => {
+				x.record = { ...x.record };
+				delete x.record.p;
+			},
+		},
+		{ changeVersion: (x) => (x.record = { ...x.record, checkedAt: f.now }) },
+		{ changeVersion: (x) => (x.purpose = "6045-p3-first-submit-seal-v1") },
+	])
+		assert.throws(
+			() =>
+				at(
+					input,
+					networkReceipt(f, scope, undefined, false, sealed, options).locked
+						.networkEvidence,
+				),
+			invalid,
+		);
+	assert.throws(
+		() =>
+			at(
+				sealedTestInput(f, scope, { nonce: sealed.nonce, foreign: true }).input,
+			),
+		invalid,
+	);
+	assert.throws(
+		() =>
+			at(
+				sealedTestInput(f, scope, { nonce: sealed.nonce, duplicateNonce: true })
+					.input,
+			),
+		invalid,
+	);
+	assert.throws(
+		() =>
+			at(
+				sealedTestInput(f, scope, {
+					nonce: sealed.nonce,
+					bytes: Buffer.alloc(0),
+				}).input,
+			),
+		invalid,
+	);
+	const envelope = Buffer.from(input.encoded, "base64");
+	for (const offset of [
+		0,
+		3,
+		5,
+		4 + header.length,
+		envelope.length - 65,
+		envelope.length - 1,
+	]) {
+		const copy = Buffer.from(envelope);
+		copy[offset] ^= 1;
+		assert.throws(
+			() => at({ ...input, encoded: copy.toString("base64") }),
+			invalid,
+		);
+	}
+	for (const changed of [
+		input.encoded + "=",
+		envelope.subarray(1).toString("base64"),
+		bytes.toString("base64"),
+		Buffer.concat([envelope, Buffer.alloc(1)]).toString("base64"),
+		envelope.subarray(0, -1).toString("base64"),
+	])
+		assert.throws(() => at({ ...input, encoded: changed }), invalid);
+	assert(
+		!raw.includes(sealed.nonce) &&
+			!raw.includes(input.source.uid) &&
+			!raw.includes(input.encoded),
+	);
+});
+
+function receiptCase(t, action, compareToParent = false, now = at(25, 45)) {
+	const x = p3Release(t);
+	const env = x.env;
+	if (action === "prepare") env.GH_TOKEN = "inert";
+	const f = firstSubmissionFixture({
+		execution: env.GITHUB_SHA,
+		number: compareToParent ? otherPr : fixturePr,
+		now,
+	});
+	const reference = readReviewedP3Scope(f.get, f.executorSha, action, f.now);
+	const signed = networkReceipt(f, reference);
+	const proof = signed.baseline;
+	env.GITHUB_RUN_ID = String(proof.record.run);
+	env.GITHUB_ACTOR_ID = String(proof.record.actorId);
+	let history;
+	if (action !== "prepare") {
+		const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-original-")));
+		t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+		history = historyFixture(dir, f);
+		f.supplier = supplyApplyHistory;
+	}
+	protectedTree(t, f, undefined, undefined, history?.run);
+	const scope = history ? initialScope(f.executorSha, action) : reference;
+	return { x, f, scope, env, proof, signed };
+}
+
+function frozenCandidate({ f, proof, signed, scope, env }) {
+	const clock = reviewedPrepareClock(
+		f.executorSha,
+		scope.configurationVersion,
+		scope.reviewId,
+		signed.record.expiresAt,
+		env,
+	);
+	const get = (key) => proof.replies.get(key);
+	const remaining = () => 60_000;
+	clock.parent(env, get, remaining);
+	return clock.candidate(get, remaining);
+}
+
+// Count only actual anonymous GETs. Each process receives its own original
+// response sequence, not a synthetic quota token passed between steps.
+function publicAnswers(f, allowance, dropAt = Number.POSITIVE_INFINITY) {
+	const seen = [];
+	f.quota = (key) => {
+		seen.push(key);
+		const left = allowance - seen.length - Number(seen.length >= dropAt);
+		return "200 core 60 " + left;
+	};
+	return seen;
+}
+
+function firstPrepareCase(t) {
+	const context = receiptCase(t, "prepare");
+	const { x, env, scope, signed, proof } = context;
+	for (const [key, value] of proof.replies) x.replies.set(key, value);
+	const [site, , digest] = env.PREVIEW_SITE_PRECHECK.split("~");
+	env.PREVIEW_SITE_PRECHECK = [
+		site
+			.replace("51/1/", parent + "/1/")
+			.replace("install/50/", "install/51381248649/"),
+		scope.configurationVersion,
+		digest,
+		signed.record.expiresAt + "." + scope.reviewId,
+	].join("~");
+	env.GITHUB_OUTPUT = join(env.RUNNER_TEMP, "first-daily-output");
+	const plan = join(env.RUNNER_TEMP, "preview-source.json");
+	const intent = join(env.RUNNER_TEMP, "preview-prepare-" + parent + "-1.json");
+	return { ...context, plan, intent };
+}
+
+const nativeTime = (time) => new Date(time).toISOString().replace(".000Z", "Z");
+
+function setSuccess(job, start, finish = start) {
+	job.started_at = nativeTime(start);
+	job.completed_at = nativeTime(finish);
+	for (const step of job.steps) {
+		step.started_at = job.started_at;
+		step.completed_at = job.started_at;
+	}
+}
+
+const retiredDaily = [52479549989, 52499396546];
+const formerValidator = "aac49d20ff401fd992bb14bc7be84daacd5d1e82";
+
+test("first Candidate Freeze binds the run and artifact to C before planning and rejects both retired runs", async (t) => {
+	const { x, f, plan, intent, signed } = firstPrepareCase(t);
+	const { daily, item, decision, root, artifactPath } = signed.candidate;
+	const seen = [];
+	const api = x.actions.api;
+	x.actions.api = (path, ...args) => {
+		if (path === root || path === artifactPath) seen.push(path);
+		return api(path, ...args);
+	};
+	assert.equal(root, "actions/runs/52524255925");
+	for (const [object, field, wrong, reads] of [
+		[daily, "head_sha", formerValidator, 1],
+		[item.workflow_run, "head_sha", formerValidator, 2],
+		[daily, "head_sha", f.submission.base, 1],
+		[item.workflow_run, "head_sha", f.submission.base, 2],
+		...retiredDaily.flatMap((id) => [
+			[daily, "id", id, 1],
+			[item.workflow_run, "id", id, 2],
+			[
+				decision,
+				"body",
+				decision.body.replace(String(daily.id), String(id)),
+				2,
+			],
+		]),
+	]) {
+		const saved = object[field];
+		assert.notDeepEqual(saved, wrong);
+		object[field] = wrong;
+		seen.length = 0;
+		await assert.rejects(x.select(), { code: "ERR_ASSERTION" });
+		assert.deepEqual(seen, [root, artifactPath].slice(0, reads));
+		assert.equal(x.dispatches.length + x.mirrorDispatches.length, 0);
+		for (const file of [plan, intent, x.parentFile, x.output])
+			assert(!fs.existsSync(file));
+		object[field] = saved;
+	}
+	const selected = await x.select();
+	assert.deepEqual(selected.firstCandidate.daily, {
+		run: 52524255925,
+		attempt: 1,
+		validatorSha: f.submission.pilot,
+		artifact: item.id,
+		digest: item.digest,
+	});
+	assert.equal(x.dispatches.length, 1);
+});
+
+test("first Candidate requires complete native precheck and Prepare pages before any plan or dispatch", async (t) => {
+	const { x, f, plan, intent, signed } = firstPrepareCase(t);
+	const { jobsPath, preparing } = signed.candidate;
+	const [prepare, precheck] = preparing.jobs;
+	const noWork = async () => {
+		await assert.rejects(x.select(), invalid);
+		assert.equal(x.dispatches.length + x.mirrorDispatches.length, 0);
+		for (const file of [plan, intent, x.parentFile, x.output])
+			assert(!fs.existsSync(file));
+	};
+	for (const [object, field, value] of [
+		[precheck, "run_attempt", 2],
+		[precheck, "head_sha", f.submission.validator],
+		[precheck, "status", "in_progress"],
+		[precheck, "conclusion", "cancelled"],
+		[precheck, "steps", []],
+		[precheck, "completed_at", nativeTime(f.now - 1000)],
+		[precheck, "completed_at", nativeTime(f.now - 3000)],
+		[prepare, "id", precheck.id],
+		[prepare, "started_at", nativeTime(f.now + 1000)],
+		[prepare, "status", "completed"],
+		[prepare, "completed_at", nativeTime(f.now)],
+		[prepare, "run_id", precheck.run_id + 1],
+		[preparing, "jobs", [precheck]],
+		[preparing, "total_count", 3],
+	]) {
+		const saved = object[field];
+		assert.notDeepEqual(value, saved);
+		object[field] = value;
+		await noWork();
+		object[field] = saved;
+	}
+	const next = jobsPath + "&page=2";
+	const others = Array.from({ length: 99 }, (_, i) => ({
+		...prepare,
+		id: 900 + i,
+		name: "other " + i,
+	}));
+	x.replies.set(jobsPath, { total_count: 101, jobs: [prepare, ...others] });
+	await noWork();
+	x.replies.set(next, { total_count: 102, jobs: [precheck] });
+	await noWork();
+	x.replies.set(next, { total_count: 101, jobs: [prepare] });
+	await noWork();
+	x.replies.set(next, { total_count: 101, jobs: [precheck] });
+	const selected = await x.select();
+	assert.equal(x.dispatches.length, 1);
+	assert.deepEqual(selected.firstCandidate.preparation, {
+		precheckJob: precheck.id,
+		prepareJob: prepare.id,
+		precheckEnd: Date.parse(precheck.completed_at),
+		prepareStart: Date.parse(prepare.started_at),
+	});
+});
+
+test("first Candidate reserves u plus the original 360 minutes and never renews a queued parent", async (t) => {
+	const { x, f, signed, plan, intent } = firstPrepareCase(t);
+	const { preparing, item } = signed.candidate;
+	const [prepare, precheck] = preparing.jobs;
+	const s = Date.parse(precheck.completed_at);
+	item.expires_at = nativeTime(f.now + 4 * 60 * minute);
+	// Equality uses all 30 + 255 minutes of the mutually exclusive branch.
+	// It must fail before a single new child, even with 75 minutes to W.
+	for (const delay of [45 * minute, 46 * minute]) {
+		prepare.started_at = nativeTime(s + delay);
+		t.mock.timers.setTime(s + delay);
+		await assert.rejects(x.select(), invalid);
+		assert(!fs.existsSync(plan) && !fs.existsSync(intent));
+		assert.equal(x.dispatches.length, 0);
+	}
+	const u = s + 45 * minute - 1000;
+	prepare.started_at = nativeTime(u);
+	t.mock.timers.setTime(u);
+	const selected = await x.select();
+	assert.equal(x.dispatches.length, 1);
+	assert.equal(selected.firstCandidate.preparation.prepareStart, u);
+	assert.equal(selected.firstCandidate.preparation.precheckEnd, s);
+	assert.equal(s + 405 * minute - (u + 360 * minute), 1000);
+});
+
+test("first Candidate recovery and Resolve independently reject changed native origins and missing first answers", async (t) => {
+	const { x, env, signed, intent } = firstPrepareCase(t);
+	const { preparing, jobsPath } = signed.candidate;
+	const [prepare, precheck] = preparing.jobs;
+	const calls = [];
+	const api = x.actions.api;
+	x.actions.api = (path, ...args) => {
+		if (path === jobsPath) calls.push(path);
+		return api(path, ...args);
+	};
+	const selected = await x.select();
+	assert.equal(calls.length, 2);
+	const checkpoint = fs.readFileSync(intent);
+	const source = fs.readFileSync(x.parentFile);
+	assert.deepEqual(
+		JSON.parse(checkpoint).firstCandidate,
+		selected.firstCandidate,
+	);
+	x.artifacts({ id: Number(parent) }, [
+		["preview-parent-source-1", "preview-parent-source.json", selected],
+	]);
+	const stopped = () => {
+		assert.equal(x.dispatches.length, 1);
+		assert.equal(x.mirrorDispatches.length, 0);
+		assert(!fs.existsSync(x.output) && !fs.existsSync(env.GITHUB_OUTPUT));
+	};
+	for (const [object, field, wrong] of [
+		[prepare, "id", prepare.id + 900],
+		[precheck, "id", precheck.id + 900],
+		[prepare, "started_at", nativeTime(Date.parse(prepare.started_at) + 1000)],
+		[
+			precheck,
+			"completed_at",
+			nativeTime(Date.parse(precheck.completed_at) - 1000),
+		],
+	]) {
+		const saved = object[field];
+		object[field] = wrong;
+		const offset = calls.length;
+		await assert.rejects(x.select());
+		await assert.rejects(x.execute());
+		assert.equal(calls.length - offset, 2);
+		assert.deepEqual(fs.readFileSync(intent), checkpoint);
+		assert.deepEqual(fs.readFileSync(x.parentFile), source);
+		stopped();
+		object[field] = saved;
+	}
+	const incomplete = JSON.parse(checkpoint);
+	delete incomplete.firstCandidate;
+	for (const bytes of [undefined, "", JSON.stringify(incomplete)]) {
+		if (bytes === undefined) fs.unlinkSync(intent);
+		else fs.writeFileSync(intent, bytes);
+		await assert.rejects(x.select());
+		await assert.rejects(x.execute());
+		if (bytes === undefined) assert(!fs.existsSync(intent));
+		else assert.equal(fs.readFileSync(intent, "utf8"), bytes);
+		stopped();
+	}
+	fs.writeFileSync(intent, checkpoint);
+	fs.unlinkSync(x.parentFile);
+	await assert.rejects(x.select());
+	assert(!fs.existsSync(x.parentFile));
+	stopped();
+	fs.writeFileSync(x.parentFile, source);
+	x.replies.delete(jobsPath);
+	await assert.rejects(x.select(), invalid);
+	await assert.rejects(x.execute(), invalid);
+	stopped();
+	x.replies.set(jobsPath, preparing);
+	const offset = calls.length;
+	await x.select();
+	await x.execute();
+	assert.equal(calls.length - offset, 3);
+	assert.equal(x.dispatches.length, 1);
+});
+
+test("first Candidate a lost child answer consumes the only intent and cannot trigger another POST", async (t) => {
+	const { x, intent } = firstPrepareCase(t);
+	const api = x.actions.api;
+	x.actions.api = (path, ...args) => {
+		const answer = api(path, ...args);
+		if (path.endsWith("/dispatches")) throw Error("lost first response");
+		return answer;
+	};
+	await assert.rejects(x.select(), /PREVIEW_DISPATCH_UNCONFIRMED/);
+	assert.equal(fs.readFileSync(intent, "utf8"), "");
+	await assert.rejects(x.select(), /PREVIEW_DISPATCH_UNCONFIRMED/);
+	assert.equal(x.dispatches.length, 1);
+	assert.equal(x.mirrorDispatches.length, 0);
+	assert(!fs.existsSync(x.parentFile) && !fs.existsSync(x.output));
+});
+
+test("first Candidate an automatic Mirror cannot spend Resolve upload time or fall back to manual", async (t) => {
+	const { x, env, signed, f } = firstPrepareCase(t);
+	const selected = await x.select();
+	x.artifacts({ id: Number(parent) }, [
+		["preview-parent-source-1", "preview-parent-source.json", selected],
+	]);
+	const s = selected.firstCandidate.preparation.precheckEnd;
+	signed.candidate.item.expires_at = nativeTime(f.now + 4 * 60 * minute);
+	const automatic = x.mirrors.pop();
+	let waits = 0;
+	await assert.rejects(
+		x.execute(() => {
+			waits++;
+			x.mirrors.push(automatic);
+			t.mock.timers.setTime(s + 110 * minute);
+		}),
+		/PREVIEW_CHILD_TIMEOUT/,
+	);
+	assert.equal(waits, 1);
+	assert.equal(x.dispatches.length, 1);
+	assert.equal(x.mirrorDispatches.length, 0);
+	assert(!fs.existsSync(x.output) && !fs.existsSync(env.GITHUB_OUTPUT));
+});
+
+test("first Candidate accounts for every unfinished Freeze and Resolve read before planning, dispatch and release", async (t) => {
+	const { x, f, env, signed, proof, plan, intent } = firstPrepareCase(t);
+	const { licensePath, decision } = signed.candidate;
+	const { route, row } = proof;
+	const noDispatch = () => {
+		assert.equal(x.dispatches.length, 0);
+		assert(!fs.existsSync(x.parentFile) && !fs.existsSync(intent));
+	};
+	// A late drop on any of the first eight answers must stop before planSource.
+	for (let n = 1; n < 12; n++) {
+		const seen = publicAnswers(f, 12, n);
+		await assert.rejects(x.select(), invalid);
+		assert.equal(seen.length, n);
+		if (n <= 8) assert(!fs.existsSync(plan));
+		noDispatch();
+	}
+	const page = (key, rows) => f.responses.set(key, rows);
+	const fullReceipt = [
+		...Array.from({ length: 19 }, (_, i) => row(i + 1, "other")),
+		signed.issue,
+	];
+	const fullPermit = Array.from({ length: 100 }, (_, i) => ({
+		...decision,
+		id: i + 1,
+		body: "other",
+		url: decision.url.replace(String(decision.id), String(i + 1)),
+	}));
+	page(route + 1, fullReceipt);
+	page(route + 2, [signed.run]);
+	page(licensePath + 1, fullPermit);
+	page(licensePath + 2, [decision]);
+	// An earlier reply reduced the estimate to the short-page minimum.
+	// Later, higher headers cannot renew it when a full page is observed.
+	let replies = 0;
+	f.quota = () => "200 core 60 " + (++replies === 2 ? 10 : 59);
+	await assert.rejects(x.select(), invalid);
+	assert.equal(replies, 4);
+	noDispatch();
+	// One more receipt page is needed in both rounds. The permit page
+	// becomes mandatory as soon as the first hundred rows arrive.
+	for (const [allowance, count] of [
+		[13, 4],
+		[14, 9],
+	]) {
+		const seen = publicAnswers(f, allowance);
+		await assert.rejects(x.select(), invalid);
+		assert.equal(seen.length, count);
+		noDispatch();
+	}
+	const freeze = publicAnswers(f, 15);
+	const selected = await x.select();
+	assert.equal(freeze.length, 15);
+	assert.equal(freeze.filter((key) => key === route + 2).length, 2);
+	assert.equal(selected.firstCandidate.permitCommentId, signed.record.p);
+	assert.equal(x.dispatches.length, 1);
+	x.artifacts({ id: Number(parent) }, [
+		["preview-parent-source-1", "preview-parent-source.json", selected],
+	]);
+	page(route + 1, [signed.issue, signed.run]);
+	page(licensePath + 1, [decision]);
+	for (const [allowance, ok] of [
+		[7, false],
+		[8, true],
+	]) {
+		const seen = publicAnswers(f, allowance);
+		if (ok) await x.select();
+		else await assert.rejects(x.select(), invalid);
+		assert.equal(seen.length, ok ? 8 : 1);
+		assert.equal(x.dispatches.length, 1);
+	}
+	const noOutput = () => {
+		assert.equal(x.mirrorDispatches.length, 0);
+		assert(!fs.existsSync(x.output) && !fs.existsSync(env.GITHUB_OUTPUT));
+	};
+	for (let n = 1; n < 13; n++) {
+		const seen = publicAnswers(f, 13, n);
+		await assert.rejects(x.execute(), invalid);
+		assert.equal(seen.length, n);
+		noOutput();
+	}
+	const automatic = x.mirrors.pop();
+	const pending = publicAnswers(f, 13);
+	let polls = 0;
+	await assert.rejects(
+		x.execute(() => {
+			if (++polls === 3) throw Error("automatic mirror still absent");
+		}),
+		/automatic mirror still absent/,
+	);
+	assert.equal(pending.length, 8);
+	noOutput();
+	x.mirrors.push(automatic);
+	page(route + 1, fullReceipt);
+	page(licensePath + 1, fullPermit);
+	const short = publicAnswers(f, 16);
+	await assert.rejects(x.execute(), invalid);
+	assert.equal(short.length, 9);
+	noOutput();
+	const resolve = publicAnswers(f, 17);
+	await x.execute();
+	assert.equal(resolve.length, 17);
+	for (const key of [route + 2, licensePath + 2])
+		assert.equal(resolve.filter((value) => value === key).length, 2);
+	assert.equal(x.mirrorDispatches.length, 0);
+	assert.equal(x.dispatches.length, 1);
+	assert(fs.existsSync(x.output) && fs.existsSync(env.GITHUB_OUTPUT));
+});
+
+test("first Candidate Freeze locks the signed ID, unique original before merge and exact Daily before planning", (t) => {
+	const context = receiptCase(t, "prepare");
+	const { f, signed } = context;
+	const { licensePath, decision, daily, item } = signed.candidate;
+	const page = (i, rows) => f.responses.set(licensePath + i, rows);
+	const select = () => frozenCandidate(context);
+	assert.equal(
+		Date.parse(decision.created_at) - Date.parse(daily.updated_at),
+		7000,
+	);
+	assert.equal(f.mergedAt - Date.parse(decision.created_at), 3000);
+	const first = select();
+	assert.equal(first.permitCommentId, signed.record.p);
+	assert.equal(first.daily.artifact, item.id);
+	assert.equal(first.daily.digest, item.digest);
+	const copy = (id, body = decision.body) => ({
+		...decision,
+		id,
+		body,
+		url: decision.url.replace(String(decision.id), String(id)),
+		html_url: decision.html_url.replace(String(decision.id), String(id)),
+	});
+	const full = Array.from({ length: 99 }, (_, n) => copy(n + 1, "unrelated"));
+	page(1, [...full, decision]);
+	assert.throws(select);
+	page(2, []);
+	assert.deepEqual(select(), first);
+	page(2, [copy(decision.id + 1)]);
+	assert.throws(select);
+	const stamp = (created_at) => ({
+		...decision,
+		created_at,
+		updated_at: created_at,
+	});
+	for (const bad of [
+		[],
+		[copy(decision.id + 1)],
+		[{ ...decision, updated_at: daily.updated_at }],
+		[stamp(item.created_at)],
+		[stamp(daily.updated_at)],
+		[stamp(new Date(f.mergedAt).toISOString().replace(".000Z", "Z"))],
+		[{ ...decision, user: { ...decision.user, id: 10 } }],
+		[{ ...decision, user: { ...decision.user, login: "other" } }],
+		[
+			{
+				...decision,
+				issue_url: decision.issue_url.replace(
+					String(f.submission.number),
+					"6182",
+				),
+			},
+		],
+		...[
+			decision.body.replace(String(item.id), "0" + item.id),
+			decision.body.replace(String(daily.id), String(daily.id + 1)),
+			decision.body.replace(item.digest, item.digest.toUpperCase()),
+			decision.body.replace(f.reviewedHead, f.executorSha),
+			decision.body.replace("\n", "\nmore\n"),
+			decision.body.split("\n")[1],
+			decision.body + "\n" + decision.body,
+		].map((text) => [copy(decision.id, text)]),
+	]) {
+		page(1, bad);
+		let planned = 0;
+		assert.throws(() => {
+			select();
+			planned++;
+		});
+		assert.equal(planned, 0);
+	}
+	page(1, [decision]);
+	f.pageLinks = (path) =>
+		path === licensePath + 1 ? '<next>; rel="next"' : "";
+	assert.throws(select);
+	delete f.pageLinks;
+	assert.deepEqual(select(), first);
+});
+
+async function candidateCase(t) {
+	const { firstP3Candidate, reuseP3Admission, runReleaseAdmission } =
+		await import("../deploy/release/release-candidate.mjs");
+	const { p3Branch } = await import("../deploy/ack/preview-p3-sequence.ts");
+	const ctx = receiptCase(t, "prepare");
+	const { f, scope, signed, proof, env } = ctx;
+	const { daily, item, jobs, jobsPath } = signed.candidate;
+	const sha = scope.sourceSha;
+	const repo = env.GITHUB_REPOSITORY;
+	const frozen = frozenCandidate(ctx);
+	const release = {
+		source: {
+			repository: repo,
+			sha,
+			previewSlot: "p3",
+			branchSha256: p3Branch,
+			releaseRun: 71,
+			attempt: 1,
+		},
+		manifests: {
+			worker: {
+				commitSha: sha,
+				images: {
+					worker: {
+						repository: "ghcr.io/agoraio-extensions/agent-infra/worker",
+						digest: "sha256:" + "a".repeat(64),
+					},
+				},
+			},
+		},
+	};
+	const original = {
+		slot: "p3",
+		previewSlot: "p3",
+		sourceSha: sha,
+		branchSha256: p3Branch,
+		mainSha: f.executorSha,
+		browserDeclarationSha256: proof.record.browserDeclarationSha256,
+		parentRunId: proof.record.run,
+		parentAttempt: 1,
+		p3Stage: "install",
+		previousRun: 51381248649,
+		prepareRunId: 71,
+		prepareHeadSha: f.executorSha,
+		prepareOrigin: "dispatched",
+		prepareAttempt: 1,
+		firstCandidate: frozen,
+	};
+	const appHead = "7".repeat(40);
+	const pull = {
+		number: 6043,
+		head: { sha: appHead, ref: "app", repo: { id: 7 } },
+		merge_commit_sha: sha,
+		merged_at: daily.created_at,
+		base: { ref: "main", repo: { full_name: repo } },
+	};
+	const ci = {
+		id: 96,
+		run_attempt: 1,
+		head_sha: appHead,
+		head_branch: "app",
+		path: ".github/workflows/ci.yml",
+		event: "pull_request",
+		head_repository: { id: 7 },
+		pull_requests: [{ number: 6043 }],
+		status: "completed",
+		conclusion: "success",
+	};
+	const gate = {
+		name: "PR Gate",
+		head_sha: appHead,
+		id: 97,
+		conclusion: "success",
+	};
+	const child = {
+		...daily,
+		id: 71,
+		head_sha: f.executorSha,
+		display_title: "preview-images | p3",
+		path: ".github/workflows/prepare-preview-images.yml",
+	};
+	const firstPage = { total_count: 1, workflow_runs: [daily] };
+	const routes = new Map([
+		...f.responses,
+		...proof.replies,
+		["actions/runs/71", child],
+		["compare/" + sha + "...main?per_page=1", { status: "ahead" }],
+		["commits/" + sha + "/pulls?per_page=100", [[pull]]],
+		["pulls/6043", pull],
+		[
+			"actions/workflows/ci.yml/runs?event=pull_request&head_sha=" +
+				appHead +
+				"&per_page=100",
+			[{ total_count: 1, workflow_runs: [ci] }],
+		],
+		[
+			"actions/runs/96/jobs?filter=latest&per_page=100",
+			[{ total_count: 1, jobs: [gate] }],
+		],
+		[
+			"actions/workflows/daily-gate.yml",
+			{ path: daily.path, id: daily.workflow_id },
+		],
+		[
+			"actions/workflows/" +
+				daily.workflow_id +
+				"/runs?branch=main&per_page=100",
+			firstPage,
+		],
+	]);
+	// The parent was active when frozen. Candidate sees the native success.
+	routes.set(jobsPath, jobs);
+	const inFlight = jobs.jobs[1];
+	Object.assign(inFlight, {
+		status: "in_progress",
+		conclusion: null,
+		completed_at: null,
+	});
+	const archive = {
+		id: item.id,
+		digest: item.digest,
+		text: JSON.stringify({
+			sourceSha: sha,
+			validatorSha: daily.head_sha,
+			run: String(daily.id),
+			attempt: "1",
+			result: "success",
+		}),
+	};
+	const uploaded = {
+		id: 491,
+		digest: "sha256:" + "e".repeat(64),
+		run: { id: proof.record.run, head_sha: f.executorSha },
+	};
+	Object.assign(env, {
+		RELEASE_TARGET: "p3",
+		FIRST_INSTALL: "true",
+		FIRST_DAILY: item.id + " " + item.digest,
+		UPLOADED_CANDIDATE_ID: String(uploaded.id),
+		UPLOADED_CANDIDATE_DIGEST: uploaded.digest.slice(7),
+	});
+	const requests = [];
+	const artifacts = [];
+	const reader = {
+		read(id, name, file) {
+			artifacts.push([id, name, file]);
+			assert.equal(id, proof.record.run);
+			if (
+				name === "preview-parent-source-1" &&
+				file === "preview-parent-source.json"
+			)
+				return JSON.stringify(original);
+			assert.deepEqual(
+				[name, file],
+				["preview-release-1", "preview-release.json"],
+			);
+			return JSON.stringify(release);
+		},
+		readVerified(id, name, file) {
+			artifacts.push([id, name, file]);
+			if (file === "daily.json") {
+				assert.deepEqual([id, name], [daily.id, item.name]);
+				return archive;
+			}
+			assert.deepEqual(
+				[id, name, file],
+				[proof.record.run, "release-candidate-p3-1", "release-candidate.json"],
+			);
+			return uploaded;
+		},
+	};
+	const access = () => {
+		let deadline = Number.POSITIVE_INFINITY;
+		requests.length = 0;
+		artifacts.length = 0;
+		return {
+			reader,
+			deadline: () => deadline,
+			remaining: () => Math.min(30 * minute, deadline - Date.now()),
+			limit: (v) => {
+				deadline = Math.min(v, deadline);
+			},
+			api: (key, flags = []) => {
+				requests.push(key);
+				assert(!flags.includes("-f") && !key.includes("dispatches"));
+				assert(routes.has(key), key);
+				return structuredClone(routes.get(key));
+			},
+		};
+	};
+	env.GITHUB_OUTPUT = join(env.RUNNER_TEMP, "admission-output");
+	const output = join(env.RUNNER_TEMP, "release-candidate.json");
+	const run = (phase, options) =>
+		runReleaseAdmission(release, { ...env, ...options }, phase, access());
+	return {
+		...signed.candidate,
+		f,
+		env,
+		frozen,
+		original,
+		release,
+		reader,
+		access,
+		firstP3Candidate,
+		reuseP3Admission,
+		run,
+		output,
+		requests,
+		artifacts,
+		child,
+		gate,
+		ci,
+		firstPage,
+		archive,
+		uploaded,
+		routes,
+		inFlight,
+	};
+}
+
+test("first Candidate missing projections, a late Prepare and missing jobs fail before business or any upload", async (t) => {
+	const {
+		run,
+		output,
+		requests,
+		artifacts,
+		env,
+		jobs,
+		jobsPath,
+		routes,
+		frozen,
+		f,
+	} = await candidateCase(t);
+	const noBusiness = (options) => {
+		assert.throws(() => run(undefined, options));
+		assert(!fs.existsSync(output) && !fs.existsSync(env.GITHUB_OUTPUT));
+		assert(requests.every((path) => path === jobsPath));
+		assert(artifacts.every(([, name]) => name === "preview-parent-source-1"));
+	};
+	noBusiness({ FIRST_DAILY: "" });
+	noBusiness({ FIRST_DAILY: undefined });
+	noBusiness({ FIRST_INSTALL: "false", FIRST_DAILY: "" });
+	noBusiness({ FIRST_INSTALL: undefined, FIRST_DAILY: "" });
+	noBusiness({ FIRST_INSTALL: "false" });
+	noBusiness({
+		GITHUB_REF_PROTECTED: "false",
+		FIRST_INSTALL: "false",
+		FIRST_DAILY: "",
+	});
+	noBusiness({
+		GITHUB_WORKFLOW_REF: "other",
+		FIRST_INSTALL: "false",
+		FIRST_DAILY: "",
+	});
+	noBusiness({ GITHUB_EVENT_NAME: "workflow_call" });
+	noBusiness({ GITHUB_RUN_ATTEMPT: "2" });
+	routes.delete(jobsPath);
+	noBusiness();
+	assert.deepEqual(requests, [jobsPath]);
+	routes.set(jobsPath, { ...jobs, total_count: 4 });
+	noBusiness();
+	routes.set(jobsPath, jobs);
+	const [prepare, candidate] = jobs.jobs;
+	prepare.conclusion = "cancelled";
+	noBusiness();
+	prepare.conclusion = "success";
+	for (const delay of [120 * minute, 120 * minute + 1000]) {
+		const finish = frozen.preparation.precheckEnd + delay;
+		prepare.completed_at = nativeTime(finish);
+		candidate.started_at = prepare.completed_at;
+		t.mock.timers.setTime(finish);
+		noBusiness();
+		assert.deepEqual(requests, [jobsPath]);
+		assert.equal(artifacts.length, 0);
+	}
+	assert(f.now < Date.now());
+});
+
+test("first Candidate finds a unique successful artifact for each retired run and still rejects its number", async (t) => {
+	const {
+		run,
+		env,
+		output,
+		daily,
+		firstPage,
+		item,
+		routes,
+		artifactPath,
+		requests,
+		artifacts,
+	} = await candidateCase(t);
+	for (const id of retiredDaily) {
+		const path = artifactPath.replace(String(daily.id), String(id));
+		const other = {
+			...daily,
+			id,
+			url: daily.url.replace(String(daily.id), String(id)),
+		};
+		const artifact = {
+			...item,
+			id: item.id + retiredDaily.indexOf(id) + 1,
+			workflow_run: { ...item.workflow_run, id },
+		};
+		firstPage.workflow_runs = [other];
+		routes.set(path, { total_count: 1, artifacts: [artifact] });
+		assert.equal(other.status, "completed");
+		assert.equal(other.conclusion, "success");
+		assert.equal(other.run_attempt, 1);
+		assert.equal(artifact.expired, false);
+		assert.equal(artifact.workflow_run.id, other.id);
+		assert.equal(artifact.workflow_run.head_sha, other.head_sha);
+		assert.throws(() => run(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/);
+		assert.equal(requests.at(-1), path);
+		assert.equal(requests.filter((key) => key === path).length, 1);
+		assert(!artifacts.some(([, , file]) => file === "daily.json"));
+		assert(!requests.some((key) => key.includes("/dispatches")));
+		assert(!fs.existsSync(output) && !fs.existsSync(env.GITHUB_OUTPUT));
+	}
+});
+
+test("first Candidate no failed or substituted Daily can emit a failure receipt, issue a dispatch or upload", async (t) => {
+	const {
+		env,
+		run,
+		output,
+		requests,
+		firstPage,
+		daily,
+		item,
+		archive,
+		gate,
+		f,
+	} = await candidateCase(t);
+	assert.equal(daily.id, 52524255925);
+	assert.equal(daily.head_sha, f.submission.pilot);
+	assert.notEqual(daily.head_sha, f.submission.base);
+	assert.equal(item.workflow_run.head_sha, f.submission.pilot);
+	assert.notEqual(daily.head_sha, f.submission.validator);
+	for (const [object, key, value] of [
+		[daily, "conclusion", "failure"],
+		[daily, "head_sha", f.submission.validator],
+		[daily, "head_sha", f.submission.base],
+		[item.workflow_run, "head_sha", f.submission.base],
+		[firstPage, "workflow_runs", [{ ...daily, head_sha: f.submission.base }]],
+		[archive, "text", archive.text.replace(daily.head_sha, f.submission.base)],
+		[daily, "head_sha", formerValidator],
+		[item.workflow_run, "head_sha", formerValidator],
+		[firstPage, "workflow_runs", [{ ...daily, head_sha: formerValidator }]],
+		[archive, "text", archive.text.replace(daily.head_sha, formerValidator)],
+		[daily, "run_attempt", 2],
+		...retiredDaily.flatMap((id) => [
+			[daily, "id", id],
+			[item.workflow_run, "id", id],
+			[archive, "text", archive.text.replace(String(daily.id), String(id))],
+		]),
+		[gate, "conclusion", "failure"],
+		[item, "expired", true],
+		[archive, "text", "{}"],
+	]) {
+		const saved = object[key];
+		assert.notDeepEqual(value, saved);
+		object[key] = value;
+		assert.throws(() => run(), key);
+		assert(!fs.existsSync(output) && !fs.existsSync(env.GITHUB_OUTPUT));
+		assert(!requests.some((p) => p.includes("/dispatches")));
+		object[key] = saved;
+	}
+});
+
+test("first Candidate exact upload cutoff and fresh confirmation share the native Prepare completion", async (t) => {
+	const { f, env, run, output, requests, uploaded, jobs, item, frozen } =
+		await candidateCase(t);
+	const [prepare, candidate] = jobs.jobs;
+	// The last representable whole second in W is valid, even if the job
+	// spent practically all its time in the original build and mirror.
+	const finish = frozen.preparation.precheckEnd + 120 * minute - 1000;
+	prepare.completed_at = nativeTime(finish);
+	candidate.started_at = prepare.completed_at;
+	item.expires_at = nativeTime(f.now + 4 * 60 * minute);
+	t.mock.timers.setTime(finish);
+	run();
+	const before = finish + 30 * minute;
+	assert.equal(
+		fs.readFileSync(env.GITHUB_OUTPUT, "utf8"),
+		"first_upload_before=" + before + "\n",
+	);
+	uploaded.text = fs.readFileSync(output, "utf8");
+	assert.equal(JSON.parse(uploaded.text).status, "queued");
+	assert.throws(() => run("upload"));
+	env.FIRST_UPLOAD_BEFORE = String(before);
+	t.mock.timers.setTime(before - 1000);
+	run("upload");
+	assert.deepEqual(requests, []);
+	run("confirm");
+	assert.equal(
+		requests[0],
+		"actions/runs/" + env.GITHUB_RUN_ID + "/attempts/1/jobs?per_page=100",
+	);
+	t.mock.timers.setTime(before);
+	assert.throws(() => run("upload"));
+	assert.throws(() => run("confirm"));
+	assert.equal(fs.readFileSync(output, "utf8"), uploaded.text);
+});
+
+test("first Candidate uses the completed Daily twice, preserves the app Gate, and verifies the actual uploaded result", async (t) => {
+	const {
+		f,
+		release,
+		env,
+		reader,
+		access,
+		firstP3Candidate,
+		reuseP3Admission,
+		jobsPath,
+		requests,
+		artifacts,
+		frozen,
+		original,
+		uploaded,
+		child,
+		gate,
+		ci,
+		daily,
+		firstPage,
+		page,
+		item,
+		archive,
+		inFlight,
+		licensePath,
+		decision,
+		root,
+	} = await candidateCase(t);
+	let client;
+	const admit = (confirm = false) => {
+		client = access();
+		return firstP3Candidate(release, env, client, confirm);
+	};
+	assert.throws(() => reuseP3Admission(release, env, reader));
+	const before = f.reads.length;
+	const result = admit();
+	assert.equal(requests[0], jobsPath);
+	assert.equal(client.deadline(), f.now - 1000 + 30 * minute);
+	assert.equal(requests.length + 2 * artifacts.length, 37);
+	assert.equal(f.reads.length - before, 5);
+	assert.deepEqual(result.dailyGate, frozen.daily);
+	assert.equal(result.dailyGate.validatorSha, f.submission.pilot);
+	assert.equal(JSON.parse(archive.text).validatorSha, f.submission.pilot);
+	assert.equal(result.prGate.pull, 6043);
+	assert.equal(result.prGate.job, 97);
+	uploaded.text = JSON.stringify(result, null, 2);
+	assert.deepEqual(admit(true), result);
+	assert.equal(requests.length + 2 * artifacts.length, 39);
+	for (const confirm of [false, true]) {
+		const short = publicAnswers(f, 4);
+		assert.throws(() => admit(confirm), invalid);
+		assert.equal(short.length, 1);
+		assert.equal(artifacts.length, 0);
+		const exact = publicAnswers(f, 5);
+		assert.deepEqual(admit(confirm), result);
+		assert.equal(exact.length, 5);
+	}
+	delete f.quota;
+	const fault = (object, key, value) => {
+		const saved = object[key];
+		object[key] = value;
+		try {
+			assert.throws(() => admit(true), key);
+			assert(requests.every((name) => !name.includes("/dispatches")));
+		} finally {
+			object[key] = saved;
+		}
+	};
+	for (const [object, key, value] of [
+		[original, "firstCandidate", undefined],
+		[original, "previousRun", 50],
+		[frozen, "permitCommentId", 42],
+		[frozen.daily, "validatorSha", formerValidator],
+		[frozen.daily, "validatorSha", f.submission.base],
+		[item.workflow_run, "head_sha", formerValidator],
+		[archive, "text", archive.text.replace(daily.head_sha, formerValidator)],
+		[frozen.preparation, "prepareJob", 1234],
+		[frozen.preparation, "precheckJob", 1234],
+		[frozen.preparation, "precheckEnd", f.now],
+		[frozen.preparation, "prepareStart", f.now],
+		[env, "FIRST_INSTALL", "false"],
+		[child, "run_attempt", 2],
+		[child, "head_sha", daily.head_sha],
+		[child, "conclusion", null],
+		[gate, "conclusion", "failure"],
+		[ci, "conclusion", "cancelled"],
+		[env, "FIRST_DAILY", ""],
+		[env, "FIRST_DAILY", "0" + env.FIRST_DAILY],
+		[daily, "run_attempt", 2],
+		[daily, "status", "queued"],
+		[daily, "head_sha", f.executorSha],
+		[daily, "conclusion", "failure"],
+		[firstPage, "total_count", 101],
+		[firstPage, "workflow_runs", [{ ...daily, id: daily.id + 1 }]],
+		[page, "total_count", 2],
+		[item, "expired", true],
+		[item, "digest", uploaded.digest],
+		[item, "id", 111],
+		[archive, "digest", uploaded.digest],
+		[archive, "id", 100],
+		[archive, "text", "{}"],
+		[env, "UPLOADED_CANDIDATE_ID", "0" + uploaded.id],
+		[env, "UPLOADED_CANDIDATE_DIGEST", item.digest],
+		[uploaded, "text", uploaded.text + "\n"],
+		[uploaded, "id", 702],
+		[uploaded.run, "id", 71],
+		[inFlight, "status", "queued"],
+		[inFlight, "run_attempt", 2],
+	])
+		fault(object, key, value);
+	f.responses.set(licensePath + 1, [{ ...decision, id: decision.id + 1 }]);
+	assert.throws(() => admit(true));
+	f.responses.set(licensePath + 1, [decision]);
+	const last = f.now - 1000 + 30 * minute;
+	// The full reads above use the real monotonic clock. Only the exact
+	// millisecond boundary uses two synchronized, deterministic clocks.
+	t.mock.timers.setTime(last - 1);
+	let ticks = 0;
+	const clock = t.mock.method(performance, "now", () => ticks);
+	assert.deepEqual(admit(true), result);
+	const publicBefore = f.reads.length;
+	clock.mock.mockImplementation(() => {
+		ticks += 0.5;
+		return ticks;
+	});
+	assert.throws(() => admit(true));
+	assert.equal(f.reads.length, publicBefore);
+	assert.equal(artifacts.length, 0);
+	clock.mock.restore();
+	t.mock.timers.setTime(last);
+	assert.throws(() => admit());
+	assert.deepEqual(requests, [jobsPath]);
+	assert.equal(artifacts.length, 0);
+	assert(!requests.includes(root));
+});
+
+test("first Candidate Prepare sends only eleven exact contents reads to its own origin in each process", (t) => {
+	const ctx = receiptCase(t, "prepare");
+	const { f, env, scope } = ctx;
+	const check = () => frozenCandidate(ctx);
+	const before = f.reads.length;
+	const expected = check();
+	assert.deepEqual(check(), expected);
+	const queries = f.contentsReads.slice(0, 11);
+	assert.equal(queries.length, 11);
+	assert.equal(new Set(queries).size, 11);
+	assert.equal(
+		queries.filter((k) =>
+			k.startsWith("commits?sha=" + f.executorSha + "&path="),
+		).length,
+		5,
+	);
+	assert.deepEqual(queries.slice(5, 7), [
+		"commits/" + f.reviewedHead,
+		"commits/" + f.executorSha,
+	]);
+	assert.equal(queries.filter((k) => k.startsWith("contents/")).length, 4);
+	assert.deepEqual(f.contentsReads, [...queries, ...queries]);
+	assert.equal(f.reads.length - before, 38);
+	const token = env.GH_TOKEN;
+	delete env.GH_TOKEN;
+	assert.throws(check, invalid);
+	env.GH_TOKEN = token;
+	const reply = (code) => (_, payload) => payload + "\n" + code;
+	for (const bad of [
+		reply("200 core 60 59|"),
+		reply("200 core 1000 9|"),
+		reply("401 core 1000 999|"),
+		reply('200 core 1000 999|<https://elsewhere.invalid>; rel="next"'),
+		reply("302 core 1000 999|"),
+		reply("200 core 1000|"),
+		() => "",
+		() => "{\n200 core 1000 999|",
+		() => {
+			throw Error("deadline");
+		},
+	]) {
+		const old = f.reads.length;
+		f.contentsAnswer = bad;
+		assert.throws(check, invalid);
+		assert.deepEqual(f.reads.slice(old), [queries[0]]);
+	}
+	f.contentsAnswer = (_, payload) => payload + "\n200 core 1000 10|";
+	assert.deepEqual(check(), expected);
+	const original = env.GITHUB_REPOSITORY;
+	env.GITHUB_REPOSITORY += "-other";
+	const at = f.reads.length;
+	assert.throws(check, invalid);
+	assert.equal(f.reads.length, at);
+	env.GITHUB_REPOSITORY = original;
+	const { pr } = submissionAssociation(f);
+	const head = pr.head.sha;
+	pr.head.sha = head + "/../../other";
+	const calls = f.contentsReads.length;
+	assert.throws(check, invalid);
+	assert.deepEqual(f.contentsReads.slice(calls), queries.slice(0, 2));
+	pr.head.sha = head;
+	const start = performance.now();
+	let elapsed = 0;
+	const clock = t.mock.method(performance, "now", () => start + elapsed);
+	f.contentsAnswer = (_, payload) => {
+		elapsed += 4000;
+		return payload + "\n200 core 1000 999|";
+	};
+	assert.throws(check, invalid);
+	assert.equal(elapsed, 20000);
+	clock.mock.restore();
+	assert.equal(scope.measurement.reservedAt, f.submission.reservedAt);
+});
+
+function publicationCase(t) {
+	const context = receiptCase(t, "publish");
+	const { f, scope, signed, env } = context;
+	const { jobsPath, root, artifactPath } = signed.candidate;
+	const window = reviewedP3Window(scope, signed.record.expiresAt);
+	const start = f.reads.length;
+	const record = isolatedScope.firstSubmissionReceipt(
+		scope,
+		env,
+		signed.record.expiresAt,
+		undefined,
+		{ ...signed.sealed.input, observedAt: signed.record.observedAt },
+	);
+	assert.equal(record, signed.baseline.raw);
+	isolatedScope.currentNetworkRecord(scope);
+	assert.deepEqual(f.reads.slice(start), [signed.baseline.route + 1]);
+	const verify = (pages = 1) => {
+		const offset = f.reads.length;
+		window.check();
+		assert.deepEqual(f.reads.slice(offset), [
+			jobsPath,
+			...(pages === 2 ? [jobsPath + "&page=2"] : []),
+			root,
+			artifactPath,
+		]);
+	};
+	return { ...context, ...signed.candidate, verify };
+}
+
+// Each fixture opens its own publication window and keeps that window's
+// declining allowance through every fault, recovery and final short read.
+function checkPublicationFaults(context, faults, expectedFaultReads) {
+	const { f, verify, jobsPath, root, artifactPath } = context;
+	const routes = [jobsPath, root, artifactPath];
+	verify();
+	const start = f.reads.length;
+	for (const [object, key, value, reads = 1] of faults) {
+		const saved = object[key];
+		assert.notDeepEqual(value, saved, key);
+		object[key] = value;
+		const at = f.reads.length;
+		try {
+			assert.throws(verify, invalid, key);
+			assert.equal(f.reads[at], jobsPath, key);
+			assert.deepEqual(f.reads.slice(at), routes.slice(0, reads), key);
+		} finally {
+			object[key] = saved;
+		}
+	}
+	assert.equal(f.reads.length - start, expectedFaultReads);
+	verify();
+	const last = f.reads.length;
+	f.pageLinks = () => '<next>; rel="next"';
+	assert.throws(verify, invalid);
+	assert.deepEqual(f.reads.slice(last), [jobsPath]);
+	delete f.pageLinks;
+	f.quota = () => "200 core 60 1";
+	assert.throws(verify, invalid);
+	assert.deepEqual(f.reads.slice(last), [jobsPath, jobsPath]);
+	// A higher next response cannot fund its own request. The same window
+	// stops before jobs, so even the simulated header must stay unread.
+	let requested = 0;
+	f.quota = () => {
+		requested++;
+		return "200 core 60 59";
+	};
+	assert.throws(verify, invalid);
+	assert.equal(f.reads.length, last + 2);
+	assert.equal(requested, 0);
+}
+
+test("first Candidate publication checks original jobs, upload, expanded association and Daily immediately before the patch", (t) => {
+	const context = publicationCase(t);
+	const { jobs, daily, item } = context;
+	const [prepare, candidate] = jobs.jobs;
+	checkPublicationFaults(
+		context,
+		[
+			[jobs, "total_count", 4],
+			[jobs, "jobs", [prepare, prepare]],
+			[candidate, "name", "candidate"],
+			[prepare, "run_attempt", 2],
+			[candidate, "run_id", daily.id],
+			[candidate, "head_sha", daily.head_sha],
+			[prepare, "conclusion", "cancelled"],
+			[candidate, "status", "in_progress", 3],
+			[prepare.steps[1], "conclusion", "failure"],
+			[candidate.steps[1], "conclusion", "failure", 3],
+			[candidate.steps[2], "conclusion", "failure", 3],
+			[candidate.steps[3], "name", "Confirm first p3 Daily unexpanded", 3],
+			[candidate, "steps", [...candidate.steps, candidate.steps[3]], 3],
+			[candidate.steps[2], "number", 4, 3],
+			[jobs.jobs[2], "name", "other precheck"],
+			[jobs.jobs[2], "conclusion", "failure"],
+			[jobs.jobs[2], "completed_at", candidate.completed_at],
+			[jobs.jobs[2].steps[0], "conclusion", "cancelled"],
+			[candidate, "started_at", prepare.started_at],
+			[candidate, "completed_at", item.expires_at, 3],
+		],
+		34,
+	);
+});
+
+test("first Candidate publication checks Daily and artifact faults on an independent original before the patch", (t) => {
+	const context = publicationCase(t);
+	const { f, daily, item, page } = context;
+	checkPublicationFaults(
+		context,
+		[
+			[daily, "run_attempt", 2, 2],
+			[daily, "head_sha", f.executorSha, 2],
+			[daily, "head_sha", formerValidator, 2],
+			[item.workflow_run, "head_sha", formerValidator, 3],
+			...retiredDaily.flatMap((id) => [
+				[daily, "id", id, 2],
+				[item.workflow_run, "id", id, 3],
+			]),
+			[daily, "conclusion", "failure", 2],
+			[item, "id", 42, 3],
+			[item, "digest", "sha256:" + "8".repeat(64), 3],
+			[item, "expired", true, 3],
+			[page, "total_count", 2, 3],
+			[page, "artifacts", [item, item], 3],
+		],
+		36,
+	);
+});
+
+test("first Candidate publication independently reserves all 360 minutes at the 45 minute queue boundary", (t) => {
+	const { f, verify, jobs, jobsPath, item } = publicationCase(t);
+	const [prepare, candidate, precheck] = jobs.jobs;
+	const s = f.now;
+	const tEnd = s + 120 * minute - 1000;
+	const u = s + 45 * minute;
+	item.expires_at = nativeTime(tEnd + minute);
+	t.mock.timers.setTime(tEnd);
+	setSuccess(precheck, s - 1000, s);
+	setSuccess(candidate, tEnd);
+	for (const start of [u, u + 1000]) {
+		setSuccess(prepare, start, tEnd);
+		const offset = f.reads.length;
+		assert.throws(verify, invalid);
+		assert.deepEqual(f.reads.slice(offset), [jobsPath]);
+	}
+	setSuccess(prepare, u - 1000, tEnd);
+	verify();
+});
+
+test("first Candidate publication independently rejects the exact precheck and Prepare boundaries", (t) => {
+	const { f, verify, jobs, jobsPath, item } = publicationCase(t);
+	const [prepare, candidate, precheck] = jobs.jobs;
+	const D = at(39, 40);
+	item.expires_at = nativeTime(D + minute);
+	t.mock.timers.setTime(D - 1000);
+	const timeline = (s, tEnd) => {
+		setSuccess(precheck, s - 1000, s);
+		setSuccess(prepare, s, tEnd);
+		setSuccess(candidate, tEnd);
+	};
+	const rejectBeforeDaily = () => {
+		const offset = f.reads.length;
+		assert.throws(verify, invalid);
+		assert.deepEqual(f.reads.slice(offset), [jobsPath]);
+	};
+	const latest = D - 150 * minute;
+	timeline(latest, latest);
+	rejectBeforeDaily();
+	const s = latest - 1000;
+	const W = s + 120 * minute;
+	timeline(s, W);
+	rejectBeforeDaily();
+	timeline(s, W - 1000);
+	verify();
+});
+
+test("first Candidate publication counts queue through success, rejects equal deadlines and never renews a lost read", (t) => {
+	const { f, verify, jobs, jobsPath, root } = publicationCase(t);
+	const [prepare, candidate] = jobs.jobs;
+	const extra = Array.from({ length: 98 }, (_, n) => ({
+		...prepare,
+		id: 300 + n,
+		name: "other " + n,
+	}));
+	const next = { total_count: 101, jobs: [candidate] };
+	f.responses.set(jobsPath, {
+		total_count: 101,
+		jobs: [jobs.jobs[2], prepare, ...extra],
+	});
+	f.pageLinks = (key) => (key === jobsPath ? '<next>; rel="next"' : "");
+	assert.throws(verify, invalid);
+	f.responses.set(jobsPath + "&page=2", next);
+	verify(2);
+	next.total_count++;
+	assert.throws(verify, invalid);
+	next.total_count--;
+	next.jobs = [{ ...candidate, id: prepare.id }];
+	assert.throws(verify, invalid);
+	delete f.pageLinks;
+	assert.throws(verify, invalid);
+	f.responses.set(jobsPath, jobs);
+	const stamp = (time) => new Date(time).toISOString().replace(".000Z", "Z");
+	const end = Date.parse(prepare.completed_at) + 30 * minute;
+	t.mock.timers.setTime(end + 1000);
+	candidate.completed_at = stamp(end);
+	assert.throws(verify, invalid);
+	candidate.completed_at = stamp(end - 1000);
+	verify();
+	f.responses.delete(root);
+	const index = f.reads.length;
+	assert.throws(verify, invalid);
+	assert.deepEqual(f.reads.slice(index), [jobsPath, root]);
+	t.mock.timers.setTime(at(39, 40));
+	const limit = f.reads.length;
+	assert.throws(verify, invalid);
+	assert.equal(f.reads.length, limit);
+});
+
+for (const exact of [false, true]) {
+	test(
+		"first Candidate publication counts all job pages before either Daily read " +
+			(exact ? "exactly" : "one short"),
+		(t) => {
+			const { f, jobs, jobsPath, verify } = publicationCase(t);
+			const [prepare, candidate] = jobs.jobs;
+			const others = Array.from({ length: 98 }, (_, n) => ({
+				...prepare,
+				id: 800 + n,
+				name: "other " + n,
+			}));
+			f.responses.set(jobsPath, {
+				total_count: 101,
+				jobs: [jobs.jobs[2], prepare, ...others],
+			});
+			f.responses.set(jobsPath + "&page=2", {
+				total_count: 101,
+				jobs: [candidate],
+			});
+			f.pageLinks = (key) => (key === jobsPath ? '<next>; rel="next"' : "");
+			const seen = publicAnswers(f, exact ? 4 : 3);
+			if (exact) {
+				verify(2);
+				assert.equal(seen.length, 4);
+			} else {
+				assert.throws(() => verify(2), invalid);
+				assert.deepEqual(seen, [jobsPath]);
+			}
+		},
+	);
+}
+
+test("first Candidate policy binds the only protected projection and the post-upload original", async () => {
+	const { validateWorkflowDocuments } = await import(
+		"../.github/scripts/verify-workflow-policy.mjs"
+	);
+	const base = join(import.meta.dirname, "../.github/workflows");
+	const workflows = Object.fromEntries(
+		fs
+			.readdirSync(base)
+			.filter((name) => /\.ya?ml$/u.test(name))
+			.map((name) => [name, parse(fs.readFileSync(join(base, name), "utf8"))]),
+	);
+	assert.deepEqual(validateWorkflowDocuments(workflows), []);
+	for (const change of [
+		(j) => {
+			delete j.prepare.outputs.first_daily;
+		},
+		(j) => {
+			j.candidate.with.first_daily = "dummy";
+		},
+		(j) => {
+			j.candidate.if = "false";
+		},
+		(_, c) => {
+			c.if = "inputs.first_daily != ''";
+		},
+		(_, c) => {
+			c["continue-on-error"] = true;
+		},
+		(_, c) => {
+			c["timeout-minutes"] = 240;
+		},
+		(j) => {
+			j.candidate.with.first_install =
+				"${{ needs.prepare.outputs.first_daily != '' }}";
+		},
+		(_, c) => {
+			delete c.steps[1].env.FIRST_INSTALL;
+		},
+		(_, c) => {
+			c.steps[2].if = "always()";
+		},
+		(_, c) => {
+			delete c.steps[2].env.FIRST_UPLOAD_BEFORE;
+		},
+		(_, c) => {
+			c.steps[3].if = "${{ always() }}";
+		},
+		(_, c) => {
+			delete c.steps[4].env.UPLOADED_CANDIDATE_DIGEST;
+		},
+		(_, c) => {
+			c.steps[4].run = c.steps[1].run;
+		},
+		(_, c) => {
+			c.steps[4].name = "Confirm first p3 Daily";
+		},
+		(_, c) => {
+			c.steps[4].if = "always()";
+		},
+	]) {
+		const copy = structuredClone(workflows);
+		change(
+			copy["deploy-preview.yml"].jobs,
+			copy["release-admission.yml"].jobs.candidate,
+		);
+		assert(validateWorkflowDocuments(copy).length > 0);
+	}
+});
+
+for (const compareToParent of [false, true]) {
+	test(
+		"first receipt locks the comparison through Freeze and handoff from " +
+			(compareToParent ? "second PR to first" : "first PR to second"),
+		(t) => {
+			const { f, scope, env, proof, signed } = receiptCase(
+				t,
+				"prepare",
+				compareToParent,
+			);
+			const { pr, gate, link } = submissionAssociation(f);
+			const other = compareToParent ? fixturePr : otherPr;
+			const open = () =>
+				reviewedPrepareClock(
+					f.executorSha,
+					scope.configurationVersion,
+					scope.reviewId,
+					signed.record.expiresAt,
+					env,
+				);
+			const clock = open();
+			const parent = () =>
+				clock.parent(
+					env,
+					(k) => proof.replies.get(k),
+					() => 60_000,
+				);
+			const previous = (review) =>
+				isolatedScope.previousNetworkSource(
+					review,
+					proof.record.actorId,
+					proof.record.run,
+					f.now,
+					proof.raw,
+					signed.locked,
+					signed.sealed.input,
+				);
+			assert.equal(previous(scope).resourceVersion, "27");
+			parent();
+			link.base.sha = f.submission.base;
+			assert.throws(parent, invalid);
+			pr.base.sha = f.submission.base;
+			assert.throws(parent, invalid);
+			assert.throws(open, invalid);
+			pr.base.sha = link.base.sha = f.submission.install;
+			moveAssociation(f, other);
+			assert.throws(parent, invalid);
+			assert.throws(open, invalid);
+			gate.pull_requests = [];
+			assert.throws(parent, invalid);
+			const next = readReviewedP3Scope(f.get, f.executorSha, "prepare", f.now);
+			assert.notEqual(next.reviewId, scope.reviewId);
+			assert.deepEqual(next.measurement, scope.measurement);
+			assert.throws(() => previous(next), invalid);
+			assert.throws(() =>
+				isolatedScope.verifyFirstNetwork(
+					next,
+					signed.locked.networkEvidence,
+					f.now,
+				),
+			);
+		},
+	);
+}
+
+test("first receipt Freeze requires the original second line, actual identity, ordered time, sole current run and complete unedited pages", (t) => {
+	const { f, scope, env, proof, signed } = receiptCase(t, "prepare");
+	const { issue, record: attestation } = signed;
+	const { row, raw, record, route, list, original, replies } = proof;
+	const open = () =>
+		reviewedPrepareClock(
+			f.executorSha,
+			scope.configurationVersion,
+			scope.reviewId,
+			attestation.expiresAt,
+			env,
+		);
+	const clock = open();
+	const parent = (read = (key) => replies.get(key)) =>
+		clock.parent(env, read, () => 60_000);
+	const firstPage = (rows) => f.responses.set(route + 1, [issue, ...rows]);
+	const reject = (rows) => {
+		firstPage(rows);
+		assert.throws(() => parent(), invalid);
+	};
+	parent();
+	const checkAt = Math.floor(record.checkedAt / 1000) * 1000;
+	for (const rows of [
+		[],
+		[row(1001, raw, checkAt)],
+		[row(1001, raw, checkAt - 1000)],
+		[row(1001, raw, f.now + 1000)],
+		[row(1001, raw + "\n")],
+		[row(1001, raw.replace(/\n/g, "\r\n"))],
+		[row(1001, " " + raw)],
+		[row(1001, raw.replace("6045-p3", "6046-p3"))],
+		[row(1001, raw.slice(0, -1))],
+		[row(), row(1002)],
+		[row(1002), row(1001, "unrelated")],
+		[
+			{
+				...row(),
+				updated_at: new Date(f.now).toISOString().replace(".000Z", "Z"),
+			},
+		],
+		[{ ...row(), issue_url: row().issue_url.replace("6045", "6182") }],
+		[{ ...row(), id: 1002 }],
+		[row(1002)], // identical repost cannot replace the selected original
+	])
+		reject(rows);
+	for (const [field, value] of Object.entries(record)) {
+		const altered = releaseReceipt(f, scope, (r) => {
+			Object.assign(r, record);
+			r[field] = typeof value === "string" ? value + "x" : value + 1;
+		});
+		firstPage([altered.row()]);
+		const fresh = open();
+		// A second, still valid checkedAt would only be caught by the pinned original.
+		if (field === "checkedAt") reject([row(1001, altered.raw)]);
+		else
+			assert.throws(
+				() =>
+					fresh.parent(
+						env,
+						(k) => replies.get(k),
+						() => 60_000,
+					),
+				invalid,
+				field,
+			);
+	}
+	for (const change of [
+		(r) => {
+			r.until = f.now;
+		},
+		(r) => {
+			r.checkedAt = f.now + 1;
+		},
+		(r) => {
+			r.checkedAt = scope.start - 1;
+		},
+		(r) => {
+			r.until = String(r.until);
+		},
+		(r) => {
+			r.extra = 1;
+		},
+		(r) => {
+			delete r.branch;
+		},
+	]) {
+		const altered = releaseReceipt(f, scope, (r) =>
+			change(Object.assign(r, record)),
+		);
+		firstPage([altered.row()]);
+		assert.throws(
+			() =>
+				open().parent(
+					env,
+					(k) => replies.get(k),
+					() => 60_000,
+				),
+			invalid,
+		);
+	}
+	const padded = releaseReceipt(
+		f,
+		scope,
+		(r) => Object.assign(r, record),
+		(v) => JSON.stringify(v) + " ",
+	);
+	firstPage([padded.row()]);
+	assert.throws(
+		() =>
+			open().parent(
+				env,
+				(k) => replies.get(k),
+				() => 60_000,
+			),
+		invalid,
+	);
+	// Even authentic v1 cannot be used here, alone or paired with a new proof.
+	const old = releaseReceipt(f, scope);
+	for (const items of [[old.row()], [issue, old.row()], [row()]]) {
+		f.responses.set(route + 1, items);
+		assert.throws(
+			() =>
+				open().parent(
+					env,
+					(k) => replies.get(k),
+					() => 60_000,
+				),
+			invalid,
+		);
+	}
+	const full = [
+		...Array.from({ length: 19 }, (_, n) => row(10 + n, "other")),
+		issue,
+	];
+	f.responses.set(route + 1, full);
+	assert.throws(() => parent(), invalid); // missing page after a full result
+	f.responses.set(route + 2, [row()]);
+	parent();
+	f.responses.set(route + 2, [row(), row(1002)]);
+	assert.throws(() => parent(), invalid);
+	f.responses.delete(route + 2);
+	firstPage([row()]);
+	f.pageLinks = () => '<next>; rel="next"';
+	assert.throws(() => parent(), invalid);
+	delete f.pageLinks;
+	for (const key of [
+		"GITHUB_ACTOR_ID",
+		"GITHUB_RUN_ID",
+		"GITHUB_RUN_ATTEMPT",
+		"GITHUB_SHA",
+		"GITHUB_REF_PROTECTED",
+		"GITHUB_WORKFLOW_REF",
+	]) {
+		const saved = env[key];
+		env[key] += "0";
+		assert.throws(() => parent(), invalid, key);
+		env[key] = saved;
+	}
+	for (const patch of [
+		{ total_count: 2 },
+		{ total_count: 0 },
+		{ workflow_runs: [] },
+		{ workflow_runs: [original, { ...original, id: original.id + 1 }] },
+		...[
+			{ run_attempt: 2 },
+			{ head_sha: "f".repeat(40) },
+			{ status: "cancelled" },
+			{ conclusion: "failure" },
+			{ id: 5 },
+			{ actor: { id: 9 } },
+			{ triggering_actor: { id: 9 } },
+			{ event: "push" },
+			{ head_branch: "other" },
+			{ workflow_id: 56 },
+			{ head_repository: { full_name: "other" } },
+			{ path: "other" },
+		].map((fields) => ({ workflow_runs: [{ ...original, ...fields }] })),
+	]) {
+		let lists = 0;
+		assert.throws(
+			() =>
+				open().parent(
+					env,
+					(key) => {
+						if (key !== proof.path) return replies.get(key);
+						lists++;
+						return { ...list, ...patch };
+					},
+					() => 60_000,
+				),
+			invalid,
+		);
+		assert.equal(lists, 1);
+	}
+	assert.throws(
+		() =>
+			parent(() => {
+				throw Error("lost");
+			}),
+		invalid,
+	);
+	assert.throws(
+		() =>
+			clock.parent(
+				env,
+				(k) => replies.get(k),
+				() => 0,
+			),
+		invalid,
+	);
+	assert.notEqual(f.executorSha, "f".repeat(40));
+	f.responses.get("branches/main").commit.sha = "f".repeat(40);
+	assert.throws(() => parent(), invalid);
+});
+
+test("first receipt new network proof binds both independent keys, native ID, exact text and review; neither signature supplies V1", (t) => {
+	const { f, scope, env, signed } = receiptCase(t, "prepare");
+	const { verifyFirstNetwork, checkFirstNetworkRecord } = isolatedScope;
+	const make = (change, other) =>
+		networkReceipt(
+			{ ...f, responses: new Map(f.responses) },
+			scope,
+			change,
+			other,
+		);
+	const { locked, baseline, issue, run, record } = signed;
+	assert.equal(Buffer.byteLength(locked.networkEvidence), 1130);
+	assert.equal(Buffer.byteLength(JSON.stringify(record)), 1014);
+	for (const p of [
+		undefined,
+		null,
+		"1000000102",
+		0,
+		-1,
+		1.5,
+		Number.MAX_SAFE_INTEGER + 1,
+	]) {
+		const other = make((v) => {
+			v.p = p;
+		});
+		assert.throws(() =>
+			verifyFirstNetwork(scope, other.locked.networkEvidence, f.now),
+		);
+	}
+	const page = (rows) => f.responses.set(baseline.route + 1, rows);
+	const direct = "issues/comments/" + locked.networkEvidenceId;
+	const check = () =>
+		checkFirstNetworkRecord(scope, locked, f.get, () => f.now);
+	const atFreeze = () =>
+		reviewedPrepareClock(
+			f.executorSha,
+			scope.configurationVersion,
+			scope.reviewId,
+			scope.applyDeadline,
+			env,
+		).parent(
+			env,
+			(k) => baseline.replies.get(k),
+			() => 60000,
+		);
+	page([issue]);
+	const certified = check();
+	assert.equal(certified.until, scope.applyDeadline);
+	assert.deepEqual(f.reads.slice(-2), [direct, "branches/main"]);
+	const count = f.reads.length;
+	certified.check();
+	certified.check();
+	assert.equal(f.reads.length, count);
+	const originalBranch = f.responses.get("branches/main");
+	for (const other of [
+		undefined,
+		{ ...originalBranch, protected: undefined },
+		{ ...originalBranch, protected: false },
+		{ ...originalBranch, name: "other" },
+		{ ...originalBranch, commit: { sha: f.reviewedHead } },
+	]) {
+		f.responses.set("branches/main", other);
+		assert.throws(check);
+	}
+	f.responses.set("branches/main", originalBranch);
+	assert.throws(() => atFreeze(), invalid);
+	for (const rows of [
+		[],
+		[run],
+		[issue, issue],
+		[issue, run],
+		[issue, baseline.row(991, issue.body)],
+		[baseline.row(991, issue.body)],
+		[{ ...issue, issue_url: issue.issue_url + "1" }],
+		[{ ...issue, body: issue.body + " " }],
+		[{ ...issue, updated_at: run.created_at }],
+		Array.from({ length: 20 }, (_, i) => baseline.row(1 + i, "other")),
+	]) {
+		page(rows);
+		assert.throws(check);
+	}
+	page([issue]);
+	f.responses.delete(direct);
+	assert.throws(check);
+	f.responses.set(direct, { ...issue, body: "changed" });
+	assert.throws(check);
+	page([issue, run]);
+	f.responses.set(direct, issue);
+	assert.throws(() => atFreeze(), invalid); // wrong projection expiry
+	const matching = reviewedPrepareClock(
+		f.executorSha,
+		scope.configurationVersion,
+		scope.reviewId,
+		record.expiresAt,
+		env,
+	);
+	matching.parent(
+		env,
+		(k) => baseline.replies.get(k),
+		() => 60000,
+	); // Freeze only consumes the public signatures
+	let lists = 0;
+	assert.throws(
+		() =>
+			matching.parent(
+				env,
+				(k) =>
+					k === baseline.path && ++lists === 2
+						? { ...baseline.list, total_count: 2 }
+						: baseline.replies.get(k),
+				() => 60000,
+			),
+		invalid,
+	);
+	for (const mutate of [
+		(r) => {
+			r.nodes = 3;
+		},
+		(r) => {
+			r.round = 2;
+		},
+		(r) => {
+			r.executor = r.reviewedHead;
+		},
+		(r) => {
+			r.reviewId = "0".repeat(64);
+		},
+		(r) => {
+			r.prepared.attempt = 2;
+		},
+		(r) => {
+			r.until = f.now;
+		},
+		(r) => {
+			r.observedAt = f.mergedAt - 1;
+		},
+		(r) => {
+			r.expiresAt++;
+		},
+		(r) => {
+			r.sameSources = true;
+		},
+		(r) => {
+			r.networkEvidenceId = 990;
+		},
+		...Object.keys(record)
+			.filter((k) => record[k] === true)
+			.map((k) => (r) => {
+				r[k] = false;
+			}),
+	]) {
+		const altered = make(mutate);
+		assert.throws(() =>
+			verifyFirstNetwork(scope, altered.locked.networkEvidence, f.now),
+		);
+	}
+	assert.throws(() =>
+		verifyFirstNetwork(
+			scope,
+			make(undefined, true).locked.networkEvidence,
+			f.now,
+		),
+	);
+	assert.throws(() => verifyFirstNetwork(scope, baseline.raw, f.now));
+});
+
+test("first receipt incompatible role pins and cross-domain signatures fail closed before delivery", async () => {
+	for (const [name, peer] of [
+		["networkSpki", "spki"],
+		["networkSpki", "releaseSpki"],
+		["releaseSpki", "spki"],
+	]) {
+		const changed = await isolatedSubmission(undefined, (pin) => {
+			pin[name] = pin[peer];
+		});
+		const f = firstSubmissionFixture();
+		assert.throws(
+			() => changed.readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now),
+			invalid,
+		);
+	}
+});
+
+for (const kind of ["exact", "short", "no wait"]) {
+	test(
+		"first receipt precheck reserves both scans and all three final reads " +
+			kind,
+		(t) => {
+			const { f, scope, env, proof, signed } = receiptCase(t, "precheck");
+			const { issue, run, record, sealed } = signed;
+			const { route, row } = proof;
+			const waiting = kind === "no wait";
+			const full = [
+				...Array.from({ length: 19 }, (_, i) => row(i + 1, "other")),
+				issue,
+			];
+			f.responses.set(route + 1, waiting ? [issue] : full);
+			f.responses.set(route + 2, [run]);
+			const sleep = t.mock.method(Atomics, "wait", () =>
+				assert.fail("wait before reserving the remaining reads"),
+			);
+			let rechecks = 0;
+			const seen = publicAnswers(f, waiting ? 5 : kind === "exact" ? 7 : 6);
+			const check = () =>
+				isolatedScope.firstSubmissionReceipt(
+					scope,
+					env,
+					record.expiresAt,
+					() => {
+						rechecks++;
+					},
+					{ ...sealed.input, observedAt: record.observedAt },
+				);
+			if (kind === "exact") {
+				assert.equal(check(), proof.raw);
+				assert.equal(rechecks, 1);
+				assert.equal(seen.length, 7);
+				assert.equal(seen.filter((key) => key === route + 2).length, 2);
+			} else {
+				assert.throws(check, invalid);
+				assert.equal(rechecks, 0);
+				assert.deepEqual(seen, [route + 1]);
+			}
+			assert.equal(sleep.mock.callCount(), 0);
+		},
+	);
+}
+
+test("first receipt precheck waits only for a missing receipt after authenticating the fixed proof and rechecks before output", (t) => {
+	const { f, scope, env, proof, signed } = receiptCase(t, "precheck");
+	const { issue, record, sealed } = signed;
+	const { route, row, raw } = proof;
+	const page = (rows) => f.responses.set(route + 1, rows && [issue, ...rows]);
+	const sleep = t.mock.method(Atomics, "wait", (_memory, index, value, ms) => {
+		assert.equal(index, 0);
+		assert.equal(value, 0);
+		assert.equal(ms, 10_000);
+		page([row()]);
+		return "timed-out";
+	});
+	let scans = 0;
+	const check = (
+		fn = () => {
+			scans++;
+		},
+	) =>
+		isolatedScope.firstSubmissionReceipt(scope, env, record.expiresAt, fn, {
+			...sealed.input,
+			observedAt: record.observedAt,
+		});
+	const old = releaseReceipt(f, scope);
+	assert.throws(
+		() =>
+			isolatedScope.firstSubmissionReceipt(
+				scope,
+				env,
+				record.expiresAt,
+				() => {},
+			),
+		invalid,
+	);
+	page([old.row()]);
+	assert.throws(() => check(), invalid);
+	assert.equal(sleep.mock.callCount(), 0);
+	page([]);
+	assert.equal(check(), raw);
+	assert.equal(scans, 1);
+	assert.equal(sleep.mock.callCount(), 1);
+	for (const rows of [[row(1001, raw + "\n")], [row(), row(1002)], null]) {
+		page(rows);
+		assert.throws(() => check(), invalid);
+	}
+	f.responses.delete(route + 1);
+	assert.throws(() => check(), invalid);
+	page([row()]);
+	assert.throws(() => check(() => page([row(1002)])), invalid);
+	page([row()]);
+	const { pr, link } = submissionAssociation(f);
+	assert.throws(
+		() =>
+			check(() => {
+				pr.base.sha = f.submission.base;
+				link.base.sha = f.submission.base;
+			}),
+		invalid,
+	);
+	pr.base.sha = f.submission.install;
+	link.base.sha = f.submission.install;
+	assert.equal(check(), raw);
+	assert.throws(
+		() =>
+			check(() => {
+				throw Error("source changed");
+			}),
+		invalid,
+	);
+	page([row()]);
+	assert.throws(
+		() =>
+			check(() => {
+				f.responses.get("branches/main").protected = false;
+			}),
+		invalid,
+	);
+	page([]);
+	t.mock.method(process, "uptime", () => 510);
+	assert.throws(() => check(), invalid);
+	assert.equal(sleep.mock.callCount(), 1);
+});
+
+test("first receipt precheck cannot wait on a missing seal, changed source, switched ID or conflicting receipt", (t) => {
+	const { f, scope, env, signed } = receiptCase(t, "precheck");
+	const { issue, run, record, sealed, baseline } = signed;
+	const route = baseline.route + 1;
+	const page = (rows) => f.responses.set(route, rows);
+	let observed;
+	const sleep = t.mock.method(Atomics, "wait", () => {
+		page(observed);
+		return "timed-out";
+	});
+	const check = (input = sealed.input, again = () => {}) =>
+		isolatedScope.firstSubmissionReceipt(scope, env, record.expiresAt, again, {
+			observedAt: record.observedAt,
+			...input,
+		});
+	for (const rows of [
+		[],
+		[run],
+		[issue, { ...issue, id: 991 }],
+		null,
+		[issue, { ...run, body: run.body + "\n" }],
+	]) {
+		page(rows);
+		assert.throws(() => check(), invalid);
+	}
+	page([issue]);
+	assert.throws(
+		() =>
+			check({
+				...sealed.input,
+				source: { ...sealed.input.source, resourceVersion: "999" },
+			}),
+		invalid,
+	);
+	assert.throws(
+		() => check({ ...sealed.input, observedAt: record.observedAt + 1 }),
+		invalid,
+	);
+	assert.equal(sleep.mock.callCount(), 0);
+	observed = [{ ...issue, id: 991, url: issue.url.replace("990", "991") }, run];
+	assert.throws(() => check(), invalid);
+	assert.equal(sleep.mock.callCount(), 1);
+	page([issue]);
+	observed = [issue, run];
+	assert.equal(check(), baseline.raw);
+	assert.equal(sleep.mock.callCount(), 2);
+	assert.deepEqual(isolatedScope.currentNetworkRecord(scope), {
+		networkEvidenceId: issue.id,
+		networkEvidence: issue.body,
+	});
+	for (const fault of [
+		() => page([issue]),
+		() => page([run]),
+		() => page([{ ...issue, body: issue.body + " " }, run]),
+		() => {
+			throw Error("revoked");
+		},
+	]) {
+		page(observed);
+		assert.throws(() => check(sealed.input, fault), invalid);
+	}
+	assert.equal(sleep.mock.callCount(), 2);
+});
+
+test("first delivery Prepare advances only the recorded allocation and respects an earlier real limit", (t) => {
+	const { f, env, scope, signed, proof } = receiptCase(
+		t,
+		"prepare",
+		false,
+		at(37, 8),
+	);
+	for (const [name, boundary] of [
+		["freeze", at(37, 10)],
+		["dispatch", at(37, 20)],
+		["freezeOutput", at(37, 49)],
+		["resolve", at(37, 55)],
+		["resolveOutput", at(39, 0)],
+	]) {
+		for (const earlier of [0, minute]) {
+			const clock = reviewedPrepareClock(
+				f.executorSha,
+				scope.configurationVersion,
+				scope.reviewId,
+				name === "dispatch"
+					? signed.record.expiresAt
+					: scope.applyDeadline - earlier,
+				env,
+			);
+			if (name === "dispatch") {
+				assert.throws(() => clock.dispatch(), invalid);
+				const narrowed = releaseReceipt(f, scope, (row) =>
+					Object.assign(row, proof.record, {
+						until: scope.applyDeadline - earlier,
+					}),
+				);
+				f.responses.set(proof.route + 1, [signed.issue, narrowed.row()]);
+				clock.parent(
+					env,
+					(key) => proof.replies.get(key),
+					() => 60_000,
+				);
+			}
+			t.mock.timers.setTime(boundary - earlier - 1);
+			clock[name]();
+			t.mock.timers.setTime(boundary - earlier);
+			assert.throws(() => clock[name](), invalid);
+			t.mock.timers.setTime(f.now);
+		}
+	}
+});
+
+for (const action of ["precheck", "publish", "apply"]) {
+	test(
+		"first delivery checks both reviewed trees without a historical PR ref in " +
+			action,
+		(t) => {
+			const dir = fs.realpathSync(
+				fs.mkdtempSync(join(tmpdir(), "p3-execution-")),
+			);
+			t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+			const f = firstSubmissionFixture({
+				number: action === "publish" ? otherPr : fixturePr,
+			});
+			const reference = readReviewedP3Scope(
+				f.get,
+				f.executorSha,
+				action,
+				f.now,
+			);
+			f.reads.length = 0;
+			const history = historyFixture(dir, f);
+			f.supplier = supplyApplyHistory;
+			protectedTree(t, f, undefined, undefined, history.run);
+			const left = action === "apply" ? 47 : action === "precheck" ? 7 : 6;
+			// One short (including this first response) must fail before Git
+			// transfers a pack or reads any protected delivery.
+			f.quota = () => "200 core 60 " + (left - 1);
+			assert.throws(() => initialScope(f.executorSha, action), invalid);
+			assert.deepEqual(f.reads, probeRoutes(f).slice(0, 1));
+			assert.equal(history.calls.length, 0);
+			f.reads.length = 0;
+			f.quota = (route) =>
+				"200 core 60 " + (left - probeRoutes(f).indexOf(route));
+			const scope = initialScope(f.executorSha, action);
+			assert.deepEqual(scope, reference);
+			assert.deepEqual(f.reads, probeRoutes(f));
+			assert.equal(
+				history.calls.filter((c) => c.args.includes("fetch")).length,
+				1,
+			);
+			assert.deepEqual(
+				history.calls.flatMap((c) =>
+					c.args.filter((entry) => entry.startsWith("refs/pull/")),
+				),
+				["refs/pull/" + f.submission.number + "/head:refs/check/head"],
+			);
+			assert(isolatedScope.isFirstSuccessor(scope));
+			assert.equal(scope.merge, f.submission.predecessor);
+			if (action !== "apply") return;
+			const original = {
+				clusterUid: f.clusterUid,
+				namespaceUid: f.namespaceUid,
+				installationId: f.installationId,
+				configurationVersion: scope.configurationVersion,
+				materialVersion: scope.materialVersion,
+				templateId: "codex",
+				validFrom: at(21, 8),
+				expiresAt: at(41, 10),
+			};
+			const { trialUseUntil } = isolatedScope;
+			const prior = Date.now();
+			t.mock.timers.setTime(original.expiresAt);
+			assert.throws(() => trialUseUntil(undefined, original), invalid);
+			assert.throws(() => trialUseUntil({ ...scope }, original), invalid);
+			assert.equal(trialUseUntil(scope, original), at(43, 55));
+			for (const diff of [
+				{ clusterUid: f.namespaceUid },
+				{ namespaceUid: f.clusterUid },
+				{ installationId: f.namespaceUid },
+				{ configurationVersion: scope.materialVersion },
+				{ materialVersion: scope.configurationVersion },
+				{ templateId: "unexpected" },
+				{ expiresAt: scope.measurement.reservedAt },
+				{ expiresAt: at(41, 10) + 1 },
+				{ validFrom: at(21, 6) },
+				{ validFrom: scope.measurement.reservedAt + 1 },
+			])
+				assert.throws(
+					() => trialUseUntil(scope, { ...original, ...diff }),
+					invalid,
+				);
+			t.mock.timers.setTime(scope.applyDeadline);
+			assert.throws(() => trialUseUntil(scope, original), invalid);
+			t.mock.timers.setTime(prior);
+			supplyExecutorHistory(
+				history.checkout,
+				f.executorSha,
+				f.reviewedHead,
+				scope.deadline,
+			);
+			const next = executorScope(f, "pending");
+			assert.equal(next.reviewId, scope.reviewId);
+			assert.deepEqual(next.measurement, scope.measurement);
+			assert.deepEqual(f.reads, [...probeRoutes(f), ...probeRoutes(f)]);
+			f.submission.bytes[0] ^= 1;
+			assert.throws(() => executorScope(f, "final"), invalid);
+		},
+	);
+}
+
+test("first delivery copies only pristine Git inputs and keeps every index, object, ref and worktree private", (t) => {
+	const originals = pristineHistories((cleanup) => t.after(cleanup));
+	const root = fs.mkdtempSync(join(tmpdir(), "p3-copies-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	let builds = 0;
+	const copy = (name) => {
+		const dir = join(root, name);
+		fs.mkdirSync(dir, { mode: 0o700 });
+		return createHistory(dir, firstSubmissionFixture(), {
+			prepare: (path, f, profile, build) =>
+				originals(path, f, profile, () => {
+					builds++;
+					return build();
+				}),
+		});
+	};
+	const a = copy("a");
+	const b = copy("b");
+	const { merge } = a.ids;
+	const files = [
+		["source", ".git/refs/pull/" + fixturePr + "/head"],
+		["source", ".git/index"],
+		["bootstrap", ".git/index"],
+		["checkout", ".git/index"],
+		["checkout", ".git/objects/" + merge.slice(0, 2) + "/" + merge.slice(2)],
+		["checkout", "deploy/ack/app"],
+	];
+	const before = files.map(([repo, path]) => {
+		const name = join(a[repo], path);
+		const bytes = fs.readFileSync(name);
+		fs.chmodSync(name, 0o600);
+		fs.writeFileSync(name, "changed");
+		return bytes;
+	});
+	a.ids.merge = "";
+	a.calls.push("changed");
+	fs.writeFileSync(join(a.source, ".git/FETCH_HEAD"), "changed");
+	const c = copy("c");
+	assert.equal(builds, 1);
+	for (const instance of [b, c]) {
+		assert.equal(instance.ids.merge, merge);
+		assert.deepEqual(instance.calls, []);
+		const dirs = [instance.source, instance.bootstrap, instance.checkout];
+		for (const dir of dirs) {
+			assert(!fs.existsSync(join(dir, ".git/FETCH_HEAD")));
+			assert(!fs.existsSync(join(dir, ".git/objects/info/alternates")));
+			assert.deepEqual(fs.readdirSync(join(dir, ".git/objects/pack")), []);
+		}
+	}
+	for (const [i, [repo, path]] of files.entries()) {
+		const inodes = new Set();
+		for (const instance of [a, b, c]) {
+			const name = join(instance[repo], path);
+			const stat = fs.lstatSync(name, { bigint: true });
+			assert(stat.isFile() && stat.nlink === 1n);
+			inodes.add(stat.ino);
+			if (instance !== a) assert.deepEqual(fs.readFileSync(name), before[i]);
+		}
+		assert.equal(inodes.size, 3);
+	}
+	// A changed input must take the construction path, never the snapshot.
+	const fresh = new Error("distinct construction");
+	for (const change of [
+		(f) => (f.bytes[0] ^= 1),
+		(f) => (f.previous.bytes[0] ^= 1),
+		(f) => (f.interrupted.bytes[0] ^= 1),
+		(f) => (f.submission.bytes[0] ^= 1),
+		(f) => (f.withGate = true),
+		(f) => (submissionAssociation(f).gate.conclusion = "failure"),
+	]) {
+		const f = firstSubmissionFixture();
+		change(f);
+		const dir = fs.mkdtempSync(join(root, "new-"));
+		assert.throws(
+			() =>
+				originals(dir, f, ["executor", false], () => {
+					throw fresh;
+				}),
+			(error) => error === fresh,
+		);
+	}
+});
+
+test("first delivery verifies both complete tree differences and all original histories", (t) => {
+	const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-execution-")));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const f = firstSubmissionFixture();
+	const history = historyFixture(dir, f, { standalone: true });
+	const {
+		base,
+		validator,
+		previousHead,
+		measuredMerge,
+		preserved,
+		corrected,
+		integrated,
+		pilot,
+		pilotTree,
+		revised,
+		predecessor,
+		predecessorTree,
+		priorReview,
+		install,
+		stoppedExecution,
+		previousExecution,
+		previousExecutionTree,
+		previousReview,
+		previousFiles,
+		successorFiles,
+		file,
+	} = f.submission;
+	const { reviewedHead, executorSha } = f;
+	// Only this private origin contains the retired review branch. Verify
+	// that the fixture preserves H/R/Q/U/V/W, without making the successor
+	// depend on a GitHub ref for any previous PR.
+	const old = history.ids;
+	const inspect = (...args) => fixtureGit(history.source, ...args);
+	for (const [commit, parents, tree] of [
+		[old.previousHead, [old.measured], old.previousTree],
+		[old.preserved, [old.validator, old.previousHead], old.preservedTree],
+		[old.corrected, [old.preserved], old.correctedTree],
+		[old.integrated, [old.pilot, old.corrected], old.integratedTree],
+		[old.revised, [old.integrated], old.revisedTree],
+		[old.priorReview, [old.base, old.revised], old.predecessorTree],
+		[old.predecessor, [old.base], old.predecessorTree],
+		[old.previousExecution, [old.predecessor], old.previousExecutionTree],
+		[old.previousReview, [old.predecessor], old.previousExecutionTree],
+		[old.stoppedExecution, [old.previousExecution], old.stoppedTree],
+		[old.stoppedReview, [old.previousExecution], old.stoppedTree],
+		[old.install, [old.stoppedExecution], old.installTree],
+		[old.head, [old.install], old.tree],
+		[old.merge, [old.install], old.tree],
+	]) {
+		assert.equal(
+			inspect("rev-parse", commit + "^@", commit + "^{tree}"),
+			[...parents, tree].join("\n"),
+		);
+	}
+	assert.equal(
+		inspect("rev-list", "--full-history", old.priorReview, "--", file),
+		[old.priorReview, old.integrated, old.preserved, old.previousHead].join(
+			"\n",
+		),
+	);
+	assert.equal(
+		inspect("rev-list", old.priorReview, "--", file),
+		old.previousHead,
+	);
+	for (const [from, count] of [
+		[old.revised, 7],
+		[old.integrated, 7],
+		[old.corrected, 18],
+		[old.preserved, 19],
+		[old.base, 24],
+		[old.pilot, 26],
+		[old.validator, 32],
+		[old.previousHead, 54],
+		[old.measured, 57],
+	]) {
+		const diff = (to) =>
+			inspect(
+				"diff-tree",
+				"-r",
+				"--no-renames",
+				"--no-commit-id",
+				"--no-abbrev",
+				from,
+				to,
+			);
+		const retained = diff(old.priorReview);
+		assert.equal(retained.split("\n").length, count);
+		assert.equal(diff(old.predecessor), retained);
+	}
+	assert.notEqual(old.previousExecution, old.previousReview);
+	assert.notEqual(old.head, old.merge);
+	for (const ref of [
+		old.previousExecution,
+		old.previousReview,
+		old.head,
+		old.merge,
+	]) {
+		for (const mode of [[], ["--full-history"]])
+			assert.equal(
+				inspect("rev-list", ...mode, ref, "--", file),
+				old.predecessor,
+			);
+		const paths = (from) =>
+			inspect(
+				"diff-tree",
+				"-r",
+				"--no-renames",
+				"--no-commit-id",
+				"--name-only",
+				from,
+				ref,
+			).split("\n");
+		if ([old.previousExecution, old.previousReview].includes(ref))
+			assert.deepEqual(paths(old.predecessor), previousFiles);
+		if (ref === old.merge || ref === old.head) {
+			assert.deepEqual(paths(old.install), successorFiles);
+			assert.equal(paths(old.base).length, 38);
+			assert.equal(paths(old.pilot).length, 38);
+			assert.equal(paths(old.validator).length, 44);
+			assert.equal(paths(old.measured).length, 69);
+		}
+	}
+	// Capture this one immutable Git graph. Change exactly one subsequent
+	// reply per case. The PR, Gate, clock and main readers always run anew.
+	const records = new Map();
+	let change;
+	let changed;
+	protectedTree(t, f, undefined, undefined, (args, options) => {
+		const key = JSON.stringify(args);
+		if (!records.has(key)) records.set(key, history.run(args, options));
+		const result = records.get(key);
+		const replacement = change?.(args, result.toString());
+		if (replacement === undefined) return result;
+		changed = replacement !== result.toString();
+		return Buffer.isBuffer(result) ? Buffer.from(replacement) : replacement;
+	});
+	const check = () => executorScope(f, "pending");
+	const current = check();
+	assert.equal(current.executorSha, executorSha);
+	const { pr, link } = submissionAssociation(f);
+	assert.equal(current.merge, predecessor);
+	assert.equal(current.submissionPr, fixturePr);
+	for (const wrong of [
+		predecessor,
+		previousReview,
+		base,
+		pilot,
+		validator,
+		measuredMerge,
+	]) {
+		pr.base.sha = wrong;
+		assert.throws(check, invalid);
+		link.base.sha = wrong;
+		assert.throws(check, invalid);
+		pr.base.sha = install;
+		assert.throws(check, invalid);
+		link.base.sha = install;
+	}
+	moveAssociation(f, otherPr);
+	const next = check();
+	assert.notEqual(next.reviewId, current.reviewId);
+	assert.equal(
+		next.reviewId,
+		readReviewedP3Scope(f.get, executorSha, "pending", f.now).reviewId,
+	);
+	moveAssociation(f, fixturePr);
+	assert.equal(check().reviewId, current.reviewId);
+	const parent = (id, transform) => (args, text) =>
+		args.includes(id + "^@") && args.includes(id + "^{tree}")
+			? transform(text)
+			: undefined;
+	const historyChange = (id, name) => (args, text) =>
+		args.includes("rev-list") && args.includes(id) && args.at(-1) === name
+			? text + measuredMerge + "\n"
+			: undefined;
+	const difference = (from, to, transform) => (args, text) =>
+		args.includes("diff-tree") && args.at(-3) === from && args.at(-2) === to
+			? transform(text)
+			: undefined;
+	const roots = [executorSha, reviewedHead];
+	const retired = [
+		previousHead,
+		preserved,
+		corrected,
+		integrated,
+		revised,
+		priorReview,
+		previousReview,
+	];
+	const lineages = [
+		measuredMerge,
+		validator,
+		pilot,
+		base,
+		predecessor,
+		...retired,
+	];
+	const initialPairs = [
+		[base, predecessor],
+		[predecessor, previousExecution],
+		[previousExecution, stoppedExecution],
+		...roots.flatMap((root) => [
+			[previousExecution, root],
+			[stoppedExecution, root],
+			[install, root],
+			[predecessor, root],
+			[base, root],
+			[pilot, root],
+			[validator, root],
+			[measuredMerge, root],
+		]),
+	];
+	const replaceRow = (from, to, name, edit) =>
+		difference(from, to, (text) => {
+			const rows = text.split("\0");
+			const entry = rows.indexOf(name) - 1;
+			assert(entry >= 0);
+			rows[entry] = edit(rows[entry]);
+			return rows.join("\0");
+		});
+	const faults = [
+		parent(measuredMerge, (v) =>
+			v.replace(f.submission.measuredTree, previousHead),
+		),
+		parent(validator, (v) => v.replace(measuredMerge, previousHead)),
+		parent(validator, (v) =>
+			v.replace(f.submission.validatorTree, executorSha),
+		),
+		parent(pilot, (v) => v.replace(validator, measuredMerge)),
+		parent(pilot, (v) => v.replace(pilotTree, executorSha)),
+		parent(base, (v) => v.replace(pilot, validator)),
+		parent(base, (v) => v + measuredMerge + "\n"),
+		parent(base, (v) => v.replace(f.submission.baseTree, executorSha)),
+		parent(predecessor, (v) =>
+			v.replace(predecessorTree, f.submission.baseTree),
+		),
+		parent(predecessor, (v) => v.replace(base, pilot)),
+		parent(predecessor, (v) => v.replace(base + "\n", "")),
+		parent(predecessor, (v) =>
+			v.replace(base + "\n", base + "\n" + revised + "\n"),
+		),
+		parent(previousExecution, (v) => v.replace(predecessor, base)),
+		parent(previousExecution, (v) =>
+			v.replace(previousExecutionTree, predecessorTree),
+		),
+		parent(previousExecution, (v) => v.replace(predecessor + "\n", "")),
+		parent(previousExecution, (v) => base + "\n" + v),
+		...roots.flatMap((id) => [
+			parent(id, (v) => v.replace(install + "\n", "")),
+			parent(id, (v) =>
+				v.replace(install + "\n", install + "\n" + install + "\n"),
+			),
+			parent(id, (v) =>
+				v.replace(/\n[a-f0-9]{40}\n$/u, "\n" + previousExecutionTree + "\n"),
+			),
+			parent(id, (v) =>
+				v.replace(/\n[a-f0-9]{40}\n$/u, "\n" + predecessorTree + "\n"),
+			),
+			...lineages.flatMap((other) => [
+				parent(id, (v) => v.replace(install, other)),
+				parent(id, (v) => other + "\n" + v),
+				parent(id, (v) => v.replace(install, install + "\n" + other)),
+			]),
+			// Neither order of any superseded two-parent shape qualifies.
+			...[
+				[validator, previousHead],
+				[pilot, corrected],
+				[base, revised],
+			].flatMap(([one, two]) => [
+				parent(id, (v) => v.replace(install, one + "\n" + two)),
+				parent(id, (v) => v.replace(install, two + "\n" + one)),
+			]),
+		]),
+		...[validator, pilot, base].map((id) => historyChange(id, file)),
+		...[
+			predecessor,
+			previousExecution,
+			stoppedExecution,
+			install,
+			...roots,
+		].flatMap((id) => [
+			...[false, true].flatMap((full) =>
+				[
+					"",
+					previousHead + "\n",
+					previousExecution + "\n",
+					executorSha + "\n",
+					predecessor + "\n" + measuredMerge + "\n",
+				].map(
+					(wrong) => (args) =>
+						args.includes("rev-list") &&
+						args.includes(id) &&
+						args.at(-1) === file &&
+						args.includes("--full-history") === full
+							? wrong
+							: undefined,
+				),
+			),
+			...["100755", "other", "wrong object"].map((fault) => (args, text) => {
+				if (
+					!args.includes("ls-tree") ||
+					args.at(-3) !== id ||
+					args.at(-1) !== file
+				)
+					return;
+				return fault === "100755"
+					? text.replace("100644", fault)
+					: fault === "other"
+						? text.replace(file, fault)
+						: text.replace(f.submission.blob, previousHead);
+			}),
+		]),
+		...[
+			".github/p3-release-6045.json",
+			".github/p3-remaining-6045.json",
+			interruptedFile,
+			measurementFile,
+		].flatMap((name) => roots.map((id) => historyChange(id, name))),
+		parent(stoppedExecution, (v) => v.replace(previousExecution, predecessor)),
+		parent(stoppedExecution, (v) =>
+			v.replace(f.submission.stoppedTree, previousExecutionTree),
+		),
+		parent(install, (v) =>
+			v.replace(f.submission.installTree, f.submission.stoppedTree),
+		),
+		parent(install, (v) => v.replace(stoppedExecution, previousExecution)),
+		parent(install, (v) => previousExecution + "\n" + v),
+		difference(stoppedExecution, install, (v) =>
+			v.split("\0").slice(2).join("\0"),
+		),
+		difference(
+			stoppedExecution,
+			install,
+			(v) => v + v.split("\0").slice(0, 2).join("\0") + "\0",
+		),
+		...f.submission.installRows.flatMap(([name, before, after]) => [
+			replaceRow(stoppedExecution, install, name, (v) =>
+				v.replace(before, measuredMerge),
+			),
+			replaceRow(stoppedExecution, install, name, (v) =>
+				v.replace(after, measuredMerge),
+			),
+			replaceRow(stoppedExecution, install, name, (v) =>
+				v.replace("100644", "100755"),
+			),
+			difference(stoppedExecution, install, (v) => v.replace(name, "other")),
+		]),
+		...initialPairs.flatMap(([from, to]) => [
+			difference(from, to, (v) => v.replace("100644", "100755")),
+			difference(from, to, (v) => v.replace("preview-p3-scope.ts", "other.ts")),
+			replaceRow(from, to, "deploy/ack/preview-p3-scope.ts", (v) =>
+				v.replace(/[a-f0-9]{40}/u, "0".repeat(40)),
+			),
+			replaceRow(from, to, "deploy/ack/preview-p3-scope.ts", (v) =>
+				v.replace(/[a-f0-9]{40} M$/u, "0".repeat(40) + " M"),
+			),
+			difference(from, to, (v) => v.split("\0").slice(2).join("\0")),
+			difference(
+				from,
+				to,
+				(v) => v + v.split("\0").slice(0, 2).join("\0") + "\0",
+			),
+			difference(from, to, (v) => v.slice(0, -1)),
+		]),
+		...[
+			[predecessor, previousExecution, previousFiles],
+			...roots.flatMap((id) => [
+				[predecessor, id, previousFiles],
+				[previousExecution, id, successorFiles],
+				[install, id, successorFiles],
+			]),
+		].flatMap(([from, id, paths]) =>
+			paths.flatMap((name) => [
+				replaceRow(from, id, name, (v) => v.replace(" M", " A")),
+				replaceRow(from, id, name, (v) => v.replace("100644", "100755")),
+				replaceRow(from, id, name, (v) =>
+					v.replace(/[a-f0-9]{40}/u, measuredMerge),
+				),
+				replaceRow(from, id, name, (v) =>
+					v.replace(/[a-f0-9]{40} M$/u, measuredMerge + " M"),
+				),
+			]),
+		),
+		...[predecessor, ...roots].flatMap((id) => [
+			replaceRow(base, id, file, (v) => v.replace("100644", "100755")),
+			replaceRow(base, id, file, (v) =>
+				v.replace(f.submission.blob, executorSha),
+			),
+			replaceRow(base, id, file, (v) => v.replace(" A", " M")),
+		]),
+		difference(measuredMerge, validator, (v) => v.replace("100644", "100755")),
+		...[validator, ...roots].map((id) =>
+			difference(measuredMerge, id, (v) => v.replace("SKILL.md", "other.md")),
+		),
+		...[
+			[pilot, base],
+			...roots.flatMap((id) =>
+				[pilot, validator, measuredMerge].map((from) => [from, id]),
+			),
+		].flatMap(([from, to]) => [
+			difference(from, to, (v) => v.replace("PILOT-CUSTODY.md", "other.md")),
+			replaceRow(from, to, "deploy/ack/runners/PILOT-CUSTODY.md", (v) =>
+				v.replace("100644", "100755"),
+			),
+			difference(from, to, (v) =>
+				v.replace("ack-pilot-initial.test.mjs", "other.test.mjs"),
+			),
+			replaceRow(from, to, "tests/ack-pilot-initial.test.mjs", (v) =>
+				v.replace(/[a-f0-9]{40} M$/u, "0".repeat(40) + " M"),
+			),
+		]),
+		...[
+			[validator, pilot],
+			...roots.flatMap((id) => [
+				[validator, id],
+				[measuredMerge, id],
+			]),
+		].flatMap(([from, to]) => [
+			difference(from, to, (v) => v.replace("pilot-sync.ts", "other.ts")),
+			replaceRow(from, to, "deploy/ack/runners/pilot-sync.ts", (v) =>
+				v.replace(/[a-f0-9]{40} A$/u, "0".repeat(40) + " A"),
+			),
+		]),
+	];
+	for (const [index, fault] of faults.entries()) {
+		change = fault;
+		changed = false;
+		assert.throws(check, invalid, "mutation " + index);
+		assert(changed, "unreached or unchanged mutation " + index);
+	}
+	change = undefined;
+	assert.equal(check().executorSha, executorSha);
+	// Nobody may add a read of a superseded PR or its ref to this path.
+	for (const { args } of history.calls)
+		assert(!args.some((arg) => retired.some((id) => arg.includes(id))));
+	assert(!history.calls.some(({ args }) => args.includes("fetch")));
+});
+
+test("first delivery does not borrow the other root's staged blob or restart the history clock", async (t) => {
+	for (const fault of [
+		"wrong stage",
+		"prefix",
+		"anchor",
+		"second root",
+		"total",
+	]) {
+		await t.test(fault, (t) => {
+			const dir = fs.realpathSync(
+				fs.mkdtempSync(join(tmpdir(), "p3-execution-")),
+			);
+			t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+			const f = firstSubmissionFixture();
+			const history = historyFixture(dir, f);
+			f.supplier = supplyApplyHistory;
+			let elapsed = 0;
+			let changed = false;
+			t.mock.method(performance, "now", () => elapsed);
+			protectedTree(t, f, undefined, undefined, (args, options) => {
+				const output = history.run(args, options);
+				if (
+					(fault === "wrong stage" ||
+						(fault === "second root" && args[2] === history.checkout)) &&
+					args.includes("ls-files")
+				) {
+					changed = true;
+					return output.replace(" 0\t", " 1\t");
+				}
+				if (
+					fault === "prefix" &&
+					args.includes("cat-file") &&
+					args.includes("blob") &&
+					output.length === 1494
+				) {
+					changed = true;
+					return "X" + output.slice(1);
+				}
+				if (
+					fault === "anchor" &&
+					args.includes("ls-tree") &&
+					args.includes(".gitattributes")
+				) {
+					changed = true;
+					return output.replace("100644", "100755");
+				}
+				return output;
+			});
+			if (fault === "second root" || fault === "total") {
+				const scoped = initialScope(f.executorSha, "apply");
+				if (fault === "total") elapsed = 20000;
+				assert.throws(
+					() =>
+						supplyExecutorHistory(
+							history.checkout,
+							f.executorSha,
+							f.reviewedHead,
+							scoped.deadline,
+						),
+					invalid,
+				);
+				assert.throws(
+					() =>
+						supplyExecutorHistory(
+							history.checkout,
+							f.executorSha,
+							f.reviewedHead,
+							scoped.deadline,
+						),
+					invalid,
+				);
+			} else assert.throws(() => initialScope(f.executorSha, "apply"), invalid);
+			assert(changed || elapsed === 20000);
+			assert.equal(
+				history.calls.filter((call) => call.args.includes("fetch")).length,
+				1,
+			);
+			assert(
+				!history.calls.some(
+					(call) =>
+						call.path === history.checkout && call.args.includes("index-pack"),
+				),
+			);
+		});
+	}
+});
+
+test("first delivery: archive supplier cannot start another budget at the 20 second boundary", (t) => {
+	const f = firstSubmissionFixture();
+	let elapsed = 0;
+	t.mock.method(performance, "now", () => elapsed);
+	f.supplier = (merge, head, pr, end, software) => {
+		assert.deepEqual(
+			[merge, head, pr, end, software],
+			[f.executorSha, f.reviewedHead, f.submission.number, 20000, true],
+		);
+		elapsed = end;
+	};
+	protectedTree(t, f);
+	assert.throws(() => initialScope(f.executorSha, "apply"), invalid);
+	assert.equal(elapsed, 20000);
+	assert.deepEqual(f.reads, probeRoutes(f).slice(0, 1));
+});
 
 test("remaining schedule retains unallocated probe work after both policy switches", async (t) => {
 	const { f, local, env, previous } = publisherBatch(
@@ -3167,6 +8992,10 @@ test("6178 same create, two stopped groups and one full measurement through both
 	});
 	t.after(disconnect);
 	for (const fault of [
+		"first delivery after both original writes",
+		"independent measurement after both original writes",
+		"fresh four-node evidence after both original writes",
+		"target answer lost after both original writes",
 		"unchanged",
 		"new dates",
 		"configuration lost",
@@ -3177,10 +9006,26 @@ test("6178 same create, two stopped groups and one full measurement through both
 		"material reply lost",
 	]) {
 		await t.test(fault, async (t) => {
+			const firstDelivery = fault.endsWith("after both original writes");
+			const independent =
+				fault === "independent measurement after both original writes";
+			const renewed = firstDelivery && !fault.startsWith("first delivery");
+			// Only renewal fixtures need an earlier historical
+			// measurement. Keep the reservation and all reviewed times fixed.
+			const earlierMeasurement = (options) => {
+				const original = reservedMeasurement(options);
+				return { ...original, now: original.now - minute };
+			};
 			const batch = publisherBatch(
 				t,
 				undefined,
-				fault === "unchanged" ? overlapFixture : takeoverFixture,
+				firstDelivery
+					? renewed
+						? earlierMeasurement
+						: reservedMeasurement
+					: fault === "unchanged"
+						? overlapFixture
+						: takeoverFixture,
 			);
 			const { f, env, x, local } = batch;
 			const h = history(t, batch, fault);
@@ -3455,9 +9300,75 @@ test("6178 same create, two stopped groups and one full measurement through both
 				/PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE/,
 			);
 			io.verify();
+			let execution = scope;
+			if (firstDelivery) {
+				const submitted = firstSubmissionFixture({
+					execution: x.env.GITHUB_SHA,
+					namespaceUid: f.namespaceUid,
+					installationId: f.installationId,
+					clusterUid: f.clusterUid,
+					materialVersion: f.record.materialVersion,
+					configurationVersion: f.record.configurationVersion,
+				});
+				assert.deepEqual(submitted.bytes, f.bytes);
+				submitted.withGate =
+					renewed && !independent && !fault.startsWith("target answer lost");
+				batch.selectReview(submitted);
+				t.mock.timers.setTime(f.now);
+				env.GITHUB_SHA = f.executorSha;
+				execution = readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
+				if (independent) {
+					const raw = await independentMeasurement(t, h, batch, io, execution);
+					await simulateAttachment(
+						h,
+						batch,
+						io,
+						execution,
+						binding,
+						complete,
+						raw,
+					);
+					assert.equal(f.networkWrite.count, 0);
+					return;
+				}
+				const receipt = renewed
+					? await simulateAttachment(h, batch, io, execution, binding, complete)
+					: releaseReceipt(f, execution);
+				env.GITHUB_ACTOR_ID = x.env.GITHUB_ACTOR_ID = String(
+					receipt.record.actorId,
+				);
+				for (const [route, response] of receipt.replies)
+					x.replies.set(route, response);
+				assert.equal(execution.measurement.reviewId, scope.reviewId);
+				assert.notEqual(execution.reviewId, scope.reviewId);
+				assert.throws(
+					() => currentP3Scope(f.executorSha, "materials"),
+					invalid,
+				);
+				assert.throws(
+					() => currentP3Scope(f.executorSha, "configuration"),
+					invalid,
+				);
+			}
+			if (firstDelivery && !renewed) {
+				// The historical package, registry and a correctly signed v1 are
+				// retained. None can replace the current evidence in this PR.
+				assert.throws(
+					() => checkBrowserSiteBeforeImages(env),
+					/PREVIEW_INITIAL_NETWORK_INVALID/,
+				);
+				assert.equal(x.dispatches.length, 0);
+				assert.equal(x.mirrorDispatches.length, 0);
+				io.verify();
+				return;
+			}
 			env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
 			x.env.PREVIEW_SITE_PRECHECK = env.PREVIEW_SITE_PRECHECK;
 			x.env.GITHUB_RUN_ID = env.GITHUB_RUN_ID;
+			if (renewed) {
+				x.env.GH_TOKEN = "inert";
+				x.env.GITHUB_OUTPUT = join(x.env.RUNNER_TEMP, "first-daily-output");
+			}
 			const registry = x.prepareArtifacts.find(
 				(row) => row.name === "preview-registry-target-1",
 			);
@@ -3470,11 +9381,47 @@ test("6178 same create, two stopped groups and one full measurement through both
 			await x.execute();
 			assert.equal(x.dispatches.length, 1);
 			assert.equal(x.mirrorDispatches.length, 0);
+			if (renewed) {
+				assert.equal(f.contentsReads.length, 22);
+				assert.deepEqual(
+					f.contentsReads.slice(0, 11),
+					f.contentsReads.slice(11),
+				);
+				assert.equal(
+					fs.readFileSync(x.env.GITHUB_OUTPUT, "utf8"),
+					"first_daily=" +
+						selected.firstCandidate.daily.artifact +
+						" " +
+						selected.firstCandidate.daily.digest +
+						"\n",
+				);
+				f.networkWrite.lose = fault.startsWith("target answer lost");
+				const save = JSON.parse(fs.readFileSync(local.sourceFile));
+				const wrong = structuredClone(save);
+				wrong.metadata.resourceVersion = "999";
+				fs.writeFileSync(local.sourceFile, JSON.stringify(wrong));
+				assert.throws(() => publishInputs(env));
+				assert.equal(f.networkWrite.count, 0);
+				fs.writeFileSync(local.sourceFile, JSON.stringify(save));
+				if (f.networkWrite.lose) {
+					assert.throws(() => publishInputs(env), /UNCONFIRMED|UNKNOWN/u);
+					assert.equal(f.networkWrite.count, 1);
+					assert.throws(() => publishInputs(env));
+					assert.equal(f.networkWrite.count, 1);
+					return;
+				}
+			}
 			assert.equal(publishInputs(env).registryBinding.p3Stage, "install");
 			const deployment = JSON.parse(fs.readFileSync(local.secretFile));
+			if (renewed) {
+				assert.equal(f.networkWrite.count, 1);
+				assert.equal(deployment.data[firstNetworkKey], f.networkWrite.seal);
+				f.networkWrite.reads.length = 0;
+			}
 			assert(!JSON.stringify(deployment).includes(h.files.encoded));
 			assert(!JSON.stringify(deployment).includes("initialInputsSha256"));
-			const work = join(local.dir, "apply");
+			// The receipt requires a physical directory. On macOS TMPDIR can use a symlink.
+			const work = join(fs.realpathSync(local.dir), "apply");
 			fs.mkdirSync(work);
 			let received;
 			const lane = readInputs(
@@ -3487,9 +9434,27 @@ test("6178 same create, two stopped groups and one full measurement through both
 					received = v;
 				},
 			);
-			assert.equal(received.initialWindow.reviewId, scope.reviewId);
+			assert.equal(received.initialWindow.reviewId, execution.reviewId);
 			assert.equal(received.configuration, binding.packageSha256);
+			if (renewed) {
+				assert.deepEqual(f.networkWrite.reads, ["p3-deploy-input"]);
+				assert.deepEqual(
+					JSON.parse(
+						fs.readFileSync(join(lane, ".secrets/p3/p3-first-network-v1.json")),
+					),
+					f.networkWrite.value,
+				);
+			}
+			if (firstDelivery)
+				independentReceiptReads(
+					batch,
+					lane,
+					received.configuration,
+					env.AGENT_INFRA_P3_RECEIPT_IDENTITY,
+					renewed,
+				);
 			await writer(h, batch, io, lane, received.initialWindow);
+			if (renewed) await renewedHelmGates(t, batch, complete, lane, received);
 			io.verify();
 		});
 	}

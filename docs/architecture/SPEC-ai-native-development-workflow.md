@@ -112,7 +112,8 @@ GitHub native issue dependencies 是依赖权威，正文 `Blocked by` 作为投
 required、skipped 和 reason；跳过不等于通过。开发、重试和修复由人或其监督的本地 Agent 执行，
 GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 
-经授权的工作按 [AGENTS.md](../../AGENTS.md#交付方式) 分派。协调者看到新事件不代表获得接管、部署或合入权限。
+经授权的工作按 [AGENTS.md](../../AGENTS.md#交付方式) 分派。旧巡检和 Daily 验收定时任务按
+[#6017](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017) 保持停用。发现新事件不授予接管、部署或合入权限。
 确需交接时先核实授权，再按 [§5.3](#53-issue-认领与交接) 变更认领。
 一次性例外须取得负责人确认，写在对应 Issue 正文的
 「已定 / 不做」，不写进本 Spec；skill 的默认行为不能改变本仓库的 Issue → 实现与验证 → PR 流程。
@@ -211,7 +212,7 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
   YAML 中，使用固定 digest 的官方 Action 镜像，不修改上游 runtime。
 - 同仓、非 Bot、open 且非 Draft PR 在 `opened`、`reopened`、`ready_for_review` 自动运行。
   仓库 OWNER、MEMBER 或 COLLABORATOR 可以在 open PR 下发送准确的 `/review` 或 `/improve`
-  评论请求评审。其他命令、参数和 Bot 评论不触发。连续 push 不自动重跑模型。当前完整 head 没有对应运行时，由原负责主会话在有权限时请求
+  评论请求评审。其他命令、参数和 Bot 评论不触发。连续 push 不自动重跑模型。当前完整 head 没有对应运行时，原负责主会话有权限就请求
   `/review`，否则由有权限者请求。当前 head 已有对应请求或运行时沿用它，等结果再处理讨论。
   CI 只提供独立的检查结果。
 - 官方 Action 通过 API 获取 PR，不 checkout 或执行 PR 代码，不加载 PR 的配置文件或 wiki
@@ -237,8 +238,8 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
   `Automated Review Coverage` required context，不把失败改写为成功；CI、Issue Gate 和
   required conversation resolution 保持原样，人工 Approve 不是合并条件。
 - PR-Agent 不 Approve、不 Merge、不修改 branch/label，也不解决自己的线程。PR-Agent
-  原生讨论由原负责主会话逐条处理：值得改的退回实现，不改的回复理由后标为已解决；其他作者的讨论
-  留给人处理。原负责主会话在合入前确认 PR-Agent 对当前 head 的评审已完成，合入顺序见 [§9](#9-合并)。
+  原生讨论由原负责主会话逐条处理。需要改的交原开发修复并复验，不改的回复理由后标为已解决。其他作者的讨论
+  留给人处理。合入前确认 PR-Agent 对当前 head 的评审已完成，合入顺序见 [§9](#9-合并)。
   不接入自定义 repair 或 Workflow Outcome 通知。
 - 迁移时移除旧 required context 并回读剩余 Check 的 App 绑定。工作流替换合入后，用默认分支
   重新启用 `pr-agent-review.yml`，再使用后续测试 PR 核验自动 Review/Suggestions 和两个评论命令。实现 PR 的静态检查不替代
@@ -259,15 +260,18 @@ CI 或实现验证失败时，负责会话查看原生日志和评论，按 [§2
 ## 9. 合并
 
 当前 head 通过分支保护规定的检查（CI 可按 §7.2.1 豁免）且所有讨论解决后，才允许合并。
-人工事前评审和 CODEOWNER approval 都不是合并条件。同仓库、目标为默认分支的非 Draft PR
-由获授权的原负责主会话核对当前完整 head 的 PR-Agent 结果，按 [§7.3](#73-automated-pr-review) 处理讨论。
-实际缺陷仍须解决，代码改动交原开发 Worker。检查未通过时沿原事项等待，不登记 auto-merge。
-PR 写 `Closes` 且主 Issue 仍有未勾选的现场 AC 时，先给主 Issue 加 `acceptance:pending`。
-合入前回读有效认领、完整 head、自动评审、讨论状态和全部 required checks。确认条件均满足后执行
-`gh pr merge <PR> --squash --match-head-commit <已核实的完整 head SHA>`。
-GitHub 校验 expected head、required checks 和 required conversation resolution。head 变更时按新 head 复核。
+人工事前评审和 CODEOWNER approval 都不是合并条件。不再逐 PR 派独立代码评审或复审，不等独立 PASS。
+历史结论只作参考，已知缺陷和未解决的讨论仍须处理。项目要求的架构评审、部署授权和现场验收不变。
 
-原负责主会话可用 `gh pr merge <PR> --disable-auto` 撤销已有 auto-merge。
+同仓库、目标为默认分支的非 Draft PR 由原获授权主会话按 [§7.3](#73-automated-pr-review) 核实当前完整 head 的 PR-Agent 结果并处理讨论。
+等待检查时按 [§2.1](#21-五项交付规则) 接续，不登记 auto-merge。换头后重新核实。开发、测试、发布和验收 Worker 不代为合入。
+
+原获授权主会话在合入前回读主 Issue 的有效认领、PR 的完整 head、自动评审结果、讨论状态和全部 required checks。
+PR 写 `Closes` 且主 Issue 仍有未勾选的现场 AC 时，先给主 Issue 加 `acceptance:pending`。
+条件全部满足后执行 `gh pr merge <PR> --squash --match-head-commit <已核实的完整 head SHA>`。
+GitHub 校验 expected head、required checks 和 required conversation resolution。
+
+原获授权主会话可用 `gh pr merge <PR> --disable-auto` 撤销已有 auto-merge。
 `auto-merge.yml` 在检测到未解决讨论时异步撤销遗留或人工登记。异步撤销只提供补充防护，
 精确 head 的合入保障由上述原生命令提供。
 
@@ -341,7 +345,7 @@ Custom 最终镜像与 init 容器组合由原部署入口生成有界不可变�
 ### 10.2 现场 AC 签收与版本回归
 
 现场 AC（[§5.1](#51-issue-创建与确认)）不是 Issue 的关闭条件，也不阻塞依赖（[§5.4](#54-依赖)）。代码合入且非现场 AC 均有证据时
-关闭 Issue；仍有未验证的现场 AC 时带 `acceptance:pending` 关闭，PR 合入时由原负责主会话添加（[§9](#9-合并)），手动关闭时由关闭者添加。
+关闭 Issue；仍有未验证的现场 AC 时带 `acceptance:pending` 关闭，PR 合入时由原获授权主会话添加（[§9](#9-合并)），手动关闭时由关闭者添加。
 交付物本身是现场操作的 Issue 在操作完成并取证后关闭，不用该标签；它与为下游取证保持开放的验收 Issue（[§5.4](#54-依赖)）统称
 未关闭的现场 Issue，由上线负责人派验收 Worker 验证。现场 AC 写在交付该能力的 Issue 中，不新建只做现场验收的 Issue。
 
