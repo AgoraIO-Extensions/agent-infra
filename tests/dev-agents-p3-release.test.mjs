@@ -3905,10 +3905,13 @@ test("first delivery: original receipt determines the run even across a later wi
 	for (const [removed, wrongOrigin] of [
 		[measurementFile, false],
 		[".github/p3-first-submit-6045.json", false],
-		[".github/p3-first-submit-6045.json", true],
+		[".github/p3-first-submit-6045.json", "F"],
+		[".github/p3-first-submit-6045.json", "current execution"],
 	]) {
 		await t.test(
-			wrongOrigin ? "deletion followed by F cannot replace E" : removed,
+			wrongOrigin
+				? "deletion followed by " + wrongOrigin + " cannot replace E"
+				: removed,
 			async (t) => {
 				const f = await stoppedInstall(t);
 				const { facts, state, review, prefix } = f;
@@ -3926,9 +3929,12 @@ test("first delivery: original receipt determines the run even across a later wi
 							[
 								...(removed === path ? [{ sha: blob }] : []),
 								{
-									sha: wrongOrigin
-										? review.executorSha
-										: review.submission.predecessor,
+									sha:
+										wrongOrigin === "F"
+											? review.submission.previousExecution
+											: wrongOrigin
+												? review.executorSha
+												: review.submission.predecessor,
 								},
 							],
 						],
@@ -3954,6 +3960,10 @@ test("first delivery: original receipt determines the run even across a later wi
 				assert.equal(state.posts.length, revoked ? 2 : 1);
 				assert.equal(state.current.head_sha, review.executorSha);
 				assert.notEqual(state.current.head_sha, review.submission.predecessor);
+				assert.notEqual(
+					state.current.head_sha,
+					review.submission.previousExecution,
+				);
 				const current = await f.reconcile();
 				assert.equal(current.original, "in_progress");
 				await assert.rejects(f.cancel(state.id + 1));
@@ -4323,6 +4333,7 @@ test("independent measurement publisher checks the original eight and the execut
 	assert.equal(scope.executorSha, review.executorSha);
 	assert.equal(scope.submissionPr, review.submission.number);
 	assert.equal(scope.merge, review.submission.predecessor);
+	assert.notEqual(scope.executorSha, review.submission.previousExecution);
 	assert.equal(scope.measurement.mergedAt, review.mergedAt);
 	assert(isolatedScope.isFirstSuccessor(scope));
 	assert(!isolatedScope.isFirstSuccessor(structuredClone(scope)));
@@ -8689,6 +8700,7 @@ function postInstallReads(f) {
 	assert.equal(f.state.current.head_sha, review.executorSha);
 	assert.equal(f.approval.previousApply.executorSha, review.executorSha);
 	assert.notEqual(review.executorSha, review.submission.predecessor);
+	assert.notEqual(review.executorSha, review.submission.previousExecution);
 	const calls = reviewed.history.calls.map(({ args }) => args);
 	assert(calls.some((args) => args.at(-1) === review.executorSha + "^@"));
 	return calls;
@@ -8710,13 +8722,18 @@ test("first delivery: installed Apply requires its live decision before reading 
 	f.untouched();
 });
 
-test("first delivery: installed Apply rejects a substituted E or F before selection", async (t) => {
+test("first delivery: installed Apply rejects a substituted E, F or execution before selection", async (t) => {
 	for (const fault of [
 		"wrong parent",
 		"two parents",
+		"wrong F parent",
+		"two F parents",
+		"execution skips F",
+		"execution not an ancestor",
 		"F not an ancestor",
 		"wrong E object",
 		"wrong F object",
+		"wrong execution object",
 		"wrong current object",
 		"mode",
 		"changed and restored",
@@ -8727,12 +8744,13 @@ test("first delivery: installed Apply rejects a substituted E or F before select
 			const f = await currentSource(t, {
 				...successorInstall,
 				beforeOrigin({ history, run, commit }) {
-					if (fault === "F not an ancestor") {
-						run("checkout", "-qb", "sibling", history.ids.predecessor);
-						assert.equal(
-							run("merge-base", "HEAD", history.ids.merge),
-							history.ids.predecessor,
-						);
+					if (fault.endsWith("not an ancestor")) {
+						const fork =
+							fault === "F not an ancestor"
+								? history.ids.predecessor
+								: history.ids.previousExecution;
+						run("checkout", "-qb", "sibling", fork);
+						assert.equal(run("merge-base", "HEAD", history.ids.merge), fork);
 					}
 					if (!fault.endsWith("restored")) return;
 					const side = fault.startsWith("merged");
@@ -8757,12 +8775,14 @@ test("first delivery: installed Apply rejects a substituted E or F before select
 					);
 				},
 			});
-			const { predecessor, base, blob } = f.review.submission;
+			const { predecessor, previousExecution, base, blob } =
+				f.review.submission;
 			const executor = f.review.executorSha;
 			const current = f.reviewed.executorSha;
 			const target = {
 				"wrong E object": predecessor,
-				"wrong F object": executor,
+				"wrong F object": previousExecution,
+				"wrong execution object": executor,
 				"wrong current object": current,
 				mode: current,
 			}[fault];
@@ -8771,7 +8791,13 @@ test("first delivery: installed Apply rejects a substituted E or F before select
 				let changed;
 				if (args.at(-1) === executor + "^@") {
 					if (fault === "wrong parent") changed = base + "\n";
+					if (fault === "execution skips F") changed = predecessor + "\n";
 					if (fault === "two parents")
+						changed = previousExecution + "\n" + predecessor + "\n";
+				}
+				if (args.at(-1) === previousExecution + "^@") {
+					if (fault === "wrong F parent") changed = base + "\n";
+					if (fault === "two F parents")
 						changed = predecessor + "\n" + base + "\n";
 				}
 				if (
@@ -8800,7 +8826,7 @@ test("first delivery: installed Apply rejects a substituted E or F before select
 						(args) => args.includes("--full-history") && args.at(-1) === path,
 					),
 				);
-			else if (fault === "F not an ancestor")
+			else if (fault.endsWith("not an ancestor"))
 				assert(
 					calls.some(
 						(args) =>
@@ -8874,6 +8900,7 @@ test("first delivery: installed Apply verifies the v2 handover before preserving
 	const calls = postInstallReads(f);
 	for (const ref of [
 		f.review.submission.predecessor,
+		f.review.submission.previousExecution,
 		f.review.executorSha,
 		f.reviewed.executorSha,
 	])

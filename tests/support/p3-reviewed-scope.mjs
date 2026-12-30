@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import child from "node:child_process";
 import {
 	createHash,
+	createPublicKey,
 	generateKeyPairSync,
 	randomBytes,
 	randomUUID,
@@ -551,7 +552,10 @@ const priorReview = "f4e8a959a4eae6c08367334baacd6ab4a708590d";
 // Neither of these synthetic PR numbers is assigned to an Issue or a real run.
 export const fixturePr = 9071;
 export const otherPr = 9083;
-const successorFiles = [
+const previousExecution = "b443aae5267eb7d0574c0eb1c2359f514ce06314";
+const previousExecutionTree = "26bbc1b54bf388f6dd83ceefc8feb89a1469b110";
+const previousReview = "15d91f38c7668f93775185e5fcb2a46f40f6b5ed";
+const previousFiles = [
 	"deploy/ack/preview-configuration-package.ts",
 	"deploy/ack/preview-initial-network.ts",
 	"deploy/ack/preview-p3-post-install.ts",
@@ -561,6 +565,11 @@ const successorFiles = [
 	"tests/support/p3-executor-history.mjs",
 	"tests/support/p3-reviewed-scope.mjs",
 ];
+const successorFiles = previousFiles.filter(
+	(file) =>
+		file !== "deploy/ack/preview-configuration-package.ts" &&
+		file !== "deploy/ack/preview-initial-network.ts",
+);
 const validatorTree = "a734eda16d9489914a57a94720492e44ecd5c607";
 const pilot = "b212f7727e380cb641adfc0837f54c4ff7bd6fd3";
 const pilotTree = "a746d590c972865d8f23341b1f55ef3c5cfe7539";
@@ -798,6 +807,40 @@ const eBlobs = new Map([
 		"5e00958e2350f702964b08463a47d2a8f8cab350",
 	],
 ]);
+const fBlobs = new Map([
+	[
+		"deploy/ack/preview-configuration-package.ts",
+		"d169cdc2b9d4a072bd14ca79aeab0e709f11239d",
+	],
+	[
+		"deploy/ack/preview-initial-network.ts",
+		"706319965d2058065a4f7ab273c59897f35aeb5a",
+	],
+	[
+		"deploy/ack/preview-p3-post-install.ts",
+		"e5b9e8a06bfeb5fbf5232152d9b136d6fb2f0587",
+	],
+	[
+		"deploy/ack/preview-p3-scope.ts",
+		"3c96c0fcae7666a4b1c27978285fb171d14917a0",
+	],
+	[
+		"tests/dev-agents-p3-release.test.mjs",
+		"f84389bcffaa4d13801feef7dbd9d0f09631b99b",
+	],
+	[
+		"tests/preview-p3-scope.test.mjs",
+		"6d3ebe009e98a61191f777d8fc39e3956bd7c90e",
+	],
+	[
+		"tests/support/p3-executor-history.mjs",
+		"371df4514b8fdf07f228d5bb7f6d48c23544e151",
+	],
+	[
+		"tests/support/p3-reviewed-scope.mjs",
+		"8693a408d9ff1deef14754c1613479dd2bfe9b3b",
+	],
+]);
 const publishingKey = generateKeyPairSync("ed25519");
 const installationKey = generateKeyPairSync("ed25519");
 const oldFiles = new Map([
@@ -811,6 +854,42 @@ const oldFiles = new Map([
 	],
 ]);
 
+// Compare the untouched source with all three isolated generations before
+// substituting any keys, including in the independent receipt process.
+function checkIsolatedKeys(source, fixtures) {
+	const roles = ["spki", "networkSpki", "releaseSpki"];
+	const all = new Set();
+	for (const name of ["retiredAuthority", "previousAuthority", "ratified"]) {
+		const lines = source
+			.split("\n")
+			.filter((line) => line.startsWith("const " + name + " = Object.freeze("));
+		assert.equal(lines.length, 1);
+		const entries = [
+			...lines[0].matchAll(/\b(spki|networkSpki|releaseSpki): "([^"]+)"/gu),
+		];
+		assert.equal(entries.length, roles.length);
+		const pins = Object.fromEntries(
+			entries.map(([, role, pin]) => [role, pin]),
+		);
+		for (const role of roles) all.add(pins[role]);
+	}
+	assert.equal(all.size, 9);
+	for (const fixture of fixtures) {
+		for (const role of roles) {
+			assert(!all.has(fixture[role]));
+			all.add(fixture[role]);
+		}
+	}
+	assert.equal(all.size, 18);
+	for (const pin of all) {
+		const key = Buffer.from(pin, "base64");
+		assert.equal(key.length, 44);
+		const publicKey = createPublicKey({ type: "spki", format: "der", key });
+		assert.equal(publicKey.asymmetricKeyType, "ed25519");
+		assert.equal(publicPin({ publicKey }), pin);
+	}
+}
+
 export async function isolatedSubmission(
 	change,
 	alter,
@@ -822,10 +901,10 @@ export async function isolatedSubmission(
 	if (change || alter || alterHistory) url.search = "?case=" + randomUUID();
 	const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 	const allocation = {
-		purpose: "6045-p3-first-submit-remaining-v2",
+		purpose: "6045-p3-first-submit-remaining-v3",
 		repository: repo,
-		issue: 6192,
-		predecessorSha: predecessor,
+		issue: 6195,
+		predecessorSha: previousExecution,
 		measurement: measuredMerge,
 		reservedAt,
 		evidence: 8167967873,
@@ -861,7 +940,33 @@ export async function isolatedSubmission(
 		stopNewAt: at(41, 10),
 		expiresAt: at(44, 10),
 	};
-	alterHistory?.(previous);
+	const stopped = {
+		purpose: "6045-p3-first-submit-remaining-v2",
+		repository,
+		issue: 6192,
+		predecessorSha: predecessor,
+		...common,
+		issuedAt: at(24, 11),
+		validFrom: at(24, 12),
+		stopNewAt: at(41, 10),
+		expiresAt: at(44, 10),
+	};
+	const times = { addition: at(24, 10), execution: at(24, 20) };
+	alterHistory?.(previous, stopped, times);
+	const formerKey = generateKeyPairSync("ed25519");
+	const formerBody = JSON.stringify(stopped);
+	const former = {
+		base: predecessor,
+		spki: publicPin(formerKey),
+		networkSpki: publicPin(generateKeyPairSync("ed25519")),
+		releaseSpki: publicPin(generateKeyPairSync("ed25519")),
+		body: formerBody,
+		signature: sign(
+			null,
+			Buffer.from(formerBody),
+			formerKey.privateKey,
+		).toString("base64"),
+	};
 	const old = JSON.stringify(previous);
 	const retired = {
 		base: validator,
@@ -876,28 +981,37 @@ export async function isolatedSubmission(
 	change?.(allocation);
 	const body = JSON.stringify(allocation);
 	const pinned = {
-		base: predecessor,
+		base: previousExecution,
 		networkSpki: childNetwork ?? networkTestPin(),
 		releaseSpki: childPin ?? receiptPublicPin(),
 		spki: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
 		body,
 		signature: sign(null, Buffer.from(body), privateKey).toString("base64"),
 	};
-	alter?.(pinned, retired);
 	let loaded = false;
 	const hooks = registerHooks({
 		load(id, ctx, next) {
 			const result = next(id, ctx);
 			if (id !== url.href) return result;
-			const src = Buffer.from(result.source)
-				.toString()
+			const original = Buffer.from(result.source).toString();
+			checkIsolatedKeys(original, [retired, former, pinned]);
+			// Fault cases deliberately mutate isolated inputs only.
+			alter?.(pinned, retired, former);
+			const src = original
 				.replace(
 					/^const retiredAuthority = Object\.freeze\(\{.*\}\);$/m,
 					"const retiredAuthority = Object.freeze(" +
 						JSON.stringify(retired) +
 						");",
 				)
-				.replace('Date.parse("2026-12-29T16:07:07Z")', String(at(24, 10)));
+				.replace(
+					/^const previousAuthority = Object\.freeze\(\{.*\}\);$/m,
+					"const previousAuthority = Object.freeze(" +
+						JSON.stringify(former) +
+						");",
+				)
+				.replace('Date.parse("2026-12-29T16:07:07Z")', String(times.addition))
+				.replace('Date.parse("2026-12-29T18:27:36Z")', String(times.execution));
 			const target = /^const ratified = Object\.freeze\(\{.*\}\);$/gm;
 			assert.equal(src.match(target)?.length, 1);
 			loaded = true;
@@ -1466,10 +1580,10 @@ export function firstSubmissionFixture(options = {}) {
 		"commits/" + measuredMerge + "/pulls?per_page=2",
 	)[0];
 	const number = options.number ?? fixturePr;
-	pull.base.sha = predecessor;
+	pull.base.sha = previousExecution;
 	pull.number = number;
-	pull.body = "# Pull Request\n\nCloses #6192\n";
-	pull.head.ref = "LichKing-2234/dev-6192-p3-first-successor";
+	pull.body = "# Pull Request\n\nCloses #6195\n";
+	pull.head.ref = "LichKing-2234/dev-6195-p3-first-conditional";
 	pull.url = "https://api.github.com/repos/" + repo + "/pulls/" + number;
 	pull.html_url = "https://github.com/" + repo + "/pull/" + number;
 	pull.head.sha = reviewedHead;
@@ -1529,7 +1643,7 @@ export function firstSubmissionFixture(options = {}) {
 	for (const sha of [executorSha, reviewedHead]) {
 		responses.set("commits/" + sha, {
 			sha,
-			parents: [{ sha: predecessor }],
+			parents: [{ sha: previousExecution }],
 			commit: { tree: { sha: tree } },
 			files: structuredClone(files),
 		});
@@ -1558,6 +1672,11 @@ export function firstSubmissionFixture(options = {}) {
 			predecessor,
 			predecessorTree,
 			priorReview,
+			previousExecution,
+			previousExecutionTree,
+			previousReview,
+			previousFiles,
+			fBlobs,
 			successorFiles,
 			eBlobs,
 			changes: firstChanges,

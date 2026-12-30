@@ -14,7 +14,7 @@ import { checkArchiveProjection } from "./preview-installation.ts";
 import {
 	comparePostInstallChange, ordinaryFiles, ordinaryPackageSnapshot, previewOrdinaryDiffError, previewOrdinaryDiffPath,
 } from "./preview-ordinary-diff.ts";
-import { previousNetworkSource, isFirstSuccessor, firstSubmitPath, interruptedPath, measurementPath, p3NamespaceUidSha256, p3ScopeError, probeGitEnvironment, readP3PairOrigin, readP3PostInstallOrigin } from "./preview-p3-scope.ts";
+import { previousNetworkSource, isFirstSuccessor, firstSubmitParent, firstSubmitPath, interruptedPath, measurementPath, p3NamespaceUidSha256, p3ScopeError, probeGitEnvironment, readP3PairOrigin, readP3PostInstallOrigin } from "./preview-p3-scope.ts";
 import { assertP3InstallInputs, p3Application, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
 
 type Source = { uid: string; resourceVersion: string };
@@ -278,13 +278,14 @@ async function review(holder: Publisher) {
 			submission.materialVersion === facts.materialVersion && submission.configurationVersion === facts.configurationVersion &&
 			submission.namespaceUidSha256 === facts.namespaceUidSha256 && submission.installationSha256 === facts.installationSha256 &&
 			submission.bindingSha256 === facts.bindingSha256, previousInvalid);
-		// The permit first appeared on E. The run, review and assignment
-		// identify F even after main has advanced to the post-install rule.
+		// The permit first appeared on E and survived F unchanged. Only the
+		// reviewed child of F may be the installed run, even on a later main.
 		const addition = submission.merge;
-		assert(readGit("rev-parse", facts.executorSha + "^@") === addition &&
+		assert(readGit("rev-parse", facts.executorSha + "^@") === firstSubmitParent &&
+			readGit("rev-parse", firstSubmitParent + "^@") === addition &&
 			readGit("merge-base", "--all", facts.executorSha, executor) === facts.executorSha, previousInvalid);
 		same(firstSubmitPath, addition, facts.reviewBlob);
-		for (const ref of [addition, facts.executorSha, executor]) {
+		for (const ref of [addition, firstSubmitParent, facts.executorSha, executor]) {
 			assert(readGit("ls-tree", "-z", ref, "--", firstSubmitPath) ===
 				"100644 blob " + facts.reviewBlob + "\t" + firstSubmitPath + "\0", previousInvalid);
 		}

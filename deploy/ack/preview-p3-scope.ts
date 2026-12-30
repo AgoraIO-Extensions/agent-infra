@@ -63,11 +63,11 @@ const upstreamFiles = new Map([
 	["tests/support/pilot-sync-fixture.mjs", "A"],
 ]);
 const retiredAuthority = Object.freeze({ base: "aac49d20ff401fd992bb14bc7be84daacd5d1e82", spki: "MCowBQYDK2VwAyEAwwLDvY0zQ4avJq5oXEmjWO4sr3w3Vicz56BEjCYUo1g=", body: '{"purpose":"6045-p3-first-submit-remaining-v1","repository":"AgoraIO-Extensions/agent-infra","pr":6185,"measurement":"0a905be3136871a78e735b236cd98471e159cca1","reservedAt":1798500626183,"evidence":8167967873,"application":"510c6e9f731700ef4689ea7ead376f42ce6974b6","prepared":{"run":51381248649,"attempt":1},"deliveryStep":28,"originalIssuedAt":1798492033124,"sameUnusedAllocation":true,"templates":[{"templateId":"codex","count":1},{"templateId":"claude","count":1},{"templateId":"opencode","count":1},{"templateId":"pi","count":1}],"issuedAt":1798527400532,"validFrom":1798527400532,"expiresAt":1798603380000,"stopNewAt":1798592580000,"closeoutMs":3600000}', signature: "aXXrdM4qX6gwIBjGQ4/X6jbppNOIAaxKTSw01VLov/DWQr0uS51HAbn4zrzkCHPrF5d+AVnoTAnpFgVY+fZjAw==", releaseSpki: "MCowBQYDK2VwAyEA5dfpRL7D9nC2jIpLxy3vvxZU1YQjCu/b9wgvpBXvBP0=", networkSpki: "MCowBQYDK2VwAyEA6YnANg4JggBBFivXKoC3t79FOi4JAP+tnyKhafbtWL0=" });
-// #6185 introduced the reservation, but can never consume it. The reviewed
-// successor and its squash must each be a direct, nonempty child of E.
-const predecessor = Object.freeze({ sha: "4bcb1a3f3dcb6e793c1b39158361a1f2e68d8702", tree: "a129425210eeb5a651463b00a703f0144d4aca29", reviewed: "f4e8a959a4eae6c08367334baacd6ab4a708590d", mergedAt: Date.parse("2026-12-29T16:07:07Z") });
-const ratified = Object.freeze({ base: predecessor.sha, spki: "MCowBQYDK2VwAyEADD705eQGwLBY4sqQXUZ9bBZsG+7Euw+bTzRpOXLRbBM=", networkSpki: "MCowBQYDK2VwAyEAwnRZ4fTILr9JJLpfnte7+LygHwuKOTvbUWHc+imde3E=", releaseSpki: "MCowBQYDK2VwAyEARvYAtrfChBqtNhlOeo/b0CwrEG66+W/pxD1lzu99gVc=", body: '{"purpose":"6045-p3-first-submit-remaining-v2","repository":"AgoraIO-Extensions/agent-infra","issue":6192,"predecessorSha":"4bcb1a3f3dcb6e793c1b39158361a1f2e68d8702","measurement":"0a905be3136871a78e735b236cd98471e159cca1","reservedAt":1798500626183,"evidence":8167967873,"application":"510c6e9f731700ef4689ea7ead376f42ce6974b6","prepared":{"run":51381248649,"attempt":1},"deliveryStep":28,"originalIssuedAt":1798492033124,"sameUnusedAllocation":true,"templates":[{"templateId":"codex","count":1},{"templateId":"claude","count":1},{"templateId":"opencode","count":1},{"templateId":"pi","count":1}],"issuedAt":1798562427208,"validFrom":1798562427208,"expiresAt":1798631100000,"stopNewAt":1798620300000,"closeoutMs":3600000}', signature: "0glGM2z56Nrw1nc0UvC5coX541vz7mJg0pZ3WMsobe4SRhMar6lqgm8NDAGVDbZAVagWxNwuF+PAqayJLqZACQ==" });
-const successorFiles = new Map([
+// E is the only addition and remains the revocation anchor. F also stopped
+// before submission. Neither historical program can start this deployment.
+const permitOrigin = Object.freeze({ sha: "4bcb1a3f3dcb6e793c1b39158361a1f2e68d8702", tree: "a129425210eeb5a651463b00a703f0144d4aca29", reviewed: "f4e8a959a4eae6c08367334baacd6ab4a708590d", mergedAt: Date.parse("2026-12-29T16:07:07Z") });
+const previousAuthority = Object.freeze({ base: permitOrigin.sha, spki: "MCowBQYDK2VwAyEADD705eQGwLBY4sqQXUZ9bBZsG+7Euw+bTzRpOXLRbBM=", networkSpki: "MCowBQYDK2VwAyEAwnRZ4fTILr9JJLpfnte7+LygHwuKOTvbUWHc+imde3E=", releaseSpki: "MCowBQYDK2VwAyEARvYAtrfChBqtNhlOeo/b0CwrEG66+W/pxD1lzu99gVc=", body: '{"purpose":"6045-p3-first-submit-remaining-v2","repository":"AgoraIO-Extensions/agent-infra","issue":6192,"predecessorSha":"4bcb1a3f3dcb6e793c1b39158361a1f2e68d8702","measurement":"0a905be3136871a78e735b236cd98471e159cca1","reservedAt":1798500626183,"evidence":8167967873,"application":"510c6e9f731700ef4689ea7ead376f42ce6974b6","prepared":{"run":51381248649,"attempt":1},"deliveryStep":28,"originalIssuedAt":1798492033124,"sameUnusedAllocation":true,"templates":[{"templateId":"codex","count":1},{"templateId":"claude","count":1},{"templateId":"opencode","count":1},{"templateId":"pi","count":1}],"issuedAt":1798562427208,"validFrom":1798562427208,"expiresAt":1798631100000,"stopNewAt":1798620300000,"closeoutMs":3600000}', signature: "0glGM2z56Nrw1nc0UvC5coX541vz7mJg0pZ3WMsobe4SRhMar6lqgm8NDAGVDbZAVagWxNwuF+PAqayJLqZACQ==" });
+const previousFiles = new Map([
 	["deploy/ack/preview-configuration-package.ts", "3e4b89265da8dfb631dc4be5ef4db7fd0e678676"],
 	["deploy/ack/preview-initial-network.ts", "f5292c016da1ddebfb315ea147e18363e5ab27c5"],
 	["deploy/ack/preview-p3-post-install.ts", "5a73add3bab2404daaf45f61083e5be41b68b757"],
@@ -76,6 +76,20 @@ const successorFiles = new Map([
 	["tests/preview-p3-scope.test.mjs", "1fea7abe12e0db514c959f6727351dd6e29266d7"],
 	["tests/support/p3-executor-history.mjs", "444358c1739bc184fc0f9ac4de4261fdc2907463"],
 	["tests/support/p3-reviewed-scope.mjs", "5e00958e2350f702964b08463a47d2a8f8cab350"],
+]);
+const previousExecution = Object.freeze({
+	sha: "b443aae5267eb7d0574c0eb1c2359f514ce06314", tree: "26bbc1b54bf388f6dd83ceefc8feb89a1469b110",
+	reviewed: "15d91f38c7668f93775185e5fcb2a46f40f6b5ed", mergedAt: Date.parse("2026-12-29T18:27:36Z"),
+});
+export const firstSubmitParent = previousExecution.sha;
+const ratified = Object.freeze({ base: firstSubmitParent, spki: "MCowBQYDK2VwAyEAVI7+YWuZZdIjdywxjYhekD/S9ryk/utx22JQiHUAg48=", networkSpki: "MCowBQYDK2VwAyEA88gBneEubX82nyovJMro1xILOlrOmYU9nYYS7epNfKo=", releaseSpki: "MCowBQYDK2VwAyEAS0/ZPJtRrryG0IO5rCCT9VGXn6l5TEaoHh/p+fz38EQ=", body: '{"purpose":"6045-p3-first-submit-remaining-v3","repository":"AgoraIO-Extensions/agent-infra","issue":6195,"predecessorSha":"b443aae5267eb7d0574c0eb1c2359f514ce06314","measurement":"0a905be3136871a78e735b236cd98471e159cca1","reservedAt":1798500626183,"evidence":8167967873,"application":"510c6e9f731700ef4689ea7ead376f42ce6974b6","prepared":{"run":51381248649,"attempt":1},"deliveryStep":28,"originalIssuedAt":1798492033124,"sameUnusedAllocation":true,"templates":[{"templateId":"codex","count":1},{"templateId":"claude","count":1},{"templateId":"opencode","count":1},{"templateId":"pi","count":1}],"issuedAt":1798589580773,"validFrom":1798589580773,"expiresAt":1798648200000,"stopNewAt":1798637400000,"closeoutMs":3600000}', signature: "ogr01c59FvzeuT5i34MsJxYUikodU+FQeu4nKH+7kh4lKUrT1IUvjCaEaB0V+sUOFizz3Ki1RqbdJlkg4O6nAw==" });
+const successorFiles = new Map([
+	["deploy/ack/preview-p3-post-install.ts", "e5b9e8a06bfeb5fbf5232152d9b136d6fb2f0587"],
+	["deploy/ack/preview-p3-scope.ts", "3c96c0fcae7666a4b1c27978285fb171d14917a0"],
+	["tests/dev-agents-p3-release.test.mjs", "f84389bcffaa4d13801feef7dbd9d0f09631b99b"],
+	["tests/preview-p3-scope.test.mjs", "6d3ebe009e98a61191f777d8fc39e3956bd7c90e"],
+	["tests/support/p3-executor-history.mjs", "371df4514b8fdf07f228d5bb7f6d48c23544e151"],
+	["tests/support/p3-reviewed-scope.mjs", "8693a408d9ff1deef14754c1613479dd2bfe9b3b"],
 ]);
 const originalFiles = [firstSubmitPath,
 	".github/scripts/verify-workflow-policy.mjs",
@@ -104,9 +118,9 @@ const originalFiles = [firstSubmitPath,
 ];
 const retiredHeads = [measured.merge, measured.reviewedHead, previousHead.sha, transition.reviewed,
 	preserved.sha, corrected.sha, integrated.sha, revised.sha, retiredAuthority.base, upstreamHead.sha, upstreamHead.reviewed,
-	custodyHead.sha, custodyHead.reviewed, predecessor.sha, predecessor.reviewed];
+	custodyHead.sha, custodyHead.reviewed, permitOrigin.sha, permitOrigin.reviewed, previousExecution.sha, previousExecution.reviewed];
 function submissionBase(base: unknown) {
-	return base === predecessor.sha && ratified.base === predecessor.sha;
+	return base === firstSubmitParent && ratified.base === firstSubmitParent;
 }
 
 // Immutable public history. Neither stopped executor can authorize a step;
@@ -203,7 +217,7 @@ function localRoot(executorSha: string, end: number, executor: boolean) {
 	return { git, text, history, checkHead };
 }
 
-// The authenticated mainline contains E, not the discarded PR branch.
+// The protected mainline includes E and F. Retired PR refs are not required.
 // Walk both roots independently. A later restoration of identical bytes
 // is not an uninterrupted history of the one reservation.
 function verifySubmissionHistory(text: ReturnType<typeof localRoot>["text"], base: string, merge: string, head: string) {
@@ -211,15 +225,16 @@ function verifySubmissionHistory(text: ReturnType<typeof localRoot>["text"], bas
 	const validator = retiredAuthority.base;
 	const custody = custodyHead.sha;
 	const tree = text("rev-parse", merge + "^{tree}").trimEnd();
-	assert(submissionBase(base) && commit(tree) && tree !== predecessor.tree &&
+	assert(submissionBase(base) && commit(tree) && tree !== previousExecution.tree && tree !== permitOrigin.tree &&
 		parentsAndTree(merge) === base + "\n" + tree + "\n" && parentsAndTree(head) === base + "\n" + tree + "\n" &&
-		parentsAndTree(base) === custody + "\n" + predecessor.tree + "\n" &&
+		parentsAndTree(base) === permitOrigin.sha + "\n" + previousExecution.tree + "\n" &&
+		parentsAndTree(permitOrigin.sha) === custody + "\n" + permitOrigin.tree + "\n" &&
 		parentsAndTree(custody) === upstreamHead.sha + "\n" + custodyHead.tree + "\n" &&
 		parentsAndTree(upstreamHead.sha) === validator + "\n" + upstreamHead.tree + "\n" &&
 		parentsAndTree(validator) === measured.merge + "\n" + transition.tree + "\n");
-	for (const ref of [base, merge, head]) {
-		assert(text("rev-list", "--full-history", "--max-count=2", ref, "--", firstSubmitPath) === base + "\n" &&
-			text("rev-list", "--max-count=2", ref, "--", firstSubmitPath) === base + "\n" &&
+	for (const ref of [permitOrigin.sha, base, merge, head]) {
+		assert(text("rev-list", "--full-history", "--max-count=2", ref, "--", firstSubmitPath) === permitOrigin.sha + "\n" &&
+			text("rev-list", "--max-count=2", ref, "--", firstSubmitPath) === permitOrigin.sha + "\n" &&
 			text("ls-tree", "-z", ref, "--", firstSubmitPath) === "100644 blob " + gitBlob(authorization) + "\t" + firstSubmitPath + "\0");
 	}
 	for (const ref of [validator, upstreamHead.sha, custody])
@@ -236,20 +251,34 @@ function verifySubmissionHistory(text: ReturnType<typeof localRoot>["text"], bas
 		}
 		return entries;
 	};
-	const original = diff(custody, base);
+	const original = diff(custody, permitOrigin.sha);
+	const prior = diff(permitOrigin.sha, base);
 	const net = diff(base, merge);
 	assert(isDeepStrictEqual([...original.keys()], originalFiles) &&
 		original.get(firstSubmitPath) === ":000000 100644 " + "0".repeat(40) + " " + gitBlob(authorization) + " A" &&
+		isDeepStrictEqual([...prior.keys()], [...previousFiles.keys()]) &&
 		isDeepStrictEqual([...net.keys()], [...successorFiles.keys()]) && isDeepStrictEqual(diff(base, head), net));
 	const combined = new Map(original);
+	const fromAddition = new Map(prior);
+	const modified = (row: string) => {
+		const [, from, to] = /^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M$/u.exec(row) ?? [];
+		assert(from && to && from !== to && !/^0{40}$/u.test(from) && !/^0{40}$/u.test(to));
+		return { from, to };
+	};
 	for (const [name, row] of original) {
 		if (name === firstSubmitPath) continue;
-		const [, from, through] = /^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M$/u.exec(row) ?? [];
-		assert(from && through && from !== through);
-		if (!successorFiles.has(name)) continue;
-		const [, prior, to] = /^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M$/u.exec(net.get(name)!) ?? [];
-		assert(prior === through && to && to !== through && to !== from);
-		combined.set(name, ":100644 100644 " + from + " " + to + " M");
+		const initial = modified(row);
+		if (!prior.has(name)) continue;
+		const past = modified(prior.get(name)!);
+		assert(past.from === initial.to && past.to !== initial.from);
+		let last = past.to;
+		if (net.has(name)) {
+			const change = modified(net.get(name)!);
+			assert(change.from === past.to && change.to !== past.from && change.to !== initial.from);
+			last = change.to;
+			fromAddition.set(name, ":100644 100644 " + past.from + " " + last + " M");
+		}
+		combined.set(name, ":100644 100644 " + initial.from + " " + last + " M");
 	}
 	// The immutable mainline includes all three upstream changes. Compare
 	// their modes and objects as well as the complete result against D.
@@ -265,7 +294,8 @@ function verifySubmissionHistory(text: ReturnType<typeof localRoot>["text"], bas
 	}
 	assert(![...initial.keys()].some(name => combined.has(name)));
 	for (const ref of [head, merge]) {
-		assert(isDeepStrictEqual(diff(custody, ref), combined) &&
+		assert(isDeepStrictEqual(diff(permitOrigin.sha, ref), fromAddition) &&
+			isDeepStrictEqual(diff(custody, ref), combined) &&
 			isDeepStrictEqual(diff(upstreamHead.sha, ref), new Map([...changes, ...combined])) &&
 			isDeepStrictEqual(diff(validator, ref), new Map([...pilot, ...changes, ...combined])) &&
 			isDeepStrictEqual(diff(measured.merge, ref), new Map([...initial, ...pilot, ...changes, ...combined])));
@@ -396,18 +426,18 @@ function publicSubmission(get: Get, merge: string, head: string): Addition {
 	const addition = history(firstSubmitPath);
 	const reviewed = get(`commits/${head}`);
 	const executed = get("commits/" + merge);
-	assert(addition.sha === predecessor.sha && only(addition.parents).sha === custodyHead.sha &&
-		addition.commit.tree.sha === predecessor.tree && reviewed.sha === head && executed.sha === merge && merge !== head &&
-		only(reviewed.parents).sha === predecessor.sha && only(executed.parents).sha === predecessor.sha &&
+	assert(addition.sha === permitOrigin.sha && only(addition.parents).sha === custodyHead.sha &&
+		addition.commit.tree.sha === permitOrigin.tree && reviewed.sha === head && executed.sha === merge && merge !== head &&
+		only(reviewed.parents).sha === firstSubmitParent && only(executed.parents).sha === firstSubmitParent &&
 		commit(reviewed.commit.tree.sha) && executed.commit.tree.sha === reviewed.commit.tree.sha &&
-		![predecessor.tree, custodyHead.tree, upstreamHead.tree, transition.tree, revised.tree, integrated.tree,
+		![previousExecution.tree, permitOrigin.tree, custodyHead.tree, upstreamHead.tree, transition.tree, revised.tree, integrated.tree,
 			corrected.tree, preserved.tree, previousHead.tree, measured.tree].includes(reviewed.commit.tree.sha));
 	const files = (row: any) => {
 		assert(Array.isArray(row.files) && row.files.length === successorFiles.size);
 		return [...successorFiles].map(([name, before]) => {
 			const file = only(row.files.filter((entry: any) => entry.filename === name));
 			assert(file.status === "modified" && !Object.hasOwn(file, "previous_filename") &&
-				commit(file.sha) && file.sha !== before && !/^0{40}$/u.test(file.sha));
+				commit(file.sha) && file.sha !== before && file.sha !== previousFiles.get(name) && !/^0{40}$/u.test(file.sha));
 			return file.sha;
 		});
 	};
@@ -428,14 +458,14 @@ function checkGateLink(pr: any, links: unknown, first: boolean) {
 // The native association is the sole source of the future PR number.
 // Require a unique primary issue and the exact visible close line.
 function successorAssociation(pr: any) {
-	assert(positive(pr.number) && pr.number > 6192 && pr.url === api + "/pulls/" + pr.number &&
+	assert(positive(pr.number) && pr.number > 6195 && pr.url === api + "/pulls/" + pr.number &&
 		pr.html_url === "https://github.com/" + repository + "/pull/" + pr.number &&
-		pr.head.ref === "LichKing-2234/dev-6192-p3-first-successor" && typeof pr.body === "string");
+		pr.head.ref === "LichKing-2234/dev-6195-p3-first-conditional" && typeof pr.body === "string");
 	const body = pr.body.replace(/\r\n/g, "\n");
 	const primary = /^\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs)\s+#\d+\b/gimu;
 	const visible = body.replace(/<!--[\s\S]*?-->/gu, "\n").replace(/\x60{3}[\s\S]*?\x60{3}|~~~[\s\S]*?~~~/gu, "\n");
 	assert(!/<!--|\x60{3}|~~~/u.test(visible) && body.match(primary)?.length === 1 &&
-		visible.match(primary)?.length === 1 && /^Closes #6192$/mu.test(visible) && /^Closes #6192$/mu.test(body));
+		visible.match(primary)?.length === 1 && /^Closes #6195$/mu.test(visible) && /^Closes #6195$/mu.test(body));
 }
 
 function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
@@ -444,7 +474,8 @@ function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
 	assert(positive(pr.number) && pr.state === "closed" && pr.merge_commit_sha === merge &&
 		pr.base.ref === "main" && pr.base.repo.full_name === repository &&
 		pr.head.repo.full_name === repository && commit(reviewedHead));
-	assert(pr.number !== 6185 && merge !== predecessor.sha && reviewedHead !== predecessor.reviewed);
+	assert(pr.number !== 6185 && pr.number !== 6194 && merge !== permitOrigin.sha && reviewedHead !== permitOrigin.reviewed &&
+		merge !== firstSubmitParent && reviewedHead !== previousExecution.reviewed);
 	const first = submissionBase(pr.base.sha);
 	if (first) {
 		successorAssociation(pr);
@@ -464,7 +495,7 @@ function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
 	// An empty association can occur after merge. A partial reply cannot
 	// stand in for an empty list, or override the PR's own comparison.
 	if (first) {
-		assert(completedAt > predecessor.mergedAt && Array.isArray(gate.pull_requests));
+		assert(completedAt > previousExecution.mergedAt && Array.isArray(gate.pull_requests));
 		if (gate.pull_requests.length) checkGateLink(pr, gate.pull_requests, true);
 	}
 	return { pr, reviewedHead, mergedAt, local, gate, completedAt, first };
@@ -516,7 +547,7 @@ function reviewedAddition(get: Get, executorSha: string, action: P3Action, verif
 	// original before comparing this identifier across the existing handoff.
 	const reviewId = reviewIdentity(review, firstSubmit ? firstSubmitPath : previous ? measurementPath : path,
 		merge, firstSubmit ?? blob);
-	return { merge: first ? predecessor.sha : merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous, interrupted, firstSubmit, prNumber: pr.number as number };
+	return { merge: first ? permitOrigin.sha : merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous, interrupted, firstSubmit, prNumber: pr.number as number };
 }
 
 // The local submitter supplies its original synchronous repository GET and
@@ -630,18 +661,19 @@ function verifyStatement(pin: string, body: string, signature: string) {
 	assert(verify(null, Buffer.from(body, "utf8"), statementKey(pin), canonicalBytes(signature, 64)));
 }
 
-// The predecessor is evidence of continuity only. Neither the retired
-// grant nor any of its public keys can authorize a new effect.
-function remainingAuthority(mergedAt: number, previousStop: number, closeout: number) {
-	const pins = [retiredAuthority, ratified].flatMap(value => [value.spki, value.releaseSpki, value.networkSpki]);
-	assert(new Set(pins).size === 6 && closeout === 3_600_000);
+// Each statement authenticates its own place in the same reservation.
+// The old measurement stop applies to the first two statements only.
+// No prior key or unused calendar time can authorize a new operation.
+function remainingAuthority(mergedAt: number, previousStop: number, closeout: number, tail: number) {
+	const pins = [retiredAuthority, previousAuthority, ratified].flatMap(value => [value.spki, value.releaseSpki, value.networkSpki]);
+	assert(new Set(pins).size === 9 && closeout === 3_600_000 && previousAuthority.base === permitOrigin.sha &&
+		ratified.base === firstSubmitParent);
 	for (const key of pins) statementKey(key);
-	const read = (value: typeof retiredAuthority | typeof ratified, historical: boolean) => {
+	const read = (value: typeof retiredAuthority | typeof previousAuthority | typeof ratified,
+		identity: { purpose: string; repository: string; pr: number } |
+			{ purpose: string; repository: string; issue: number; predecessorSha: string }) => {
 		verifyStatement(value.spki, value.body, value.signature);
 		const { originalIssuedAt, issuedAt, validFrom, expiresAt, stopNewAt } = JSON.parse(value.body);
-		const identity = historical
-			? { purpose: "6045-p3-first-submit-remaining-v1", repository, pr: 6185 }
-			: { purpose: "6045-p3-first-submit-remaining-v2", repository, issue: 6192, predecessorSha: predecessor.sha };
 		const expected = {
 			...identity, measurement: measured.merge, reservedAt: reservation.reservedAt, evidence: reservation.evidence,
 			application: p3Application, prepared: { run: 51381248649, attempt: 1 }, deliveryStep: 28,
@@ -650,15 +682,23 @@ function remainingAuthority(mergedAt: number, previousStop: number, closeout: nu
 		};
 		assert(value.body === JSON.stringify(expected) && [originalIssuedAt, issuedAt, validFrom, expiresAt, stopNewAt].every(millis) &&
 			originalIssuedAt <= reservation.reservedAt && reservation.reservedAt < issuedAt &&
-			issuedAt <= validFrom && validFrom <= previousStop && validFrom < stopNewAt && stopNewAt < expiresAt &&
+			issuedAt <= validFrom && validFrom < stopNewAt && stopNewAt < expiresAt &&
 			expiresAt - validFrom <= 86_400_000);
 		return { originalIssuedAt, issuedAt, validFrom, expiresAt, stopNewAt };
 	};
-	const prior = read(retiredAuthority, true);
-	const next = read(ratified, false);
-	assert(prior.validFrom <= predecessor.mergedAt && predecessor.mergedAt < prior.stopNewAt &&
-		prior.originalIssuedAt === next.originalIssuedAt && predecessor.mergedAt < next.issuedAt &&
-		next.issuedAt <= mergedAt && next.validFrom < previousStop && next.validFrom <= prior.stopNewAt);
+	const first = read(retiredAuthority, { purpose: "6045-p3-first-submit-remaining-v1", repository, pr: 6185 });
+	const prior = read(previousAuthority, {
+		purpose: "6045-p3-first-submit-remaining-v2", repository, issue: 6192, predecessorSha: permitOrigin.sha,
+	});
+	assert(first.validFrom <= previousStop && first.validFrom <= permitOrigin.mergedAt && permitOrigin.mergedAt < first.stopNewAt &&
+		first.originalIssuedAt === prior.originalIssuedAt && permitOrigin.mergedAt < prior.issuedAt &&
+		prior.validFrom < previousStop && prior.validFrom <= first.stopNewAt && prior.validFrom <= previousExecution.mergedAt);
+	const priorStop = Math.min(prior.stopNewAt, prior.expiresAt - tail);
+	const next = read(ratified, {
+		purpose: "6045-p3-first-submit-remaining-v3", repository, issue: 6195, predecessorSha: firstSubmitParent,
+	});
+	assert(prior.originalIssuedAt === next.originalIssuedAt && previousExecution.mergedAt < next.issuedAt &&
+		next.issuedAt <= mergedAt && next.validFrom < priorStop);
 	return next;
 }
 
@@ -670,7 +710,8 @@ function executionTerms(bytes: Buffer, first: number, mergedAt: number, previous
 	assert(first >= actions.indexOf("deploy") && terms.interruption && terms.requestedStart && previous && interrupted);
 	const initial = scopeTerms(bytes, actions.indexOf("reserve"), measured.mergedAt, previous, interrupted);
 	checkSchedule(initial.terms, initial.beforeFinal, reservation.reservedAt);
-	const { originalIssuedAt, validFrom, expiresAt, stopNewAt } = remainingAuthority(mergedAt, terms.applyDeadline, terms.closeoutMs);
+	const { originalIssuedAt, validFrom, expiresAt, stopNewAt } = remainingAuthority(mergedAt, terms.applyDeadline,
+		terms.closeoutMs, terms.expiresAt - terms.applyDeadline);
 	const measurement = Object.freeze({ ...retiredReview(measured, measurementPath, bytes),
 		reservedAt: reservation.reservedAt, start: terms.start, requestedStart: terms.requestedStart,
 		previousStop: terms.applyDeadline, originalIssuedAt, mergedAt });
@@ -688,7 +729,7 @@ function executionTerms(bytes: Buffer, first: number, mergedAt: number, previous
 // by a caller. The original publisher's subprocess is a separate reader.
 const submissions = new WeakSet<object>();
 export function isFirstSuccessor(scope: P3Scope) {
-	return submissions.has(scope) && scope.merge === predecessor.sha && scope.executorSha !== scope.merge &&
+	return submissions.has(scope) && scope.merge === permitOrigin.sha && !retiredHeads.includes(scope.executorSha) &&
 		scope.blob === gitBlob(authorization) && scope.measurement?.executorSha === measured.merge;
 }
 
@@ -1499,7 +1540,7 @@ type PublisherReads = {
 	get: (route: string) => PublisherBalance & { value: unknown };
 };
 
-// F starts with the still-unused deploy suffix. A fresh measurement adds
+// The new execution starts at the unused deploy suffix. Measurement adds
 // only the three interleaved allocations. No later stage, old acquisition,
 // seal, supply or elapsed sample can be used as credit for a live probe.
 function independentTerms(bytes: Buffer, action: P3Action, mergedAt: number, previous?: Buffer, interrupted?: Buffer) {
@@ -1616,8 +1657,8 @@ function publisherScope(executorSha: string, action: P3Action, end: number) {
 	if (previous || scope.creation) assert(isDeepStrictEqual(terms.creation, scope.creation) &&
 		Object.entries(terms).every(([key, value]) => isDeepStrictEqual(Reflect.get(scope, key), value)));
 	if (scope.measurement) {
-		assert(scope.merge === predecessor.sha && scope.merge !== executorSha && scope.measurement.executorSha === measured.merge &&
-			scope.submissionPr && positive(scope.submissionPr) && scope.submissionPr > 6192 &&
+		assert(scope.merge === permitOrigin.sha && !retiredHeads.includes(executorSha) && scope.measurement.executorSha === measured.merge &&
+			scope.submissionPr && positive(scope.submissionPr) && scope.submissionPr > 6195 &&
 			typeof result.reservation === "string" && /^[a-f0-9]{64}$/u.test(result.reservation));
 		submissions.add(scope);
 		probeReservations.set(scope,result.reservation);

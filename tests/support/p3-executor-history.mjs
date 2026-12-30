@@ -149,6 +149,9 @@ function createHistory(dir, f, archive) {
 	let predecessor;
 	let predecessorTree;
 	let priorReview;
+	let previousExecution;
+	let previousExecutionTree;
+	let previousReview;
 	if (f.submission) {
 		measured = commit("measured");
 		measuredTree = git(source, "rev-parse", "HEAD^{tree}");
@@ -274,6 +277,19 @@ function createHistory(dir, f, archive) {
 			"-m",
 			"retired review",
 		);
+		for (const file of f.submission.previousFiles)
+			fs.writeFileSync(join(source, file), "stopped " + file);
+		previousExecution = commit("stopped execution");
+		previousExecutionTree = git(source, "rev-parse", "HEAD^{tree}");
+		previousReview = git(
+			source,
+			"commit-tree",
+			previousExecutionTree,
+			"-p",
+			predecessor,
+			"-m",
+			"stopped review",
+		);
 		for (const file of f.submission.successorFiles)
 			fs.writeFileSync(join(source, file), "successor " + file);
 	}
@@ -298,7 +314,7 @@ function createHistory(dir, f, archive) {
 		"commit-tree",
 		tree,
 		"-p",
-		predecessor ?? base,
+		previousExecution ?? base,
 		"-m",
 		"reviewed",
 	);
@@ -365,6 +381,9 @@ function createHistory(dir, f, archive) {
 		predecessor,
 		predecessorTree,
 		priorReview,
+		previousExecution,
+		previousExecutionTree,
+		previousReview,
 		measuredBase,
 		measuredTree,
 		measured,
@@ -499,6 +518,9 @@ export function historyFixture(
 							[f.submission.predecessor, ids.predecessor],
 							[f.submission.predecessorTree, ids.predecessorTree],
 							[f.submission.priorReview, ids.priorReview],
+							[f.submission.previousExecution, ids.previousExecution],
+							[f.submission.previousExecutionTree, ids.previousExecutionTree],
+							[f.submission.previousReview, ids.previousReview],
 							[f.submission.baseTree, ids.baseTree],
 							[f.submission.previousHead, ids.previousHead],
 							[f.submission.previousTree, ids.previousTree],
