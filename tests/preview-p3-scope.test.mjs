@@ -3530,9 +3530,122 @@ test("first delivery successor UTC window closes every stage and cannot reopen t
 	);
 });
 
+// Only the two historical windows are dated facts. The conditional issue
+// time, later merge and coverage are synthetic and confer no authority.
+const conditionalWindow = {
+	issuedAt: at(48, 0),
+	validFrom: at(48, 0),
+	stopNewAt: at(61, 30),
+	expiresAt: at(64, 30),
+};
+const conditionalClock = (overrides, prior) =>
+	isolatedSubmission(
+		(grant) => Object.assign(grant, conditionalWindow, overrides),
+		undefined,
+		undefined,
+		undefined,
+		(first, stopped, times) => {
+			Object.assign(first, {
+				issuedAt: 1798527400532,
+				validFrom: 1798527400532,
+				stopNewAt: at(49, 3),
+				expiresAt: at(52, 3),
+			});
+			Object.assign(stopped, successorWindow, prior);
+			times.addition = Date.parse("2026-12-29T16:07:07Z");
+			times.execution = Date.parse("2026-12-29T18:27:36Z");
+		},
+	);
+
+test("first delivery conditional UTC admission uses only F's remaining window, including its earlier closeout", async () => {
+	const f = firstSubmissionFixture({ mergedAt: at(49, 0), now: at(49, 1) });
+	const active = await conditionalClock();
+	const get = (action, now) =>
+		active.readReviewedP3Scope(f.get, f.executorSha, action, now);
+	const start = get("deploy", f.now);
+	assert.equal(start.measurement.previousStop, at(41, 10));
+	assert(conditionalWindow.validFrom > start.measurement.previousStop);
+	assert.equal(start.start, f.mergedAt);
+	assert.equal(start.applyDeadline, at(61, 30));
+	assert.equal(start.expiresAt, at(64, 30));
+	assert.equal(start.closeoutMs, 60 * minute);
+	const original = JSON.parse(f.bytes).workMs;
+	assert.equal(original.prepare - (120 + 30) * minute, 450 * minute);
+	assert.equal(
+		start.applyDeadline + original.final + start.closeoutMs,
+		at(62, 45),
+	);
+	for (const [stage, stop, lead] of [
+		["deploy", at(54, 30), 420],
+		["precheck", at(54, 35), 415],
+		["prepare", at(54, 45), 405],
+		["publish", at(57, 15), 255],
+		["apply", at(59, 45), 105],
+		["pending", at(59, 55), 95],
+		["model", at(60, 10), 80],
+		["final", at(61, 30), 0],
+	]) {
+		assert.equal(stop + lead * minute, start.applyDeadline);
+		const allowed = get(stage, stop - 1);
+		assert.equal(allowed.reviewId, start.reviewId);
+		assert.equal(
+			allowed.deadline,
+			start.expiresAt - start.closeoutMs - original.final - lead * minute,
+		);
+		assert.throws(() => get(stage, stop), invalid);
+		assert.throws(() => get(stage, stop + 1), invalid);
+	}
+	// Both orderings are observable with the same genuine signature checks.
+	// Pick a late action so the first-submit budget cannot mask a bad gap.
+	for (const [prior, edge] of [
+		[{}, at(56, 45)],
+		[{ expiresAt: at(59, 44) }, at(56, 44)],
+		[{ stopNewAt: at(56, 43) }, at(56, 43)],
+	]) {
+		for (const delta of [-1, 0, 1]) {
+			const module = await conditionalClock({ validFrom: edge + delta }, prior);
+			const read = (now) =>
+				module.readReviewedP3Scope(f.get, f.executorSha, "pending", now);
+			if (delta < 0) {
+				assert.throws(() => read(edge - 2), invalid);
+				assert.equal(read(edge - 1).start, edge - 1);
+				assert.equal(read(at(57, 0)).applyDeadline, start.applyDeadline);
+			} else assert.throws(() => read(at(57, 0)), invalid);
+		}
+	}
+	for (const delta of [-1, 0, 1]) {
+		const edge = start.measurement.previousStop + delta;
+		const module = await conditionalClock(
+			{},
+			{ issuedAt: edge, validFrom: edge },
+		);
+		const read = () =>
+			module.readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
+		if (delta < 0) assert.equal(read().start, f.mergedAt);
+		else assert.throws(read, invalid);
+	}
+});
+
 test("first delivery successor UTC measurement reserves all four nodes before recovery and respects the earlier assignment", async (t) => {
-	const active = await successorClock();
-	const f = firstSubmissionFixture({ mergedAt: at(42, 10), now: at(43, 0) });
+	await checkMeasurementClock(
+		t,
+		await successorClock(),
+		at(42, 10),
+		at(48, 25),
+	);
+});
+
+test("first delivery conditional UTC measurement retains all four nodes and subtracts each outstanding handoff", async (t) => {
+	await checkMeasurementClock(
+		t,
+		await conditionalClock(),
+		at(49, 0),
+		at(53, 10),
+	);
+});
+
+async function checkMeasurementClock(t, active, mergedAt, recovery) {
+	const f = firstSubmissionFixture({ mergedAt, now: mergedAt + 50 * minute });
 	const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-clock-")));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const history = historyFixture(dir, f, { standalone: true });
@@ -3561,34 +3674,65 @@ test("first delivery successor UTC measurement reserves all four nodes before re
 			performance.now() + 20_000,
 		);
 	};
-	const recovery = at(48, 25);
+	const sealStop = recovery + 80 * minute;
 	for (const action of ["probe", "retire-deny", "retire-recovery"]) {
 		const { scope } = read(action, recovery - 1);
 		assert.equal(scope.applyDeadline - recovery, (420 + 80) * minute);
 		assert.throws(() => read(action, recovery));
 	}
-	const seal = read("seal", at(49, 45) - 1);
+	const seal = read("seal", sealStop - 1);
 	assert.equal(
 		seal.scope.deadline - read("probe", recovery - 1).scope.deadline,
 		80 * minute,
 	);
-	assert.throws(() => read("seal", at(49, 45)));
+	assert.throws(() => read("seal", sealStop));
 	// Outstanding handoff/closeout reduces the remaining interval. Never
 	// round the decision up to the next whole second or restart a clock.
 	const earlier = recovery - 121_001;
 	caller.expiresAt = earlier + (500 + 75) * minute;
 	assert.equal(read("probe", earlier - 1).taskDeadline, earlier);
 	assert.throws(() => read("probe", earlier));
-});
+}
 
 test("first delivery successor UTC Prepare enforces the earlier native upload and terminal answers", async (t) => {
-	const active = await successorClock();
+	checkPrepareClock(
+		t,
+		await successorClock(),
+		at(42, 10),
+		at(50, 0),
+		at(51, 50),
+		at(52, 0),
+		at(56, 45),
+	);
+});
+
+test("first delivery conditional UTC Prepare stops at the earlier actual precheck or approved deadline", async (t) => {
+	checkPrepareClock(
+		t,
+		await conditionalClock(),
+		at(49, 0),
+		at(54, 45),
+		at(56, 35),
+		at(56, 45),
+		at(61, 30),
+	);
+});
+
+function checkPrepareClock(
+	t,
+	active,
+	mergedAt,
+	prepareStop,
+	outputStop,
+	successStop,
+	finalStop,
+) {
 	const { env } = p3Release(t);
 	env.GH_TOKEN = "inert";
 	const f = firstSubmissionFixture({
 		execution: env.GITHUB_SHA,
-		mergedAt: at(42, 10),
-		now: at(50, 0) - 1000,
+		mergedAt,
+		now: prepareStop - 1000,
 	});
 	const scope = active.readReviewedP3Scope(
 		f.get,
@@ -3608,9 +3752,9 @@ test("first delivery successor UTC Prepare enforces the earlier native upload an
 	const start = Date.parse(precheck.completed_at);
 	const prepareEnd = start + 120 * minute;
 	const output = prepareEnd - 10 * minute;
-	assert.equal(start, at(50, 0) - 3000);
-	assert.equal(output, at(51, 50) - 3000);
-	assert.equal(prepareEnd, at(52, 0) - 3000);
+	assert.equal(start, prepareStop - 3000);
+	assert.equal(output, outputStop - 3000);
+	assert.equal(prepareEnd, successStop - 3000);
 	const clock = () =>
 		active.reviewedPrepareClock(
 			f.executorSha,
@@ -3628,13 +3772,13 @@ test("first delivery successor UTC Prepare enforces the earlier native upload an
 	resolve.resolveOutput();
 	t.mock.timers.setTime(output);
 	assert.throws(() => resolve.resolveOutput(), invalid);
-	t.mock.timers.setTime(at(51, 50) - 1);
+	t.mock.timers.setTime(outputStop - 1);
 	const nominal = clock();
 	nominal.resolveOutput();
-	t.mock.timers.setTime(at(51, 50));
+	t.mock.timers.setTime(outputStop);
 	assert.throws(() => nominal.resolveOutput(), invalid);
 	const finished = prepareEnd - 1000;
-	item.expires_at = nativeTime(at(56, 45));
+	item.expires_at = nativeTime(finalStop);
 	receipt.replies.set(jobsPath, jobs);
 	prepare.completed_at = candidate.started_at = nativeTime(finished);
 	Object.assign(candidate, {
@@ -3655,15 +3799,15 @@ test("first delivery successor UTC Prepare enforces the earlier native upload an
 	t.mock.timers.setTime(prepareEnd);
 	prepare.completed_at = candidate.started_at = nativeTime(prepareEnd);
 	assert.throws(admit);
-	t.mock.timers.setTime(at(52, 0));
-	prepare.completed_at = candidate.started_at = nativeTime(at(52, 0));
+	t.mock.timers.setTime(successStop);
+	prepare.completed_at = candidate.started_at = nativeTime(successStop);
 	assert.throws(admit);
 	prepare.completed_at = candidate.started_at = nativeTime(finished);
 	t.mock.timers.setTime(finished + 30 * minute);
 	assert.throws(admit);
-});
+}
 
-test("first delivery accepts only the independently pinned exact dual-purpose statement", async () => {
+test("first delivery accepts only the conditionally signed v3 through both historical statements", async () => {
 	const f = firstSubmissionFixture();
 	const read = (module, time = f.now, action = "deploy") =>
 		module.readReviewedP3Scope(f.get, f.executorSha, action, time);
@@ -3671,13 +3815,21 @@ test("first delivery accepts only the independently pinned exact dual-purpose st
 		(v) => (v.purpose += "-other"),
 		(v) => (v.repository += "-other"),
 		(v) => v.issue++,
-		(v) => (v.issue = "6192"),
+		(v) => (v.issue = "6195"),
+		(v) => (v.issue = 6192),
+		(v) => (v.purpose = "6045-p3-first-submit-remaining-v2"),
+		(v) => (v.predecessorSha = f.submission.predecessor),
+		(v) => (v.predecessorSha = f.submission.previousReview),
+		(v) => (v.executor = f.executorSha),
+		(v) => (v.reviewedHead = f.reviewedHead),
+		(v) => (v.run = v.prepared.run),
 		(v) => (v.pr = f.submission.number),
 		(v) => (v.predecessorSha = f.submission.base),
 		(v) => (v.predecessorSha = v.predecessorSha.slice(0, 8)),
 		(v) => (v.predecessorSha = v.predecessorSha.toUpperCase()),
 		(v) => (v.originalIssuedAt -= 1),
 		(v) => (v.issuedAt = at(24, 10)),
+		(v) => (v.issuedAt = at(24, 20)),
 		(v) => (v.measurement = f.reviewedHead),
 		(v) => v.reservedAt++,
 		(v) => v.evidence++,
@@ -3727,7 +3879,7 @@ test("first delivery accepts only the independently pinned exact dual-purpose st
 		(v) => (v.pr = 6192),
 		(v) => (v.originalIssuedAt -= 1),
 		(v) => (v.validFrom = at(24, 11)),
-		(v) => (v.stopNewAt = at(24, 30)),
+		(v) => (v.stopNewAt = at(24, 11)),
 		(v) => (v.sameUnusedAllocation = false),
 	]) {
 		const module = await isolatedSubmission(
@@ -3746,6 +3898,55 @@ test("first delivery accepts only the independently pinned exact dual-purpose st
 				pin[key] = old[retired];
 			});
 			assert.throws(() => read(module), invalid);
+		}
+	}
+	for (const change of [
+		(v) => (v.issue = 6195),
+		(v) => (v.purpose = "6045-p3-first-submit-remaining-v3"),
+		(v) => (v.predecessorSha = f.submission.previousExecution),
+		(v) => v.originalIssuedAt--,
+		(v) => (v.issuedAt = at(24, 10)),
+		(v) => (v.validFrom = at(24, 21)),
+		(v) => (v.stopNewAt = at(24, 31)),
+		(v) => (v.expiresAt = at(27, 31)),
+		(v) => v.reservedAt++,
+		(v) => v.deliveryStep--,
+		(v) => (v.sameUnusedAllocation = false),
+	]) {
+		const module = await isolatedSubmission(
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			(_, stopped) => change(stopped),
+		);
+		assert.throws(() => read(module), invalid, String(change));
+	}
+	for (const alter of [
+		(_, __, past) => (past.signature = ""),
+		(_, __, past) => (past.body += "\n"),
+		(_, __, past) => (past.base = f.submission.previousExecution),
+		(current, _, past) => (current.signature = past.signature),
+		(current, _, past) => Object.assign(current, past),
+	]) {
+		assert.throws(
+			read.bind(null, await isolatedSubmission(undefined, alter)),
+			invalid,
+		);
+	}
+	for (const key of ["spki", "networkSpki", "releaseSpki"]) {
+		for (const reused of ["spki", "networkSpki", "releaseSpki"]) {
+			for (const fromFirst of [false, true]) {
+				const module = await isolatedSubmission(
+					undefined,
+					(pin, old, former) => {
+						const [to, from] = fromFirst ? [former, old] : [pin, former];
+						assert.notEqual(to[key], from[reused]);
+						to[key] = from[reused];
+					},
+				);
+				assert.throws(() => read(module), invalid);
+			}
 		}
 	}
 	const later = await isolatedSubmission((v) => (v.validFrom = f.now));
@@ -3793,7 +3994,7 @@ function moveAssociation(f, number) {
 	}
 }
 
-test("first delivery binds the unique successor to E and the native PR even after the Gate link disappears", () => {
+test("first delivery binds the unique successor to F and the native PR even after the Gate link disappears", () => {
 	const ids = new Set();
 	for (const number of [fixturePr, otherPr]) {
 		const f = firstSubmissionFixture({ number });
@@ -3803,7 +4004,7 @@ test("first delivery binds the unique successor to E and the native PR even afte
 			preserved,
 			file,
 			blob,
-			predecessor: comparison,
+			previousExecution: comparison,
 		} = f.submission;
 		const { pr, gate, link } = submissionAssociation(f);
 		const other = number === fixturePr ? otherPr : fixturePr;
@@ -3850,6 +4051,7 @@ test("first delivery binds the unique successor to E and the native PR even afte
 			[pr.base, "sha", base],
 			[link.base, "sha", base],
 			[pr.head, "ref", "LichKing-2234/dev-6182-p3-first-submit"],
+			[pr.head, "ref", "LichKing-2234/dev-6192-p3-first-successor"],
 			[pr.head.repo, "full_name", "other/repo"],
 			[pr.base.repo, "full_name", "other/repo"],
 			[pr, "url", pr.url + "0"],
@@ -3857,13 +4059,14 @@ test("first delivery binds the unique successor to E and the native PR even afte
 			[pr, "number", other],
 			[pr, "number", String(number)],
 			[pr, "body", undefined],
-			[pr, "body", "Refs #6192"],
+			[pr, "body", "Refs #6195"],
+			[pr, "body", "Closes #6192"],
 			[pr, "body", "Closes #6182"],
-			[pr, "body", "Closes #6192\nFixes #6182"],
-			[pr, "body", "Closes #6192\nRefs\n#6182"],
-			[pr, "body", "Closes #6192\nCloses #6192"],
-			[pr, "body", "<!--\nCloses #6192\n-->"],
-			[pr, "body", "~~~\nCloses #6192\n~~~"],
+			[pr, "body", "Closes #6195\nFixes #6182"],
+			[pr, "body", "Closes #6195\nRefs\n#6192"],
+			[pr, "body", "Closes #6195\nCloses #6195"],
+			[pr, "body", "<!--\nCloses #6195\n-->"],
+			[pr, "body", "~~~\nCloses #6195\n~~~"],
 			[link.base, "sha", undefined],
 			[link.base, "ref", "other"],
 			[link.base.repo, "url", "https://api.github.com/repos/other/repo"],
@@ -3886,6 +4089,8 @@ test("first delivery binds the unique successor to E and the native PR even afte
 		for (const wrong of [
 			undefined,
 			comparison.slice(0, 8),
+			f.submission.predecessor,
+			f.submission.previousReview,
 			measuredMerge,
 			base,
 			preserved,
@@ -3907,13 +4112,20 @@ test("first delivery binds the unique successor to E and the native PR even afte
 		f.responses.get(route).push(structuredClone(pr));
 		assert.throws(read, invalid);
 		f.responses.get(route).pop();
-		for (const bad of [0, 6185, 6192, Number.MAX_SAFE_INTEGER + 1]) {
+		for (const bad of [
+			0,
+			6185,
+			6192,
+			6194,
+			6195,
+			Number.MAX_SAFE_INTEGER + 1,
+		]) {
 			moveAssociation(f, bad);
 			assert.throws(read, invalid);
 		}
 		moveAssociation(f, number);
 		assert.equal(read().reviewId, grant.reviewId);
-		// Neither historical comparison can replace the actual parent E.
+		// No historical comparison can replace the actual parent F.
 		f.responses.get("commits/" + f.executorSha).parents[0].sha = measuredMerge;
 		f.responses.get(
 			"commits?sha=" + f.executorSha + "&path=" + file + "&per_page=2",
@@ -3924,8 +4136,8 @@ test("first delivery binds the unique successor to E and the native PR even afte
 });
 
 test("first delivery requires the exact public change, ordered parents and unique successful Gate", () => {
-	const caller = "deploy/ack/preview-initial-network.ts";
-	const consumer = "deploy/ack/preview-configuration-package.ts";
+	const caller = "deploy/ack/preview-p3-post-install.ts";
+	const consumer = "tests/support/p3-reviewed-scope.mjs";
 	const scopeFile = "deploy/ack/preview-p3-scope.ts";
 	const named = (files, path) => {
 		const matches = files.filter((file) => file.filename === path);
@@ -4060,10 +4272,19 @@ test("first delivery requires the exact public change, ordered parents and uniqu
 	}
 });
 
-test("first delivery compares X and F against E using only the two original commit reads", () => {
+test("first delivery compares both children of F using only the two original commit reads", () => {
 	const f = firstSubmissionFixture();
-	const { base, predecessor, priorReview, pilot, successorFiles, file, blob } =
-		f.submission;
+	const {
+		base,
+		predecessor,
+		priorReview,
+		pilot,
+		previousExecution,
+		previousReview,
+		successorFiles,
+		file,
+		blob,
+	} = f.submission;
 	const reviewed = f.responses.get("commits/" + f.reviewedHead);
 	const executed = f.responses.get("commits/" + f.executorSha);
 	const added = f.responses.get(
@@ -4077,9 +4298,9 @@ test("first delivery compares X and F against E using only the two original comm
 	);
 	assert.equal(added.sha, predecessor);
 	assert.deepEqual(added.parents, [{ sha: base }]);
-	assert.deepEqual(reviewed.parents, [{ sha: predecessor }]);
-	assert.deepEqual(executed.parents, [{ sha: predecessor }]);
-	assert.equal(executed.files.length, 8);
+	assert.deepEqual(reviewed.parents, [{ sha: previousExecution }]);
+	assert.deepEqual(executed.parents, [{ sha: previousExecution }]);
+	assert.equal(executed.files.length, 6);
 	assert.deepEqual(
 		executed.files.map((row) => row.filename),
 		successorFiles,
@@ -4098,6 +4319,8 @@ test("first delivery compares X and F against E using only the two original comm
 		f.submission.revised,
 		priorReview,
 		predecessor,
+		previousExecution,
+		previousReview,
 		f.executorSha,
 	])
 		reject(pr.head, "sha", old);
@@ -4106,12 +4329,16 @@ test("first delivery compares X and F against E using only the two original comm
 			base,
 			pilot,
 			priorReview,
+			predecessor,
+			previousReview,
 			f.submission.integrated,
 			f.submission.corrected,
 			f.submission.revised,
 		])
 			reject(row, "parents", [{ sha: wrong }]);
 		reject(row, "parents", []);
+		reject(row, "parents", [{ sha: previousExecution }, { sha: predecessor }]);
+		reject(row, "parents", [{ sha: predecessor }, { sha: previousExecution }]);
 		reject(row, "parents", [{ sha: predecessor }, { sha: base }]);
 		reject(row, "parents", [{ sha: base }, { sha: predecessor }]);
 		reject(row, "files", undefined);
@@ -4125,6 +4352,8 @@ test("first delivery compares X and F against E using only the two original comm
 	}
 	reject(added, "sha", f.executorSha);
 	reject(added, "sha", priorReview);
+	reject(added, "sha", previousExecution);
+	reject(added, "sha", previousReview);
 	reject(added, "parents", [{ sha: predecessor }]);
 	reject(added.commit.tree, "sha", executed.commit.tree.sha);
 	const old = f.submission.eBlobs;
@@ -4143,21 +4372,25 @@ test("first delivery compares X and F against E using only the two original comm
 				f.submission.uBlobs.get(name),
 				f.submission.vBlobs.get(name),
 				old.get(name),
+				f.submission.fBlobs.get(name),
 			])) {
 				assert.match(prior, /^[a-f0-9]{40}$/u);
 				reject(row, "sha", prior);
 			}
 		}
 		const saved = a.sha;
-		a.sha = old.get(name);
-		reject(b, "sha", a.sha);
-		a.sha = saved;
+		for (const version of [old, f.submission.fBlobs]) {
+			a.sha = version.get(name);
+			reject(b, "sha", a.sha);
+			a.sha = saved;
+		}
 	}
 	for (const tree of [
 		f.submission.integratedTree,
 		f.submission.revisedTree,
 		f.submission.baseTree,
 		f.submission.predecessorTree,
+		f.submission.previousExecutionTree,
 	]) {
 		const saved = reviewed.commit.tree.sha;
 		reviewed.commit.tree.sha = tree;
@@ -4167,12 +4400,15 @@ test("first delivery compares X and F against E using only the two original comm
 	assert.equal(read().merge, predecessor);
 	assert(!f.reads.includes("commits/" + predecessor));
 	assert(!f.reads.includes("commits/" + priorReview));
+	assert(!f.reads.includes("commits/" + previousExecution));
+	assert(!f.reads.includes("commits/" + previousReview));
 });
 
-test("first delivery rejects C or either historical comparison as the execution parent", () => {
+test("first delivery rejects C, E or any historical comparison as the execution parent", () => {
 	for (const number of [fixturePr, otherPr]) {
 		const f = firstSubmissionFixture({ number });
-		const { base, predecessor, pilot, measuredMerge, file } = f.submission;
+		const { base, previousExecution, pilot, measuredMerge, file } =
+			f.submission;
 		const read = () =>
 			readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
 		assert.equal(read().reviewedHead, f.reviewedHead);
@@ -4183,16 +4419,16 @@ test("first delivery rejects C or either historical comparison as the execution 
 			f.responses.get("commits/" + f.executorSha),
 			f.responses.get("commits/" + f.reviewedHead),
 		];
-		for (const old of [base, pilot, measuredMerge]) {
+		for (const old of [base, pilot, measuredMerge, f.submission.predecessor]) {
 			for (const row of rows) {
-				assert.equal(row.parents[0].sha, predecessor);
+				assert.equal(row.parents[0].sha, previousExecution);
 				row.parents[0].sha = old;
 				assert.throws(read, invalid);
-				row.parents[0].sha = predecessor;
+				row.parents[0].sha = previousExecution;
 			}
 			for (const row of rows) row.parents[0].sha = old;
 			assert.throws(read, invalid);
-			for (const row of rows) row.parents[0].sha = predecessor;
+			for (const row of rows) row.parents[0].sha = previousExecution;
 			if (old !== base) {
 				added.parents[0].sha = old;
 				assert.throws(read, invalid);
@@ -6072,7 +6308,7 @@ for (const compareToParent of [false, true]) {
 			pr.base.sha = f.submission.base;
 			assert.throws(parent, invalid);
 			assert.throws(open, invalid);
-			pr.base.sha = link.base.sha = f.submission.predecessor;
+			pr.base.sha = link.base.sha = f.submission.previousExecution;
 			moveAssociation(f, other);
 			assert.throws(parent, invalid);
 			assert.throws(open, invalid);
@@ -6576,8 +6812,8 @@ test("first receipt precheck waits only for a missing receipt after authenticati
 			}),
 		invalid,
 	);
-	pr.base.sha = f.submission.predecessor;
-	link.base.sha = f.submission.predecessor;
+	pr.base.sha = f.submission.previousExecution;
+	link.base.sha = f.submission.previousExecution;
 	assert.equal(check(), raw);
 	assert.throws(
 		() =>
@@ -6912,6 +7148,10 @@ test("first delivery verifies both complete tree differences and all original hi
 		predecessor,
 		predecessorTree,
 		priorReview,
+		previousExecution,
+		previousExecutionTree,
+		previousReview,
+		previousFiles,
 		successorFiles,
 		file,
 	} = f.submission;
@@ -6929,6 +7169,10 @@ test("first delivery verifies both complete tree differences and all original hi
 		[old.revised, [old.integrated], old.revisedTree],
 		[old.priorReview, [old.base, old.revised], old.predecessorTree],
 		[old.predecessor, [old.base], old.predecessorTree],
+		[old.previousExecution, [old.predecessor], old.previousExecutionTree],
+		[old.previousReview, [old.predecessor], old.previousExecutionTree],
+		[old.head, [old.previousExecution], old.tree],
+		[old.merge, [old.previousExecution], old.tree],
 	]) {
 		assert.equal(
 			inspect("rev-parse", commit + "^@", commit + "^{tree}"),
@@ -6970,6 +7214,38 @@ test("first delivery verifies both complete tree differences and all original hi
 		assert.equal(retained.split("\n").length, count);
 		assert.equal(diff(old.predecessor), retained);
 	}
+	assert.notEqual(old.previousExecution, old.previousReview);
+	assert.notEqual(old.head, old.merge);
+	for (const ref of [
+		old.previousExecution,
+		old.previousReview,
+		old.head,
+		old.merge,
+	]) {
+		for (const mode of [[], ["--full-history"]])
+			assert.equal(
+				inspect("rev-list", ...mode, ref, "--", file),
+				old.predecessor,
+			);
+		const paths = (from) =>
+			inspect(
+				"diff-tree",
+				"-r",
+				"--no-renames",
+				"--no-commit-id",
+				"--name-only",
+				from,
+				ref,
+			).split("\n");
+		assert.deepEqual(paths(old.predecessor), previousFiles);
+		if (ref === old.merge || ref === old.head) {
+			assert.deepEqual(paths(old.previousExecution), successorFiles);
+			assert.equal(paths(old.base).length, 24);
+			assert.equal(paths(old.pilot).length, 26);
+			assert.equal(paths(old.validator).length, 32);
+			assert.equal(paths(old.measured).length, 57);
+		}
+	}
 	// Capture this one immutable Git graph. Change exactly one subsequent
 	// reply per case. The PR, Gate, clock and main readers always run anew.
 	const records = new Map();
@@ -6990,14 +7266,21 @@ test("first delivery verifies both complete tree differences and all original hi
 	const { pr, link } = submissionAssociation(f);
 	assert.equal(current.merge, predecessor);
 	assert.equal(current.submissionPr, fixturePr);
-	for (const wrong of [base, pilot, validator, measuredMerge]) {
+	for (const wrong of [
+		predecessor,
+		previousReview,
+		base,
+		pilot,
+		validator,
+		measuredMerge,
+	]) {
 		pr.base.sha = wrong;
 		assert.throws(check, invalid);
 		link.base.sha = wrong;
 		assert.throws(check, invalid);
-		pr.base.sha = predecessor;
+		pr.base.sha = previousExecution;
 		assert.throws(check, invalid);
-		link.base.sha = predecessor;
+		link.base.sha = previousExecution;
 	}
 	moveAssociation(f, otherPr);
 	const next = check();
@@ -7028,11 +7311,21 @@ test("first delivery verifies both complete tree differences and all original hi
 		integrated,
 		revised,
 		priorReview,
+		previousReview,
 	];
-	const lineages = [measuredMerge, validator, pilot, base, ...retired];
+	const lineages = [
+		measuredMerge,
+		validator,
+		pilot,
+		base,
+		predecessor,
+		...retired,
+	];
 	const initialPairs = [
 		[base, predecessor],
+		[predecessor, previousExecution],
 		...roots.flatMap((root) => [
+			[previousExecution, root],
 			[predecessor, root],
 			[base, root],
 			[pilot, root],
@@ -7069,18 +7362,32 @@ test("first delivery verifies both complete tree differences and all original hi
 		parent(predecessor, (v) =>
 			v.replace(base + "\n", base + "\n" + revised + "\n"),
 		),
+		parent(previousExecution, (v) => v.replace(predecessor, base)),
+		parent(previousExecution, (v) =>
+			v.replace(previousExecutionTree, predecessorTree),
+		),
+		parent(previousExecution, (v) => v.replace(predecessor + "\n", "")),
+		parent(previousExecution, (v) => base + "\n" + v),
 		...roots.flatMap((id) => [
-			parent(id, (v) => v.replace(predecessor + "\n", "")),
+			parent(id, (v) => v.replace(previousExecution + "\n", "")),
 			parent(id, (v) =>
-				v.replace(predecessor + "\n", predecessor + "\n" + predecessor + "\n"),
+				v.replace(
+					previousExecution + "\n",
+					previousExecution + "\n" + previousExecution + "\n",
+				),
+			),
+			parent(id, (v) =>
+				v.replace(/\n[a-f0-9]{40}\n$/u, "\n" + previousExecutionTree + "\n"),
 			),
 			parent(id, (v) =>
 				v.replace(/\n[a-f0-9]{40}\n$/u, "\n" + predecessorTree + "\n"),
 			),
 			...lineages.flatMap((other) => [
-				parent(id, (v) => v.replace(predecessor, other)),
+				parent(id, (v) => v.replace(previousExecution, other)),
 				parent(id, (v) => other + "\n" + v),
-				parent(id, (v) => v.replace(predecessor, predecessor + "\n" + other)),
+				parent(id, (v) =>
+					v.replace(previousExecution, previousExecution + "\n" + other),
+				),
 			]),
 			// Neither order of any superseded two-parent shape qualifies.
 			...[
@@ -7088,16 +7395,17 @@ test("first delivery verifies both complete tree differences and all original hi
 				[pilot, corrected],
 				[base, revised],
 			].flatMap(([one, two]) => [
-				parent(id, (v) => v.replace(predecessor, one + "\n" + two)),
-				parent(id, (v) => v.replace(predecessor, two + "\n" + one)),
+				parent(id, (v) => v.replace(previousExecution, one + "\n" + two)),
+				parent(id, (v) => v.replace(previousExecution, two + "\n" + one)),
 			]),
 		]),
 		...[validator, pilot, base].map((id) => historyChange(id, file)),
-		...[predecessor, ...roots].flatMap((id) => [
+		...[predecessor, previousExecution, ...roots].flatMap((id) => [
 			...[false, true].flatMap((full) =>
 				[
 					"",
 					previousHead + "\n",
+					previousExecution + "\n",
 					executorSha + "\n",
 					predecessor + "\n" + measuredMerge + "\n",
 				].map(
@@ -7147,14 +7455,20 @@ test("first delivery verifies both complete tree differences and all original hi
 			),
 			difference(from, to, (v) => v.slice(0, -1)),
 		]),
-		...roots.flatMap((id) =>
-			successorFiles.flatMap((name) => [
-				replaceRow(predecessor, id, name, (v) => v.replace(" M", " A")),
-				replaceRow(predecessor, id, name, (v) => v.replace("100644", "100755")),
-				replaceRow(predecessor, id, name, (v) =>
+		...[
+			[predecessor, previousExecution, previousFiles],
+			...roots.flatMap((id) => [
+				[predecessor, id, previousFiles],
+				[previousExecution, id, successorFiles],
+			]),
+		].flatMap(([from, id, paths]) =>
+			paths.flatMap((name) => [
+				replaceRow(from, id, name, (v) => v.replace(" M", " A")),
+				replaceRow(from, id, name, (v) => v.replace("100644", "100755")),
+				replaceRow(from, id, name, (v) =>
 					v.replace(/[a-f0-9]{40}/u, measuredMerge),
 				),
-				replaceRow(predecessor, id, name, (v) =>
+				replaceRow(from, id, name, (v) =>
 					v.replace(/[a-f0-9]{40} M$/u, measuredMerge + " M"),
 				),
 			]),
