@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { previewArtifactReader } from "../../release/preview-artifact.ts";
 import { authorityText } from "../pilot-authority.ts";
+import { checkPilotWindow } from "../pilot-current.ts";
 import { pilotJson } from "../pilot-version.ts";
 import { controlRoot, initialClient, runnerNamespace } from "./pilot-control.ts";
-import { cutover, verifySharedPool } from "./pilot-cutover.ts";
+import { verifySharedPool } from "./pilot-cutover.ts";
 import { marker, rejection } from "./pilot-initial-policy.ts";
 import { managerClient, denied, toolFailure } from "./pilot-initial-manager.ts";
 import { initialMaterial } from "./pilot-initial.ts";
@@ -33,7 +34,8 @@ export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconc
 		assert(io.user.username===control.subjects.installer && isDeepStrictEqual(io.user.groups,control.groups.installer));
 		const reader=api??previewArtifactReader({PATH:"/usr/local/bin:/usr/bin:/bin",HOME:"/nonexistent"},
 			authorityText("github",controlRoot).trim(),directory);
-		verifySharedPool(io,reader,plan.cleanupSha256,[]);
+		const verified=verifySharedPool(io,reader,plan.cleanupSha256,[]);
+		assert(isDeepStrictEqual(verified,material.checkpoint!.proof) && isDeepStrictEqual(initialMaterial(),material));
 		return "PILOT_SHARED_POOL_SETTLED";
 	}
 	assert(["inspect","verify","create","reconcile"].includes(action) && write===Boolean(requested));
@@ -59,7 +61,13 @@ export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconc
 		source.requireUnchanged();
 		const now=lstatSync(directory);
 		assert(realpathSync(directory)===directory && now.dev===stat.dev && now.ino===stat.ino && now.mode===stat.mode && now.uid===stat.uid);
-		assert(isDeepStrictEqual(initialMaterial(action!=="reconcile"),material) && isDeepStrictEqual(record,pins(material)));
+		assert(isDeepStrictEqual(record,pins(material)) && isDeepStrictEqual(initialMaterial(action!=="reconcile"),material));
+		if(action==="reconcile")return checkPilotWindow(record.observedAt,record.expires);
+		// One final clock sample for all three windows. The checkpoint already
+		// bounds every source and the exclusive window, including earlier ends.
+		const {proof,validUntil}=material.checkpoint!;
+		checkPilotWindow(Math.max(plan.notBefore,proof.observedAt,record.observedAt),
+			Math.min(plan.expires,validUntil,record.expires));
 	};
 	const current=()=>{
 		originals();
@@ -71,8 +79,7 @@ export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconc
 		const runner=io.get("namespace",runnerNamespace).metadata;
 		assert(runner.name===runnerNamespace && runner.uid===plan.runnerUid && !runner.deletionTimestamp);
 		if(!material.legacy && action!=="reconcile"){
-			const {scope,proof,revision}=cutover(control,plan.cleanupSha256);
-			assert(proof.revisionNow===revision);
+			const {scope}=material.checkpoint!;
 			const target=io.get("namespace","agent-infra").metadata;
 			assert(target.name==="agent-infra" && target.uid===scope.businessUid && !target.deletionTimestamp &&
 				target.labels["agent-infra.agora.io/environment"]==="prod" &&
@@ -104,6 +111,7 @@ export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconc
 		next++;
 	}
 	current();
+	originals();
 	assert(!record.unsettled.length && !pending,"PILOT_INITIAL_RESULT_UNKNOWN");
 	if(!write){
 		if(next===list.length)return "PILOT_INITIAL_RECORDS_CONFIRMED";
@@ -136,14 +144,16 @@ export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconc
 		assert(rejected);
 	}
 	const ready=(reserved:boolean)=>{
-		current();
-		assert(!read(item));
 		io.identify();
 		required();
+		current();
+		assert(!read(item));
 		assert(!lstatSync(path(item,"created"),{throwIfNoEntry:false}));
 		for(const future of list.slice(next+1))for(const ext of ["intent","created"])
 			assert(!lstatSync(path(future,ext),{throwIfNoEntry:false}));
 		if(reserved)assert(localSource(path(item,"intent")).text===intent(item));
+		// Last check after the permission and object reads, both before the
+		// intent and before transport. A valid but different proof must stop.
 		originals();
 	};
 	ready(false);

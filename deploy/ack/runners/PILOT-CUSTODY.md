@@ -136,7 +136,7 @@ control.kubectlSha256 仍仅供原控制客户端使用。用 `/usr/bin/shasum -
 材料 namespaceUid、业务 businessUid、issuer、workflowId、完整 attempts、交接时刻 through、inventorySha256、
 以及真实专用执行 previous。逐次从原始记录区分旧任务的目标、注册、绑定、授权终态和清理。无法归属的记录不忽略。
 
-- attempts 按实际次序列出每个原生 run 和 attempt、job、head、runnerId、started、ended、conclusion、
+- 普通路径的 attempts 按实际次序列出每个原生 run 和 attempt、job、head、runnerId、started、ended、conclusion、
   before 和 after 的原 Helm revision、outcome、settledAt、receiptSha256。
   access 保存原池、安装及业务空间、注册、绑定和清理回执的独立摘要。只有确证未领取专用授权、
   无在途请求、无待清项，才能写 dedicated 为 not-issued，inFlight 和 pending 均为空。
@@ -148,12 +148,58 @@ control.kubectlSha256 仍仅供原控制客户端使用。用 `/usr/bin/shasum -
   已有专用执行时只核原租约及其末项，不再首装。已证专用使用为零时，初始 Lease 不设置 holderIdentity、
   不填 operation，保留 cutoverSha256。不能从空列表推断从未部署。
 
+#### 三笔旧作业的历史缺口
+
+[核销决定](https://github.com/AgoraIO-Extensions/agent-infra/issues/6053#issuecomment-8217912612)
+只允许在原试点安装、原 `agent-infra-deploy` 池用[已核事实](https://github.com/AgoraIO-Extensions/agent-infra/issues/6053#issuecomment-8216452147)
+及首装前复查替代下表三笔缺少的历史清理和收权凭据。三笔必须各出现一次，均保留 failure、unchanged 和原 revision。
+
+| run/attempt | job | runnerId | 原版 | 失败步骤 | 原因（cause） |
+| --- | --- | --- | --- | --- | --- |
+| 51192937202/1 | 158116391325 | 6582 | v0.1.30 | 2 | checkout-failed |
+| 51192937202/2 | 158139876827 | 6583 | v0.1.30 | 7 | git-failed-subcommand-unknown |
+| 51248173800/1 | 158300770783 | 6589 | v0.1.31 | 7 | source-timeout |
+
+1. 原权限方在原系统只读根独立留存 `cutover-8217912612.json`。核 decision、facts（上述两条原评论编号）、
+   target、inventorySha256、through、registrations、intervals、closure。target 固定原仓库、工作流路径与编号、
+   原安装和签发主体、集群及材料、业务、运行空间 UID、旧池名、原 AutoscalingRunnerSet UID 和 ARC 池编号。
+   registrations 将 job 与注册号、执行器原名、原注册和业务核账摘要对应。按表序逐笔查 intervals 中临时集到原池的所有权、
+   监听器目标及连续记录。按原始材料划定互不重叠的区间，须覆盖本次作业开始及唯一分配时刻。
+   按 run 和执行器原名、临时集名及绑定原件对回原生作业，不能按今天的同名对象补证。
+   多份独立原件可联合还原，已消失的 EphemeralRunner 或 Pod 无须补 UID。同名、相近时刻或自填摘要不足以建立关联。
+2. 原安装方在 initial-cleanup.json 的 review 固定 decision（8217912612）、runnerUid、poolUid、scaleSetId
+   和原权限方上述独立原件的 originalSha256。仅三笔的 access 用 failure 代替 cleanupSha256，
+   保存 runnerName、step、cause 和均为 unknown 的 cleanup、withdrawal。不得填入推测时间。
+   原注册、绑定、业务核账 settledAt 和 receiptSha256 仍须可证。保管方将完整范围摘要固定在登记起点。
+   缺 review 走原路径，原凭据损坏不会转用其他路径。混用、重号、错配或原件不全均停。
+3. 仅有三笔时 closure 为 null，cutover-current.json 不填 authorityClosedAt。其余每笔均须原完整清理凭据。
+   有普通记录时 closure 须保留原收权记录的 jobs、authorityClosedAt、sourceSha256。其覆盖范围是原整池，
+   或有独立证明的全部普通记录。不得事后缩界。收权不得早于覆盖范围最后一笔结束或晚于 through，
+   现况中必须核对同一时刻。全部记录均须在 through 前或当时完成核账。
+4. 原权限方在 cutover-current.json 的 review 绑定 originalSha256、change、planSha256、独占窗口 exclusive、
+   本次完整旧作业枚举 native 和注册列表 registry。按 [checkReview](pilot-cutover.ts) 交叉核对全量 all
+   和按表序的三项 jobs，每项都核目标和 revision（destination）、所有旧主体的直接、组、代行、令牌和工作负载写权（authority）、
+   旧编号单查与完整列表正对照、活跃分配、执行单元和监听器（activity）、在途和迟到写（writes）、独立登记全史清点、
+   起点及未决（history）。每份观测均需受控原始来源摘要 sourceSha256、observedAt、expires。
+   comparisonSha256 覆盖该现况文件去掉此字段后的紧凑 JSON，沿原字段顺序取 UTF-8。不能从计划反推独立原件。
+5. 在原方核准的独占窗口内重新取证，through 不晚于 observedThrough，各观测时间介于 observedThrough
+   与汇总 observedAt 之间。首装还须覆盖本轮计划，所有窗口含起点、不含终点，取最早截止。
+   目标缩容至零、作业已结束、旧注册查无、17 件按名查无，均不能代证实际清理、所有写权终止或零登记。
+   运行数和副本字段缺失不填零，无法独立查清必要现况、存在冲突或未决即停。已有公开事实不足以证明三笔全部关联。
+
+#### 原生查验与逐次复核
+
 原安装方先核原生工作流、完整派发和全部尝试、实际目标及每次终态。成功只报 PILOT_SHARED_POOL_SETTLED。
 首次启动及后续按次检查仍须重新读取，不能以首次核销替代当前证据。
 
 ```sh
 /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin "${PILOT_NODE24:?}" deploy/ack/runners/pilot-initial-install.ts pool
 ```
+
+pool、prepare、inspect、create、verify 在各自调用内固定首读现况，试算后落意图前及落意图后发送前均在查权后复核。
+同次换入另一份仍有效的现况也停止。跨次可由原权限方重新查全量并交付新鲜原件，保留稳定起点和原提案字节。
+离线 prepare 不查询原生作业，不能用 pool 的成功字符串代替受控核对。必须保证独占一直覆盖到服务端接收。
+意图后结果未知仅按原号 reconcile，不重投。日常仍须重新查验，不沿用首装窗口。
 
 ### 按原名逐件限创
 
@@ -291,6 +337,10 @@ node --test tests/ack-pilot-initial.test.mjs tests/ack-pilot-custody.test.mjs te
 
 替身只在合成环境模拟系统管理的挂载及原生客户端。核对真实保管程序的条件更新、权限分离、作废、失联与恢复。
 测试不能证明生产管理边界、备份独立性、剩余容量或执行器隔离。
+
+旧池用例见[首装回归](../../../tests/ack-pilot-initial.test.mjs)和[合成原件](../../../tests/support/pilot-cutover-fixture.mjs)。
+以首件 NEXT 为核销后的检查点。诊断分列正反试算、意图、模拟发送、立即回读和重发。两条完整路径均应有 17 件
+正试算、13 件负试算、17 次模拟发送和回读、三方通过。意图后换证应保留意图且不发送，丢响应只按原号查账，重发均为零。
 
 原生隔离回归按[回环工具准备](../review-runners/README.md#离线验证和现场交接)核验 controller-tools
 envtest 归档的官方 SHA-512，分别用 Kubernetes 1.33.0 配 kubectl v1.33.4、1.36.0 配 v1.36.1。仅用临时 HOME、回环
