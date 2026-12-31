@@ -2,7 +2,7 @@
 // PreToolUse only. No session lifecycle, scheduling, messaging or cleanup.
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	acceptanceCriteriaNotPassed,
@@ -16,7 +16,7 @@ import {
 	observeP3Caller,
 	renderCallerObservation,
 } from "./caller-diagnostic.mjs";
-import { evaluate } from "./guard.mjs";
+import { evaluate, mergeLocations } from "./guard.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 
 const MAX_BEHIND = 20;
@@ -32,7 +32,7 @@ function run(command, args, options = {}) {
 	}).trim();
 }
 
-export function repositoryRoot(cwd) {
+function projectCheckout(cwd) {
 	try {
 		const root = run("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
 			timeout: 5_000,
@@ -41,11 +41,90 @@ export function repositoryRoot(cwd) {
 			timeout: 5_000,
 		});
 		return /[/:]AgoraIO-Extensions\/agent-infra(?:\.git)?$/.test(origin)
-			? root
+			? { root, origin }
 			: null;
 	} catch {
 		return null;
 	}
+}
+
+export function repositoryRoot(cwd) {
+	return projectCheckout(cwd)?.root ?? null;
+}
+
+// The trusted hook and the command must refer to the same Git repository.
+// For linked checkouts verify Git's reverse pointer as well as the forward one.
+function registeredCheckout(root) {
+	try {
+		const git = (dir, ...args) =>
+			run("git", ["-C", dir, ...args], { timeout: 5_000 });
+		const common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+		const [shared, privateDir] = git(
+			root,
+			...common,
+			"--absolute-git-dir",
+		).split("\n");
+		if (shared !== git(import.meta.dirname, ...common)) return false;
+		const entries = git(
+			import.meta.dirname,
+			"worktree",
+			"list",
+			"--porcelain",
+			"-z",
+		);
+		if (
+			entries.split("\0").filter((entry) => entry === `worktree ${root}`)
+				.length !== 1
+		)
+			return false;
+		const dotGit = join(root, ".git");
+		if (privateDir === shared) return privateDir === dotGit;
+		return (
+			dirname(privateDir) === join(shared, "worktrees") &&
+			readFileSync(join(privateDir, "gitdir"), "utf8").trim() === dotGit
+		);
+	} catch {
+		return false;
+	}
+}
+
+function mergeLocationConflict(payload, cwd, checkout) {
+	const { command, workdir } = payload.tool_input ?? {};
+	if (payload.tool_name !== "Bash" || typeof command !== "string") return false;
+	const merge = mergeLocations(command);
+	if (!merge) return false;
+	let dir = cwd;
+	const roots = [];
+	for (const path of [
+		...(workdir === undefined ? [] : [workdir]),
+		...merge.directories,
+	]) {
+		if (typeof path !== "string" || !path) {
+			roots.push(null);
+			continue;
+		}
+		dir = resolve(dir, path);
+		roots.push(dir === cwd ? checkout?.root : repositoryRoot(dir));
+	}
+	const { GH_REPO, GH_HOST, GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR } =
+		process.env;
+	if (!checkout)
+		return merge.project || GH_REPO === REPOSITORY || roots.some(Boolean);
+	return (
+		typeof payload.cwd !== "string" ||
+		!isAbsolute(cwd) ||
+		merge.override ||
+		(GH_REPO && GH_REPO !== REPOSITORY) ||
+		(GH_HOST && GH_HOST !== "github.com") ||
+		GIT_DIR ||
+		GIT_WORK_TREE ||
+		GIT_COMMON_DIR ||
+		!/^(?:git@github\.com:|https:\/\/github\.com\/|ssh:\/\/git@github\.com\/)AgoraIO-Extensions\/agent-infra(?:\.git)?$/.test(
+			checkout.origin,
+		) ||
+		roots.some((root) => root !== checkout.root) ||
+		!registeredCheckout(checkout.root)
+	);
 }
 
 function ghJson(args) {
@@ -189,7 +268,10 @@ export async function handle(
 ) {
 	if (payload?.hook_event_name !== "PreToolUse") return null;
 	const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
-	const root = repositoryRoot(cwd);
+	const checkout = projectCheckout(cwd);
+	if (mergeLocationConflict(payload, cwd, checkout))
+		return deny("合入命令的目标仓库、启动工作区或命令目录无法核同。");
+	const root = checkout?.root;
 	if (!root) return null;
 	try {
 		const reason = await evaluate(payload, {
@@ -197,14 +279,23 @@ export async function handle(
 			p3Sources,
 			p3Root: root,
 			checkPullRequestCreate: (argv) => checkPullRequestCreate(argv, cwd),
-			mergeOwner: (number, head) =>
-				requireMergeOwner(
+			mergeOwner: (number, head) => {
+				const authorized = requireMergeOwner(
+					root,
 					payload.session_id,
 					number,
 					head,
 					ghJson,
 					callerSources,
-				),
+				);
+				const current = projectCheckout(cwd);
+				return (
+					authorized === true &&
+					current?.root === root &&
+					current.origin === checkout.origin &&
+					!mergeLocationConflict(payload, cwd, current)
+				);
+			},
 			deploymentRole: () =>
 				deploymentWorker(root, payload.session_id, callerSources).role,
 		});
