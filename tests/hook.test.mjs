@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -202,4 +202,90 @@ test("no lifecycle handlers or shared state and inaccessible protected input den
 		result.hookSpecificOutput.permissionDecisionReason,
 		/missing-pr-body/,
 	);
+});
+
+test("a project merge cannot skip the guard or borrow another command directory", async (t) => {
+	const outside = mkdtempSync(join(tmpdir(), "hook-outside-"));
+	t.after(() => rmSync(outside, { recursive: true, force: true }));
+	const root = process.cwd();
+	const merge = "gh pr merge 2 --squash --match-head-commit " + "a".repeat(40);
+	const repo = "AgoraIO-Extensions/agent-infra";
+	let calls = 0;
+	const check = (cwd, command, workdir) =>
+		handle(
+			{
+				hook_event_name: "PreToolUse",
+				tool_name: "Bash",
+				cwd,
+				tool_input: { command, workdir },
+			},
+			{
+				callerSources: {
+					orca() {
+						calls++;
+						throw new Error("private diagnostic");
+					},
+				},
+			},
+		);
+	for (const [cwd, command, dir] of [
+		[outside, `cd "${root}" || ${merge}`],
+		[outside, `cd "${root}" && ${merge} && gh pr view 2`],
+		[outside, `sh -c '${merge}'`, root],
+		[outside, `env ${merge}`, root],
+		[outside, `gh -R${repo} pr merge 2 --disable-auto`],
+		[outside, `GH_REPO=${repo} ${merge}`],
+		[root, `GH_REPO=other/repo ${merge}`],
+		[root, `GH_HOST=other.invalid ${merge}`],
+		[undefined, merge, root],
+		[42, merge, root],
+		[root, merge, outside],
+		[root, merge, null],
+		[root, `cd "${outside}" && ${merge}`],
+	]) {
+		const result = await check(cwd, command, dir);
+		assert.equal(result?.hookSpecificOutput?.permissionDecision, "deny");
+		assert.match(
+			result.hookSpecificOutput.permissionDecisionReason,
+			/合入.*工作区/,
+		);
+	}
+	assert.equal(await check(outside, "gh pr view 2", root), null);
+	assert.equal(await check(outside, merge, outside), null);
+	// An unrelated local Git repository can declare exactly the same origin.
+	const clone = join(outside, "clone");
+	const other = join(clone, ".git");
+	for (const folder of ["refs", "objects"])
+		mkdirSync(join(other, folder), { recursive: true });
+	writeFileSync(join(other, "HEAD"), "ref: refs/heads/main\n");
+	for (const host of ["github.com", "other.invalid"]) {
+		writeFileSync(
+			join(other, "config"),
+			`[remote "origin"]\nurl = git@${host}:${repo}.git\n`,
+		);
+		const result = await check(clone, merge);
+		assert.match(
+			result.hookSpecificOutput.permissionDecisionReason,
+			/合入.*工作区/,
+		);
+	}
+	assert.equal(calls, 0);
+	// A verified project location now reaches identity checks from a Bot folder.
+	for (const [cwd, command, dir] of [
+		[root, merge, root],
+		[outside, merge, root],
+		[outside, `cd "${root}" && ${merge}`],
+	]) {
+		const result = await check(cwd, command, dir);
+		assert.equal(result.hookSpecificOutput.permissionDecision, "deny");
+		assert.match(
+			result.hookSpecificOutput.permissionDecisionReason,
+			/席位或原生线程/,
+		);
+		assert.doesNotMatch(
+			result.hookSpecificOutput.permissionDecisionReason,
+			/private diagnostic/,
+		);
+	}
+	assert.equal(calls, 3);
 });

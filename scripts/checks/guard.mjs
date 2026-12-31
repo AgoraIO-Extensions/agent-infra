@@ -3,7 +3,8 @@
 // a security boundary. evaluate() returns a refusal reason, or null to allow.
 
 import { admitP3Command } from "../../deploy/ack/p3-release.mjs";
-import { hasFlag, optionValues, simpleCommands } from "./shell.mjs";
+import { MergeRefusal } from "./authority.mjs";
+import { hasFlag, lex, optionValues, simpleCommands } from "./shell.mjs";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const restoreFile = "restore-ack-4438-receivers.yml";
@@ -131,8 +132,10 @@ function ownerMerge(args, repositories, context) {
 		return mergeOnly;
 	try {
 		return context.mergeOwner?.(number, head) === true ? null : mergeOnly;
-	} catch {
-		return mergeOnly;
+	} catch (error) {
+		return error instanceof MergeRefusal
+			? error.message + mergeOnly
+			: mergeOnly;
 	}
 }
 
@@ -295,6 +298,42 @@ function ghArgsWithoutRepository(argv, repositories) {
 		else args.push(word);
 	}
 	return args;
+}
+
+// Only use command hints to detect a protected target or a location conflict.
+// The hook still needs its own repository context before it can admit a merge.
+export function mergeLocations(command) {
+	const directories = [];
+	let project = false;
+	let found = false;
+	const commands = simpleCommands(command);
+	for (const argv of commands) {
+		const program = argv[0].split("/").at(-1);
+		if (program === "cd" || program === "pushd" || program === "popd")
+			directories.push(program === "cd" && argv.length === 2 ? argv[1] : null);
+		if (program !== "gh") continue;
+		const repositories = [];
+		const [group, action] = ghArgsWithoutRepository(argv, repositories);
+		if (group !== "pr" || action !== "merge") continue;
+		found = true;
+		project ||= repositories.some(
+			(name) => name === repository || name === "github.com/" + repository,
+		);
+	}
+	if (!found) return null;
+	const tokens = lex(command);
+	const overrides = tokens.filter(({ word }) =>
+		/^(GH_REPO|GH_HOST|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE)=/.test(word),
+	);
+	project ||= overrides.some(({ word }) => word === "GH_REPO=" + repository);
+	// A new cross-directory route may contain only the literal CLI, with
+	// an optional single "cd <dir> &&". Do not infer a wrapper's working dir.
+	const offset = tokens[0].word === "cd" && tokens[2]?.op === "&&" ? 3 : 0;
+	const argv = commands.at(-1);
+	const standalone =
+		tokens.length === offset + argv.length &&
+		argv.every((word, i) => tokens[offset + i].word === word);
+	return { directories, project, standalone, override: overrides.length > 0 };
 }
 
 async function deployRunRule(runId, context) {
