@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import cp from "node:child_process";
 import fs, {
 	linkSync,
 	mkdirSync,
@@ -11,12 +12,21 @@ import fs, {
 	writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import os from "node:os";
 import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
+import {
+	isolatedPath,
+	logical,
+	nativeAcl,
+	openedRoot,
+	physical,
+} from "./support/pilot-authority-fs.mjs";
 import { attach, mount } from "./support/pilot-control-boundary.mjs";
 import { fixture } from "./support/pilot-control-fixture.mjs";
 import "./support/pilot-initial-admission.mjs";
+import "./support/pilot-initial-direct.mjs";
 import {
 	privateScope,
 	fixture as tree,
@@ -26,6 +36,9 @@ const { initialControl } = await import(
 	"../deploy/ack/runners/pilot-initial.ts"
 );
 const { pilotDigest } = await import("../deploy/ack/pilot-version.ts");
+const { authorityText, readPilotAuthority } = await import(
+	"../deploy/ack/pilot-authority.ts"
+);
 const { approvalName, journalName, controlClient } = await import(
 	"../deploy/ack/runners/pilot-control.ts"
 );
@@ -1225,6 +1238,485 @@ function cutoverFixture(t, scenario = { reviewed: true }, withHistory = false) {
 	return { ...f, intents, count, pool };
 }
 
+// Mount the same originals once. Only the OS boundary and external transports
+// change; the client reads the actual paths and bytes supplied by the program.
+function intercept(t, target, method, replacement) {
+	const mock = t.mock.method(target, method, replacement);
+	syncBuiltinESMExports();
+	t.after(() => {
+		mock.mock.restore();
+		syncBuiltinESMExports();
+	});
+}
+
+function ordinaryDirectory(run) {
+	const original = os.platform;
+	try {
+		os.platform = () => "linux";
+		syncBuiltinESMExports();
+		return run();
+	} finally {
+		os.platform = original;
+		syncBuiltinESMExports();
+	}
+}
+
+const nativeDarwin = { skip: process.platform !== "darwin" };
+const unavailable = { message: "PILOT_AUTHORITY_UNAVAILABLE" };
+function darwinMapping(t) {
+	if (process.platform !== "darwin")
+		intercept(t, os, "platform", () => "darwin");
+}
+
+test("control path: system hop, unchanged originals, consumers, receipts and three parties", (t) => {
+	darwinMapping(t);
+	const f = cutoverFixture(t, { reviewed: true }, true);
+	const dir = f.plan.directory;
+	const original = (name) =>
+		readFileSync(join(dir, "independent", name), "utf8");
+	const planBytes = original("initial.json");
+	const ordinary = ordinaryDirectory(() => initialMaterial());
+	assert.deepEqual(ordinary, initialMaterial());
+	if (process.platform === "darwin") {
+		assert.equal(fs.realpathSync(logical), physical);
+		assert.equal(fs.lstatSync("/etc").isSymbolicLink(), true);
+		assert.equal(fs.realpathSync("/etc"), "/private/etc");
+	}
+	assert.equal(authorityText("initial.json", logical), planBytes);
+	const apiBytes = "synthetic-pool\n";
+	writeFileSync(join(dir, "independent", "github"), apiBytes, { mode: 0o600 });
+	const execute = cp.execFileSync;
+	const open = fs.openSync;
+	const opened = new Map();
+	const clients = { darwin: 0, linux: 0 };
+	let queries = 0;
+	intercept(t, fs, "openSync", (path, flags, ...rest) => {
+		if (typeof path === "string" && dirname(path) === physical) {
+			assert.ok(flags & fs.constants.O_NOFOLLOW);
+			assert.ok(flags & fs.constants.O_NONBLOCK);
+			opened.set(path, (opened.get(path) ?? 0) + 1);
+		}
+		return open(path, flags, ...rest);
+	});
+	function consume(path) {
+		const fd = open(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+		try {
+			const actual = fs.fstatSync(fd);
+			const expected = fs.lstatSync(isolatedPath(path));
+			assert.equal(actual.ino, expected.ino);
+			assert.equal(actual.dev, expected.dev);
+			return fs.readFileSync(fd, "utf8");
+		} finally {
+			fs.closeSync(fd);
+		}
+	}
+	intercept(t, cp, "execFileSync", (bin, args, opts) => {
+		if (bin === "gh") {
+			assert.equal(opts.env.GH_TOKEN, apiBytes.trim());
+			assert.equal(opts.env.PATH, "/usr/local/bin:/usr/bin:/bin");
+			assert.equal(opts.env.HOME, "/nonexistent");
+			queries++;
+			return Buffer.from(
+				JSON.stringify(f.api.json(args.at(-1).split("agent-infra/")[1])),
+			);
+		}
+		if (bin === "/usr/local/bin/kubectl" && args[2] !== "--context") {
+			assert.equal(args[1], join(openedRoot(), "client.json"));
+			const bytes = consume(args[1]);
+			assert.equal(bytes, original("client.json"));
+			const token = JSON.parse(bytes).users[0].user.tokenFile;
+			assert.equal(token, join(logical, "token"));
+			assert.equal(consume(token), original("token"));
+			clients[os.platform()]++;
+		}
+		return execute(bin, args, opts);
+	});
+	const all = f.start({
+		run: (action) => installInitial(action),
+		prepare: (action) => {
+			const child = cp.spawnSync(
+				process.execPath,
+				[join(import.meta.dirname, "support/pilot-initial-cli.mjs"), action],
+				{
+					env: { HOME: dir },
+					encoding: "utf8",
+					timeout: 15000,
+				},
+			);
+			assert.equal(child.status, 0, child.stderr);
+			assert.equal(child.stdout, "PILOT_INITIAL_PROPOSAL_ONLY\n");
+		},
+		repeatPrepare: false,
+	});
+	const proposal = JSON.stringify(ordinary.proposal);
+	assert.equal(readFileSync(join(dir, "pilot-initial.json"), "utf8"), proposal);
+	assert.equal(all.length, 17);
+	assert.match(installInitial("inspect"), /NOT_INSTALLED_NEXT/);
+	for (const item of all) {
+		const key = slot(item);
+		assert.equal(
+			installInitial("create", key),
+			"PILOT_INITIAL_AWAITING_ORIGINAL",
+		);
+		f.pin(item);
+		const audit = f.audit.get(key);
+		const basename = join(dir, `initial-${key}`);
+		assert.equal(
+			readFileSync(basename + ".intent", "utf8"),
+			JSON.stringify({
+				change: ordinary.plan.change,
+				planSha256: digest(ordinary.plan),
+				proposalSha256: pilotDigest(proposal),
+				slot: key,
+				body: digest(item),
+			}),
+		);
+		assert.equal(
+			readFileSync(basename + ".created", "utf8"),
+			JSON.stringify({
+				uid: audit.uid,
+				resourceVersion: audit.resourceVersion,
+			}),
+		);
+	}
+	assert.equal(installInitial("verify"), "PILOT_INITIAL_RECORDS_CONFIRMED");
+	assert.equal(
+		ordinaryDirectory(() => installInitial("reconcile")),
+		"PILOT_INITIAL_RECORDS_CONFIRMED",
+	);
+	f.handOver();
+	for (const role of parties) {
+		f.state.role = role;
+		initialControl("verify");
+		ordinaryDirectory(() => initialControl("verify"));
+	}
+	assert.equal(original("initial.json"), planBytes);
+	assert.equal(original("initial-pins.json"), JSON.stringify(f.attested));
+	assert.equal(queries, 9);
+	assert.ok(clients.darwin > 0 && clients.linux > 0);
+	for (const name of [
+		"github",
+		"initial.json",
+		"initial-history.json",
+		"initial-bar.json",
+		"initial-cleanup.json",
+		"cutover-current.json",
+		"cutover-8217912612.json",
+		"initial-pins.json",
+		"control.json",
+		"client.json",
+		"token",
+		"execution-clean.json",
+	]) {
+		assert.ok(opened.get(join(physical, name)) > 0, name);
+	}
+	f.count("native-control", [17, 17, 17, 0]);
+	t.diagnostic(
+		JSON.stringify({
+			native: process.platform,
+			system: fs.readlinkSync("/etc"),
+			physicalFiles: opened.size,
+			clients,
+			queries,
+			intentsCompared: all.length,
+			receiptsCompared: all.length,
+			roles: parties.length,
+		}),
+	);
+});
+
+test("control path: only the explicit control root accepts the exact system hop", (t) => {
+	darwinMapping(t);
+	const f = cutoverFixture(t);
+	const load = () => readPilotAuthority("initial.json", logical);
+	const readlink = fs.readlinkSync;
+	let target = "private/etc";
+	intercept(t, fs, "readlinkSync", (p, ...args) =>
+		p === "/etc" ? target : readlink(p, ...args),
+	);
+	for (target of ["private/etc", "/private/etc"])
+		assert.deepEqual(load(), f.plan);
+	for (target of [
+		"etc",
+		"/etc",
+		"other",
+		"private/./etc",
+		"/private/etc/",
+		"/private//etc",
+		"../private/etc",
+		"private/extra/../etc",
+	])
+		assert.throws(load, unavailable);
+	target = "private/etc";
+	for (const root of [logical, physical]) {
+		process.env.PILOT_AUTHORITY_DIR = root;
+		assert.throws(() => readPilotAuthority("initial.json"), unavailable);
+		assert.throws(() => authorityText("initial.json"), unavailable);
+	}
+	for (const name of ["../initial.json", "token/child", "/absolute", "..", ""])
+		assert.throws(() => authorityText(name, logical), unavailable);
+	process.env.PILOT_AUTHORITY_DIR = "/synthetic-authority";
+	assert.deepEqual(readPilotAuthority("initial.json"), f.plan);
+	assert.deepEqual(load(), f.plan);
+	intercept(t, process, "geteuid", () => 0);
+	assert.throws(load, unavailable);
+	intercept(t, process, "getuid", () => 0);
+	assert.throws(load, unavailable);
+	f.count("target-and-source");
+});
+
+test("control path: reject replaceable or redirected components before opening files", (t) => {
+	darwinMapping(t);
+	const f = cutoverFixture(t);
+	const stat = fs.lstatSync;
+	const open = fs.openSync;
+	let selected;
+	let patch;
+	let opens = 0;
+	let rejected = 0;
+	intercept(t, fs, "lstatSync", (p, ...args) => {
+		const s = stat(p, ...args);
+		return p === selected ? Object.assign(s, patch(s)) : s;
+	});
+	intercept(t, fs, "openSync", (path, ...args) => {
+		if (dirname(path) === physical) opens++;
+		return open(path, ...args);
+	});
+	for (selected of [
+		"/etc",
+		"/",
+		"/private",
+		"/private/etc",
+		dirname(physical),
+		physical,
+		join(physical, "initial.json"),
+	]) {
+		for (patch of [
+			() => ({ uid: 1n }),
+			(s) => ({ mode: s.mode | 0o020n }),
+			(s) => ({ mode: s.mode | 0o002n }),
+			() => ({
+				isDirectory: () => false,
+				isFile: () => false,
+				isSymbolicLink: () => false,
+			}),
+			...(selected === "/etc" ? [() => ({ nlink: 2n })] : []),
+		]) {
+			assert.throws(f.pool, unavailable);
+			rejected++;
+		}
+	}
+	assert.equal(opens, 0);
+	f.count("components");
+	t.diagnostic(JSON.stringify({ rejected, opens }));
+});
+
+test(
+	"control path: native lower files, ACL evidence and the original descriptor",
+	nativeDarwin,
+	(t) => {
+		const f = cutoverFixture(t);
+		const dir = join(f.plan.directory, "independent");
+		const name = join(dir, "initial.json");
+		const read = () => authorityText("initial.json", logical);
+		const spawn = cp.spawnSync;
+		let badAcl = false;
+		intercept(t, cp, "spawnSync", (bin, args, opts) => {
+			if (bin !== "/bin/ls" || !args.includes(physical))
+				return spawn(bin, args, opts);
+			const result = nativeAcl(args, opts);
+			if (badAcl) result.stdout += " 0: group:everyone allow delete_child\n";
+			return result;
+		});
+		assert.equal(read(), JSON.stringify(f.plan));
+		badAcl = true;
+		assert.throws(read, unavailable);
+		badAcl = false;
+		linkSync(name, name + ".extra");
+		assert.throws(read, unavailable);
+		fs.unlinkSync(name + ".extra");
+		fs.renameSync(name, name + ".original");
+		symlinkSync(name + ".original", name);
+		assert.throws(read, unavailable);
+		fs.unlinkSync(name);
+		for (const size of [0, 1048577]) {
+			writeFileSync(name, Buffer.alloc(size), { flag: "wx", mode: 0o600 });
+			assert.throws(read, unavailable);
+			fs.unlinkSync(name);
+		}
+		fs.renameSync(name + ".original", name);
+		const original = fs.readFileSync;
+		let replaced = false;
+		intercept(t, fs, "readFileSync", (fd, ...args) => {
+			const raw = original(fd, ...args);
+			if (typeof fd === "number" && !replaced) {
+				replaced = true;
+				replaceOriginal(name);
+			}
+			return raw;
+		});
+		assert.throws(read, unavailable);
+		assert.ok(replaced);
+		f.count("native-file");
+	},
+);
+
+function replaceOriginal(file) {
+	writeFileSync(file + ".new", fs.readFileSync(file), {
+		flag: "wx",
+		mode: 0o600,
+	});
+	fs.renameSync(file + ".new", file);
+}
+
+test("control path: sibling publication preserves the selected file and rechecks its parents", (t) => {
+	darwinMapping(t);
+	const f = cutoverFixture(t);
+	const original = fs.readFileSync;
+	const stat = fs.lstatSync;
+	const spawn = cp.spawnSync;
+	let action;
+	let published;
+	intercept(t, fs, "readFileSync", (fd, ...args) => {
+		const value = original(fd, ...args);
+		if (typeof fd === "number" && !published) {
+			mount("sibling-" + action + ".json", {});
+			published = true;
+		}
+		return value;
+	});
+	intercept(t, fs, "lstatSync", (path, ...args) => {
+		const result = stat(path, ...args);
+		if (published && path === physical) {
+			result.ctimeNs += 1n;
+			if (action === "replace") result.ino += 1n;
+		}
+		return result;
+	});
+	intercept(t, cp, "spawnSync", (bin, args, opts) => {
+		const result = spawn(bin, args, opts);
+		if (published && action === "acl" && bin === "/bin/ls")
+			result.stdout += " 0: group:everyone allow delete_child\n";
+		return result;
+	});
+	const read = () => readPilotAuthority("initial.json", logical);
+	for (action of ["publish", "replace", "acl"]) {
+		published = false;
+		if (action === "publish") assert.deepEqual(read(), f.plan);
+		else assert.throws(read, unavailable);
+		assert.ok(published);
+	}
+});
+
+test("control path: initial clients reject foreign token paths before authentication", (t) => {
+	const f = cutoverFixture(t);
+	const client = read(join(f.plan.directory, "independent", "client.json"));
+	mount("control.json", f.control);
+	client.users[0].user.tokenFile = "/run/pilot-observation/token";
+	mount("client.json", client);
+	f.state.role = "observer";
+	assert.equal(
+		ordinaryDirectory(() => controlClient("observer")).role,
+		"observer",
+	);
+	const tokenRejected = (error) =>
+		error.code === "ERR_ASSERTION" &&
+		error.stack.includes("pinnedClient") &&
+		error.message.includes("tokenFile");
+	let calls = 0;
+	intercept(t, cp, "execFileSync", () => {
+		calls++;
+		throw new Error("unexpected transport");
+	});
+	for (const tokenFile of [
+		join(physical, "token"),
+		"/run/pilot-observation/token",
+		join(logical, "other"),
+	]) {
+		client.users[0].user.tokenFile = tokenFile;
+		mount("client.json", client);
+		assert.throws(f.pool, tokenRejected);
+		assert.throws(() => initialControl("verify"), tokenRejected);
+	}
+	assert.equal(calls, 0);
+	f.count("foreign-token");
+});
+
+for (const name of ["client.json", "token"]) {
+	test(
+		"control path: reject alias mismatch and replacement of " +
+			name +
+			" before client use",
+		(t) => {
+			darwinMapping(t);
+			const f = cutoverFixture(t);
+			const stat = fs.lstatSync;
+			let different = true;
+			intercept(t, fs, "lstatSync", (p, ...args) => {
+				const s = stat(p, ...args);
+				if (different && p === join(logical, name)) s.ino++;
+				return s;
+			});
+			assert.throws(f.pool, unavailable);
+			different = false;
+			const exec = cp.execFileSync;
+			let calls = 0;
+			intercept(t, cp, "execFileSync", (bin, ...args) => {
+				const result = exec(bin, ...args);
+				if (bin === "/usr/local/bin/kubectl" && ++calls === 1)
+					replaceOriginal(join(f.plan.directory, "independent", name));
+				return result;
+			});
+			assert.throws(f.pool, unavailable);
+			assert.equal(calls, 1);
+			f.count("reopen-" + name);
+		},
+	);
+}
+
+for (const after of [false, true]) {
+	for (const file of [
+		"initial.json",
+		"initial-history.json",
+		"initial-bar.json",
+		"initial-cleanup.json",
+		"cutover-current.json",
+		"cutover-8217912612.json",
+		"initial-pins.json",
+	]) {
+		const phase = after ? "after intent" : "before intent";
+		test("control path: same bytes replaced " + phase + " " + file, (t) => {
+			darwinMapping(t);
+			const f = cutoverFixture(t);
+			const [first] = f.start({ repeatPrepare: false });
+			let changed = false;
+			const replace = () => {
+				replaceOriginal(join(f.plan.directory, "independent", file));
+				changed = true;
+			};
+			if (after)
+				observe(f, () => {
+					if (!changed && f.intents() === 1) replace();
+				});
+			else f.log.race = replace;
+			const create = () => installInitial("create", slot(first));
+			assert.throws(
+				create,
+				after ? /PILOT_INITIAL_RESULT_UNKNOWN/ : unavailable,
+			);
+			assert.ok(changed);
+			if (after) {
+				assert.throws(
+					() => installInitial("reconcile"),
+					/PILOT_INITIAL_RESULT_UNKNOWN/,
+				);
+				assert.throws(create, /PILOT_INITIAL_RESULT_UNKNOWN/);
+			}
+			f.count(phase + " " + file, [Number(after), 0, 0, 0]);
+		});
+	}
+}
+
 for (const [label, scenario, withHistory] of [
 	["exact three without ephemeral UIDs", { reviewed: true }, false],
 	["exact three with preserved history", { reviewed: true }, true],
@@ -1692,10 +2184,7 @@ for (const stage of ["pool", "prepare", "inspect"]) {
 		const open = fs.openSync;
 		let reads = 0;
 		const mock = t.mock.method(fs, "openSync", (path, ...args) => {
-			if (
-				path === "/etc/agent-infra/pilot-control/cutover-current.json" &&
-				++reads === 2
-			)
+			if (path === join(openedRoot(), "cutover-current.json") && ++reads === 2)
 				changeObservation(f);
 			return open(path, ...args);
 		});
@@ -1707,7 +2196,12 @@ for (const stage of ["pool", "prepare", "inspect"]) {
 					: stage === "prepare"
 						? initialControl("prepare")
 						: installInitial("inspect");
-			assert.throws(run, { code: "ERR_ASSERTION" });
+			assert.throws(
+				run,
+				process.platform === "darwin"
+					? { message: "PILOT_AUTHORITY_UNAVAILABLE" }
+					: { code: "ERR_ASSERTION" },
+			);
 			assert(reads >= 2);
 			if (stage !== "inspect")
 				assert(!readdirSync(f.plan.directory).includes("pilot-initial.json"));
@@ -3036,8 +3530,12 @@ if (privateRelease) {
 		host.account = { ...account, homedir: process.env.HOME };
 		reject();
 		host.account = account;
+		const material = initialMaterial();
 		const euid = t.mock.method(process, "geteuid", () => account.uid + 1);
-		reject();
+		assert.throws(
+			() => managerClient(material),
+			/PILOT_INITIAL_TOOL_UNAVAILABLE/,
+		);
 		euid.mock.restore();
 		const parent = dirname(binary);
 		const ancestor = dirname(parent);

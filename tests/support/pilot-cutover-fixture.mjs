@@ -9,7 +9,12 @@ export const management = {
 	groups: ["system:authenticated"],
 };
 export const change = "98765432-1234-4321-8123-abc123123123";
-export function oldBoundary(control, businessUid = "prod", scenario = {}) {
+export function oldBoundary(
+	control,
+	businessUid = "prod",
+	scenario = {},
+	save = mount,
+) {
 	const { installation, clusterUid, namespaceUid } = control;
 	const now = Date.now();
 	const access = {
@@ -119,7 +124,7 @@ export function oldBoundary(control, businessUid = "prod", scenario = {}) {
 	scenario.alter?.({ scope, original, native });
 	if (original) {
 		scope.review.originalSha256 = hash(original);
-		mount("cutover-8217912612.json", original);
+		save("cutover-8217912612.json", original);
 	}
 	const refresh = () => {
 		const proof = {
@@ -135,8 +140,8 @@ export function oldBoundary(control, businessUid = "prod", scenario = {}) {
 			comparisonSha256: sha("closed scope"),
 			unsettled: [],
 		};
-		mount("initial-cleanup.json", scope);
-		mount("cutover-current.json", proof);
+		save("initial-cleanup.json", scope);
+		save("cutover-current.json", proof);
 		return proof;
 	};
 	const proof = refresh();
@@ -310,13 +315,13 @@ function archive(scope, wholePool) {
 	};
 }
 
-export function publishCurrent(proof) {
+export function publishCurrent(proof, save = mount) {
 	const { comparisonSha256: _, ...observations } = proof;
 	if (proof.review) proof.comparisonSha256 = hash(observations);
-	mount("cutover-current.json", proof);
+	save("cutover-current.json", proof);
 }
 
-export function mountReview(boundary, plan) {
+export function mountReview(boundary, plan, save = mount) {
 	const { scope, original, proof, native } = boundary;
 	const { target, closure } = original;
 	const { observedAt } = proof;
@@ -415,10 +420,10 @@ export function mountReview(boundary, plan) {
 		all: current(native),
 		jobs: native.filter((r) => r.access.failure).map((r) => current([r])),
 	};
-	publishCurrent(proof);
+	publishCurrent(proof, save);
 }
 
-export function originFor(control, boundary, tip) {
+export function originFor(control, boundary, tip, save = mount) {
 	const bar = {
 		version: barred,
 		checkSha256: sha("name only"),
@@ -446,6 +451,6 @@ export function originFor(control, boundary, tip) {
 		sha256: origin.head ?? hash(origin),
 		originSha256: hash(origin),
 	};
-	mount("initial-bar.json", bar);
+	save("initial-bar.json", bar);
 	return origin;
 }
