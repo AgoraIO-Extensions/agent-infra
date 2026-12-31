@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import child from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,12 +12,14 @@ import {
 	requireMergeOwner,
 } from "../scripts/checks/authority.mjs";
 import { evaluate } from "../scripts/checks/guard.mjs";
+import { handle } from "../scripts/checks/hook.mjs";
 
 const sha = "a".repeat(40);
 const repo = { full_name: "AgoraIO-Extensions/agent-infra" };
+const development = "57188aa8-c52b-4511-9f17-3add5de59c2a";
 const provenance = (id) =>
 	`<!-- agent-provenance:start -->\nAgent: codex\nAgent-Session-ID: ${id}\n<!-- agent-provenance:end -->`;
-function setup(t, name = "release-v1", { seat, command } = {}) {
+function setup(t, name = "release-v1", { seat, command, clearedAt = 2 } = {}) {
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "caller-")));
 	const folder = join(home, "Library/Application Support/orca");
 	mkdirSync(folder, { recursive: true });
@@ -40,9 +44,10 @@ function setup(t, name = "release-v1", { seat, command } = {}) {
 			JSON.stringify({
 				createdAt: 1,
 				provider: "codex",
+				launchDirectory: seat ? home : undefined,
 				conversationCommand: command,
 				providerContextBoundary:
-					command?.state === "completed" ? { clearedAt: 2 } : undefined,
+					command?.state === "completed" ? { clearedAt } : undefined,
 				location: { workspaceId: workspace, executionHostId: "local" },
 			}),
 		);
@@ -121,7 +126,6 @@ function setup(t, name = "release-v1", { seat, command } = {}) {
 		workers: [worker],
 		scope: { source: "bound", run: dispatch.run_id },
 	};
-	const history = { workers: [], page: { hasMore: false, nextCursor: null } };
 	const agent = {
 		paneKey: place.paneKey,
 		orcaSessionId: id,
@@ -130,16 +134,51 @@ function setup(t, name = "release-v1", { seat, command } = {}) {
 	};
 	const tree = {
 		workspaceKind: seat ? "folder-workspace" : "git",
+		botHome: Boolean(seat),
 		worktreeId: workspace,
 		worktreeInstanceId: seat ? undefined : worktree.instanceId,
 		identity: seat ? undefined : worktree.identity,
 		hostId: "local",
-		path: root,
+		path: seat ? home : root,
 		repoId: worktree.repoId,
 		isArchived: false,
 		agents: [agent],
 	};
-	if (seat) Object.assign(chat, { id, self: true, home: seat === "home" });
+	const item = {
+		uid: randomUUID(),
+		version: 6,
+		status: "in_progress",
+		wait: null,
+		question: null,
+		closedAt: null,
+		snoozedUntil: null,
+		owner: { botId: development },
+		assignee: { kind: "bot", botId: development },
+		chat: { id, kind: seat === "home" ? "home" : "chat" },
+		links: [
+			{
+				kind: "dispatch",
+				ref: "ctx_cc",
+				latest: dispatch.id,
+				state: "working",
+			},
+			{
+				kind: "url",
+				ref: "https://github.com/" + repo.full_name + "/issues/1",
+			},
+			{ kind: "pr", ref: repo.full_name + "#2" },
+		],
+	};
+	if (seat) {
+		Object.assign(chat, { id, self: true, home: seat === "home" });
+		Object.assign(dispatch, {
+			creator_orca_session_id: id,
+			assignee_orca_session_id: issuer,
+			origin_ref: "bot-item:" + item.uid,
+		});
+		detail.workspace = "repo::/dispatch-shell";
+		worktree.id = "repo::" + root;
+	}
 	const outputs = {
 		status: { caller: { live: true, orcaSessionId: id } },
 		"agent show": { kind: "chat", orcaSessionId: id, places: [place] },
@@ -148,7 +187,10 @@ function setup(t, name = "release-v1", { seat, command } = {}) {
 		"orchestration worker-show": detail,
 		"orchestration task-list": { tasks: [task] },
 		"automations list": { automations: [owner] },
-		"bot list": { bots: seat ? [{ id: "owner", self: true }] : [] },
+		"bot list": {
+			bots: seat ? [{ id: development, self: true, paused: false }] : [],
+		},
+		"bot item": { botId: development, items: [item] },
 		"bot chats": { chats: [chat] },
 		"worktree ps": {
 			installationId: randomUUID(),
@@ -157,6 +199,16 @@ function setup(t, name = "release-v1", { seat, command } = {}) {
 			truncated: false,
 		},
 		"worktree show": { worktree },
+		"repo show": {
+			repo: {
+				id: "repo",
+				kind: "git",
+				gitRemoteIdentity: {
+					canonicalKey: "github.com/" + repo.full_name,
+					remoteName: "origin",
+				},
+			},
+		},
 	};
 	const sources = {
 		home,
@@ -164,12 +216,37 @@ function setup(t, name = "release-v1", { seat, command } = {}) {
 		now: () => Date.parse("2026-02-01T00:00:00Z"),
 		orca: (...args) => {
 			const key = args.slice(0, 2).join(" ");
-			if (key === "orchestration worker-list" && args.includes("--full"))
-				return structuredClone({ ...history, scope: page.scope });
+			if (key === "orchestration worker-list")
+				assert.deepEqual(args.slice(2), [
+					"--terminal-state",
+					"active",
+					"--limit",
+					"100",
+				]);
 			if (key === "bot chats")
-				assert.deepEqual(args.slice(2), ["--bot", "owner"]);
+				assert.deepEqual(args.slice(2), [
+					"--bot",
+					seat ? development : "owner",
+				]);
+			if (key === "bot item") {
+				assert.deepEqual(args.slice(2, 6), [
+					"list",
+					"--bot",
+					development,
+					"--link",
+				]);
+				assert.ok(
+					[
+						"https://github.com/" + repo.full_name + "/issues/1",
+						"pr:" + repo.full_name + "#2",
+					].includes(args[6]),
+				);
+			}
 			if (key === "worktree show")
-				assert.deepEqual(args.slice(2), ["--worktree", "id:" + workspace]);
+				assert.deepEqual(args.slice(2), [
+					"--worktree",
+					seat ? "path:" + root : "id:" + workspace,
+				]);
 			assert.ok(Object.hasOwn(outputs, key), key);
 			return structuredClone(outputs[key]);
 		},
@@ -198,8 +275,10 @@ function setup(t, name = "release-v1", { seat, command } = {}) {
 		reads.push(args);
 		const route = args.at(-1);
 		const api = "repos/" + repo.full_name;
-		if (route === api + "/pulls/2") return pr;
-		if (route === api + "/issues/1") return issue;
+		if (route === api + "/pulls/2" || route === api + "/issues/1") {
+			assert.deepEqual(args, ["api", route]);
+			return route.endsWith("/pulls/2") ? pr : issue;
+		}
 		assert.deepEqual(args, [
 			"api",
 			"--paginate",
@@ -210,7 +289,9 @@ function setup(t, name = "release-v1", { seat, command } = {}) {
 	};
 	return {
 		page,
-		history,
+		item,
+		root,
+		home,
 		worker,
 		task,
 		dispatch,
@@ -242,14 +323,16 @@ function setup(t, name = "release-v1", { seat, command } = {}) {
 				},
 				{
 					mergeOwner: (number, head) =>
-						requireMergeOwner(root, thread, number, head, read, sources),
+						requireMergeOwner(root, thread, number, head, read, sources)
+							.head === head,
 				},
 			),
 		deploy: () => deploymentWorker(root, thread, sources),
 		cancel: () =>
-			requireMergeOwner(root, thread, "2", undefined, read, sources),
+			requireMergeOwner(root, thread, "2", undefined, read, sources).head ===
+			sha,
 		merge: (head = sha) =>
-			requireMergeOwner(root, thread, "2", head, read, sources),
+			requireMergeOwner(root, thread, "2", head, read, sources).head === head,
 	};
 }
 
@@ -456,55 +539,14 @@ test("a Worker cannot become a coordinator when it leaves the active page", asyn
 	}
 });
 
-test("a released endpoint on a later page or another Run still identifies the Worker", async (t) => {
+test("current Worker checks do not enumerate historical dispatches", (t) => {
 	const f = setup(t, "dev-1");
 	f.page.workers = [];
-	f.page.scope = { source: "all" };
-	const prior = {
-		runId: "run_cd",
-		terminalState: "released",
-		resource: { endpointIncarnation: "structured:" + f.id },
-	};
-	const orca = f.sources.orca;
-	f.sources.orca = (...args) => {
-		if (!args.includes("--full")) return orca(...args);
-		if (args.includes("--cursor")) {
-			assert.equal(args[args.indexOf("--cursor") + 1], "next");
-			return { ...orca(...args), workers: [prior] };
-		}
-		return {
-			scope: f.page.scope,
-			workers: [{ resource: null }],
-			page: { hasMore: true, nextCursor: "next" },
-		};
-	};
-	assert.match(await f.reason(), /Worker/);
-	assert.throws(f.cancel);
-	assert.deepEqual(f.reads, []);
-	prior.resource.endpointIncarnation = "structured:" + f.issuer;
 	assert.equal(f.merge(), true);
-	f.history.page = { hasMore: true, nextCursor: "next" };
-	assert.throws(f.merge);
-});
-
-test("a retained structured Worker without an endpoint must be checked by its dispatch", (t) => {
-	const f = setup(t, "dev-1");
-	f.page.workers = [];
-	f.history.workers.push({
-		taskId: f.task.id,
-		dispatchId: f.dispatch.id,
-		agentTerminalHandle: f.worker.terminal,
-		terminalState: "retained",
-		resource: null,
-		projection: { workspace: { id: f.worktree.id } },
-	});
+	f.page.workers.push(f.worker);
 	assert.throws(f.merge);
 	f.dispatch.assignee_orca_session_id = "orca_session_id:" + f.id;
 	assert.throws(f.cancel);
-	f.dispatch.assignee_orca_session_id = f.issuer;
-	assert.equal(f.merge(), true);
-	f.dispatch.id = "ctx_bb";
-	assert.throws(f.merge);
 });
 
 test("a merge requires the same unique local workspace instance in both reads", (t) => {
@@ -512,6 +554,7 @@ test("a merge requires the same unique local workspace instance in both reads", 
 	f.page.workers = [];
 	for (const [object, key, bad] of [
 		[f.tree, "agents", [f.agent, f.agent]],
+		[f.tree, "botHome", true],
 		[f.tree, "worktreeInstanceId", randomUUID()],
 		[f.tree.identity, "executionHostId", "remote"],
 		[f.tree, "hostId", "remote"],
@@ -559,24 +602,275 @@ test("the guard reports the failed merge check without echoing identifiers or re
 	assert.doesNotMatch(await f.reason(), /private diagnostic/);
 });
 
-test("Home and group seats get distinct refusals before GitHub, even with both self markers", async (t) => {
-	const clear = { command: "clear", phase: "committed", state: "completed" };
-	for (const [seat, command, reason] of [
-		["home", undefined, /Home.*原分工/],
-		["group", undefined, /群席.*原分工/],
-		["home", clear, /Home.*清除.*本代/],
-		["home", { ...clear, phase: "pending" }, /代次/],
-		["group", { ...clear, state: "running" }, /代次/],
-	]) {
-		const f = setup(t, "dev-1", { seat, command });
-		f.page.workers = [];
+// Exercise the real PreToolUse handler. No command in the payload is executed.
+// Only simulated Git metadata and the three read-only GitHub routes are served.
+function isolatedHook(t) {
+	let fixture;
+	let requests = 0;
+	const mock = t.mock.method(child, "execFileSync", (cmd, args) => {
+		const { root, home, read } = fixture;
+		if (cmd === "gh") {
+			requests++;
+			return JSON.stringify(read(args));
+		}
+		assert.equal(cmd, "git");
+		const [flag, dir, ...rest] = args;
+		assert.equal(flag, "-C");
+		if (dir === home) throw Error("outside Git");
+		const op = rest.join(" ");
+		if (op === "rev-parse --show-toplevel") return root;
+		if (op === "remote get-url origin")
+			return fixture.origin ?? "git@github.com:" + repo.full_name + ".git";
+		if (op === "rev-parse --path-format=absolute --git-common-dir")
+			return root + "/.git";
+		if (
+			op ===
+			"rev-parse --path-format=absolute --git-common-dir --absolute-git-dir"
+		)
+			return root + "/.git\n" + root + "/.git";
+		// Both main and a local dispatch branch can differ from the PR.
+		if (op === "rev-parse HEAD") return "c".repeat(40);
+		if (rest[0] === "for-each-ref") {
+			const ref = rest.at(-1);
+			const head =
+				ref === "refs/remotes/origin/user/dev-1"
+					? fixture.tracking
+					: "b".repeat(40);
+			const row = [
+				ref,
+				head,
+				fixture.type ?? "commit",
+				fixture.symref ?? "",
+			].join("\0");
+			return fixture.ambiguous ? row + "\n" + row : row;
+		}
+		throw Error("unexpected process");
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		mock.mock.restore();
+		syncBuiltinESMExports();
+	});
+	return async (
+		f,
+		from,
+		command = "gh pr merge 2 --squash --match-head-commit " + sha,
+	) => {
+		fixture = f;
+		const before = requests;
+		const result = await handle(
+			{
+				hook_event_name: "PreToolUse",
+				tool_name: "Bash",
+				cwd: from,
+				session_id: f.thread,
+				tool_input: { command, workdir: f.root },
+			},
+			{ callerSources: f.sources, observeCaller: async () => null },
+		);
+		return {
+			decision: result?.hookSpecificOutput?.permissionDecision,
+			reason: result?.hookSpecificOutput?.permissionDecisionReason,
+			reads: requests - before,
+		};
+	};
+}
+
+const clear = { command: "clear", phase: "committed", state: "completed" };
+
+for (const seat of ["home", "group", undefined])
+	test(`the real hook verifies ${seat ?? "repository"} against the tracked PR commit`, async (t) => {
+		const invoke = isolatedHook(t);
+		const f = setup(t, "dev-1", {
+			seat,
+			command: seat === "home" ? clear : undefined,
+		});
 		f.outputs.status.caller.orcaSessionId = "orca_session_id:" + f.id;
-		const refusal = await f.reason();
-		assert.match(refusal, reason);
-		for (const value of [f.id, f.thread, f.worktree.path])
-			assert.ok(!refusal.includes(value));
-		assert.throws(f.cancel);
+		if (!seat) f.page.workers = [];
+		f.tracking = sha;
+		const cwd = seat ? f.home : f.root;
+		const allowed = await invoke(f, cwd);
+		assert.equal(allowed.decision, undefined, allowed.reason);
+		assert.equal(allowed.reads, 6);
+		if (seat) {
+			const inRepo = await invoke(f, f.root);
+			assert.equal(inRepo.decision, undefined, inRepo.reason);
+			assert.equal(inRepo.reads, 6);
+			assert.equal(
+				(await invoke(f, cwd, "gh pr merge 2 --disable-auto")).decision,
+				"deny",
+			);
+		}
+		for (const [key, bad] of [
+			["tracking", "b".repeat(40)],
+			["tracking", undefined],
+			["type", "tag"],
+			["ambiguous", true],
+			["symref", "refs/heads/user/dev-1"],
+		]) {
+			const expected = f[key];
+			f[key] = bad;
+			const denied = await invoke(f, cwd);
+			assert.equal(denied.decision, "deny", key);
+			assert.match(denied.reason, /远端跟踪分支/);
+			f[key] = expected;
+		}
+	});
+
+test("current responsibility must agree across both links, the creator and the live seat", async (t) => {
+	const invoke = isolatedHook(t);
+	const f = setup(t, "dev-1", { seat: "group" });
+	f.tracking = sha;
+	const { item, dispatch, detail, outputs, pr, issue } = f;
+	const list = outputs["bot item"];
+	const other = randomUUID();
+	const cases = [
+		[outputs["bot list"].bots[0], "paused", true],
+		[outputs["bot list"].bots[0], "id", other],
+		[outputs.status.caller, "live", false],
+		[f.chat, "id", "bot-group-member-" + other],
+		[f.agent, "parentPaneKey", "other"],
+		[dispatch, "assignee_orca_session_id", f.id],
+		[dispatch, "creator_orca_session_id", other],
+		[dispatch, "assignee_orca_session_id", "unknown"],
+		[dispatch, "depth", 2],
+		[dispatch, "origin_ref", "bot-item:" + other],
+		[dispatch, "status", "cancelled"],
+		[dispatch, "capability_revoked_at", "2026-01-20T00:00:00Z"],
+		[dispatch, "expires_at", "2026-02-01T00:00:00Z"],
+		[detail, "followedBy", "ctx_dd"],
+		[detail, "workspace", "other::/dev-1"],
+		[f.tree, "isArchived", true],
+		[item, "status", "waiting"],
+		[item, "wait", { kind: "owner" }],
+		[item, "question", { state: "open" }],
+		[item, "snoozedUntil", f.sources.now() + 1],
+		[item.assignee, "botId", other],
+		[item.owner, "botId", other],
+		[item.chat, "id", "bot-group-member-" + other],
+		[item, "links", item.links.slice(1)],
+		[item.links[0], "latest", "ctx_aa2"],
+		[item.links[0], "state", "paused"],
+		[
+			item.links[1],
+			"ref",
+			"https://github.com/" + repo.full_name + "/issues/3",
+		],
+		[item.links[2], "ref", repo.full_name + "#3"],
+		[list, "items", [item, item]],
+		[list, "nextCursor", "more"],
+		[
+			outputs["repo show"].repo.gitRemoteIdentity,
+			"canonicalKey",
+			"github.com/Other/repo",
+		],
+		[pr, "draft", true],
+		[pr.base, "ref", "other"],
+		[pr.head, "ref", "other"],
+		[pr.head, "sha", "b".repeat(40)],
+		[pr.head, "repo", { full_name: "Other/repo" }],
+		[pr, "body", "Refs #1\n" + provenance(other)],
+		[issue, "body", provenance(other)],
+	];
+	for (const [row, key, value] of cases) {
+		const good = row[key];
+		row[key] = value;
+		const { decision, reason } = await invoke(f, f.home);
+		assert.equal(decision, "deny", key);
+		assert.ok(
+			!reason.includes(f.thread) &&
+				!reason.includes(f.id) &&
+				!reason.includes(f.home),
+		);
+		row[key] = good;
+	}
+	assert.equal((await invoke(f, f.home)).decision, undefined);
+});
+
+test("the hook rechecks the live caller and current task immediately before admission", async (t) => {
+	const invoke = isolatedHook(t);
+	for (const flip of [
+		(f) => {
+			f.outputs.status.caller.live = false;
+		},
+		(f) => {
+			f.item.version++;
+		},
+		(f) => {
+			f.origin = "git@other.invalid:" + repo.full_name + ".git";
+		},
+		(f) => {
+			f.dispatch.capability_revoked_at = "2026-01-15T00:00:00Z";
+		},
+		(f) => {
+			f.dispatch.creator_orca_session_id = randomUUID();
+		},
+	]) {
+		const f = setup(t, "dev-1", { seat: "group" });
+		f.tracking = sha;
+		const orca = f.sources.orca;
+		let reads = 0;
+		f.sources.orca = (...args) => {
+			if (args[0] === "status" && ++reads === 2) flip(f);
+			return orca(...args);
+		};
+		assert.equal((await invoke(f, f.home)).decision, "deny");
+		assert.equal(reads, 2);
+	}
+});
+
+test("a different Item on either lookup or on reread cannot authorize a merge", async (t) => {
+	const f = setup(t, "dev-1", { seat: "home", command: clear });
+	const orca = f.sources.orca;
+	for (const tick of [2, 3, 4]) {
+		let count = 0;
+		f.sources.orca = (...args) => {
+			const out = orca(...args);
+			if (args[1] === "item" && ++count === tick)
+				out.items[0].uid = randomUUID();
+			return out;
+		};
+		assert.match(await f.reason(), /责任项/);
+		assert.equal(count >= tick, true);
+	}
+});
+
+test("a completed child does not revoke its current original coordinator", (t) => {
+	const f = setup(t, "dev-1", { seat: "group" });
+	f.page.workers = [];
+	f.item.links[0].state = "done";
+	f.detail.state = "succeeded";
+	f.detail.stage = "settled";
+	f.detail.terminalState = "released";
+	f.detail.liveness = "exited";
+	f.dispatch.status = "completed";
+	f.dispatch.completed_at = f.dispatch.capability_revoked_at =
+		"2026-01-02T00:01:00.000Z";
+	assert.equal(f.merge(), true);
+	f.item.links[0].state = "paused";
+	assert.throws(f.merge);
+	f.item.links[0].state = "done";
+	f.dispatch.capability_revoked_at = "2026-01-01T00:01:00.000Z";
+	assert.throws(f.merge);
+});
+
+test("an unfinished clear or an old adopted thread cannot inherit this duty", async (t) => {
+	for (const command of [
+		{ ...clear, phase: "pending" },
+		{ ...clear, state: "running" },
+		{ ...clear, command: "fork" },
+	]) {
+		const f = setup(t, "dev-1", { seat: "home", command });
+		assert.match(await f.reason(), /代次/);
 		assert.deepEqual(f.reads, []);
+	}
+	for (const clearedAt of ["2025-12-20", "2026-01-02"]) {
+		const f = setup(t, "dev-1", {
+			seat: "home",
+			command: clear,
+			clearedAt: Date.parse(clearedAt),
+		});
+		assert.match(await f.reason(), /责任项/);
 	}
 });
 

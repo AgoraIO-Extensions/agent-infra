@@ -229,8 +229,10 @@ test("a project merge cannot skip the guard or borrow another command directory"
 			},
 		);
 	for (const [cwd, command, dir] of [
-		[outside, merge, root],
-		[outside, `cd "${root}" && ${merge}`],
+		[outside, `cd "${root}" || ${merge}`],
+		[outside, `cd "${root}" && ${merge} && gh pr view 2`],
+		[outside, `sh -c '${merge}'`, root],
+		[outside, `env ${merge}`, root],
 		[outside, `gh -R${repo} pr merge 2 --disable-auto`],
 		[outside, `GH_REPO=${repo} ${merge}`],
 		[root, `GH_REPO=other/repo ${merge}`],
@@ -238,6 +240,7 @@ test("a project merge cannot skip the guard or borrow another command directory"
 		[undefined, merge, root],
 		[42, merge, root],
 		[root, merge, outside],
+		[root, merge, null],
 		[root, `cd "${outside}" && ${merge}`],
 	]) {
 		const result = await check(cwd, command, dir);
@@ -250,7 +253,8 @@ test("a project merge cannot skip the guard or borrow another command directory"
 	assert.equal(await check(outside, "gh pr view 2", root), null);
 	assert.equal(await check(outside, merge, outside), null);
 	// An unrelated local Git repository can declare exactly the same origin.
-	const other = join(outside, ".git");
+	const clone = join(outside, "clone");
+	const other = join(clone, ".git");
 	for (const folder of ["refs", "objects"])
 		mkdirSync(join(other, folder), { recursive: true });
 	writeFileSync(join(other, "HEAD"), "ref: refs/heads/main\n");
@@ -259,18 +263,29 @@ test("a project merge cannot skip the guard or borrow another command directory"
 			join(other, "config"),
 			`[remote "origin"]\nurl = git@${host}:${repo}.git\n`,
 		);
-		const result = await check(outside, merge);
+		const result = await check(clone, merge);
 		assert.match(
 			result.hookSpecificOutput.permissionDecisionReason,
 			/合入.*工作区/,
 		);
 	}
 	assert.equal(calls, 0);
-	const same = await check(root, merge, root);
-	assert.equal(same.hookSpecificOutput.permissionDecision, "deny");
-	assert.doesNotMatch(
-		same.hookSpecificOutput.permissionDecisionReason,
-		/private diagnostic/,
-	);
-	assert.equal(calls, 1);
+	// A verified project location now reaches identity checks from a Bot folder.
+	for (const [cwd, command, dir] of [
+		[root, merge, root],
+		[outside, merge, root],
+		[outside, `cd "${root}" && ${merge}`],
+	]) {
+		const result = await check(cwd, command, dir);
+		assert.equal(result.hookSpecificOutput.permissionDecision, "deny");
+		assert.match(
+			result.hookSpecificOutput.permissionDecisionReason,
+			/席位或原生线程/,
+		);
+		assert.doesNotMatch(
+			result.hookSpecificOutput.permissionDecisionReason,
+			/private diagnostic/,
+		);
+	}
+	assert.equal(calls, 3);
 });

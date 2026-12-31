@@ -3,7 +3,7 @@
 // a security boundary. evaluate() returns a refusal reason, or null to allow.
 
 import { admitP3Command } from "../../deploy/ack/p3-release.mjs";
-import { mergeRefusal } from "./authority.mjs";
+import { MergeRefusal } from "./authority.mjs";
 import { hasFlag, lex, optionValues, simpleCommands } from "./shell.mjs";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -133,7 +133,9 @@ function ownerMerge(args, repositories, context) {
 	try {
 		return context.mergeOwner?.(number, head) === true ? null : mergeOnly;
 	} catch (error) {
-		return mergeRefusal(error) + mergeOnly;
+		return error instanceof MergeRefusal
+			? error.message + mergeOnly
+			: mergeOnly;
 	}
 }
 
@@ -304,7 +306,8 @@ export function mergeLocations(command) {
 	const directories = [];
 	let project = false;
 	let found = false;
-	for (const argv of simpleCommands(command)) {
+	const commands = simpleCommands(command);
+	for (const argv of commands) {
 		const program = argv[0].split("/").at(-1);
 		if (program === "cd" || program === "pushd" || program === "popd")
 			directories.push(program === "cd" && argv.length === 2 ? argv[1] : null);
@@ -318,11 +321,19 @@ export function mergeLocations(command) {
 		);
 	}
 	if (!found) return null;
-	const overrides = lex(command).filter(({ word }) =>
+	const tokens = lex(command);
+	const overrides = tokens.filter(({ word }) =>
 		/^(GH_REPO|GH_HOST|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE)=/.test(word),
 	);
 	project ||= overrides.some(({ word }) => word === "GH_REPO=" + repository);
-	return { directories, project, override: overrides.length > 0 };
+	// A new cross-directory route may contain only the literal CLI, with
+	// an optional single "cd <dir> &&". Do not infer a wrapper's working dir.
+	const offset = tokens[0].word === "cd" && tokens[2]?.op === "&&" ? 3 : 0;
+	const argv = commands.at(-1);
+	const standalone =
+		tokens.length === offset + argv.length &&
+		argv.every((word, i) => tokens[offset + i].word === word);
+	return { directories, project, standalone, override: overrides.length > 0 };
 }
 
 async function deployRunRule(runId, context) {

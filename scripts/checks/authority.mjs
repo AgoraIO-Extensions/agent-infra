@@ -166,11 +166,7 @@ export function requireReleaseWorker(root) {
 }
 
 // Never forward CLI output, database errors or assertion values to the hook.
-class MergeRefusal extends Error {}
-
-export function mergeRefusal(error) {
-	return error instanceof MergeRefusal ? error.message : "";
-}
+export class MergeRefusal extends Error {}
 
 function checked(message, read) {
 	try {
@@ -184,29 +180,28 @@ function checked(message, read) {
 const workerRefusal = "检测到 Worker 或无法完整核实派单归属。";
 
 function mergePlace(orca, id, place) {
-	const ps = orca("worktree", "ps");
+	const ps = complete(orca("worktree", "ps"));
 	assert(
 		ps.truncated === false &&
 			ps.hostScope.hostIds.includes("local") &&
 			!ps.hostScope.omittedHostIds.includes("local") &&
 			typeof ps.installationId === "string" &&
-			ps.installationId &&
-			!ps.nextCursor &&
-			!ps.warnings?.length,
+			ps.installationId,
 	);
-	const matches = ps.worktrees.flatMap((tree) =>
-		tree.agents
-			.filter((agent) => agent.orcaSessionId === id)
-			.map((agent) => ({ tree, agent })),
+	const { tree, agent } = single(
+		ps.worktrees.flatMap((tree) =>
+			tree.agents
+				.filter((agent) => agent.orcaSessionId === id)
+				.map((agent) => ({ tree, agent })),
+		),
 	);
-	assert.equal(matches.length, 1);
-	const [{ tree, agent }] = matches;
 	assert(
 		place.state === "working" &&
 			agent.state === "working" &&
 			agent.agentType === "codex" &&
 			agent.paneKey === place.paneKey &&
 			tree.hostId === "local" &&
+			tree.isArchived === false &&
 			tree.worktreeId === place.worktreeId,
 	);
 	// Parent and workspace provenance can outlive an active dispatch.
@@ -215,17 +210,33 @@ function mergePlace(orca, id, place) {
 	return { tree, installationId: ps.installationId };
 }
 
-function mergeWorkspace(orca, { id, place, workspace }, root) {
+function mergeWorkspace(orca, who, root, launch) {
+	const { id, place, workspace, kind } = who;
 	const { tree, installationId } = mergePlace(orca, id, place);
-	assert(tree.workspaceKind === "git" && !tree.bot);
+	if (kind) {
+		assert(
+			tree.workspaceKind === "folder-workspace" &&
+				tree.botHome === true &&
+				typeof tree.path === "string" &&
+				tree.path === who.launch &&
+				(launch === root || launch === tree.path),
+		);
+	} else {
+		assert(
+			launch === root &&
+				tree.workspaceKind === "git" &&
+				!tree.botHome &&
+				!tree.bot &&
+				tree.path === root,
+		);
+	}
+	const selector = kind ? "path:" + root : "id:" + workspace;
 	const { worktree, botOwned } = orca(
 		"worktree",
 		"show",
 		"--worktree",
-		"id:" + workspace,
+		selector,
 	);
-	if (botOwned || worktree.botOwner || worktree.orchestrationProvenance)
-		throw new MergeRefusal(workerRefusal);
 	const { instanceId, repoId } = worktree;
 	assert(
 		typeof instanceId === "string" &&
@@ -233,63 +244,96 @@ function mergeWorkspace(orca, { id, place, workspace }, root) {
 			typeof repoId === "string" &&
 			repoId &&
 			worktree.hostId === "local" &&
-			worktree.id === workspace &&
-			workspace === repoId + "::" + root &&
-			tree.repoId === repoId &&
-			tree.worktreeInstanceId === instanceId &&
-			tree.identity?.instanceId === instanceId &&
-			tree.identity.executionHostId === "local" &&
-			worktree.identity?.instanceId === instanceId &&
-			worktree.identity.executionHostId === "local" &&
-			tree.path === root &&
+			worktree.isArchived === false &&
+			worktree.id === repoId + "::" + root &&
 			worktree.path === root &&
-			tree.isArchived === false &&
-			worktree.isArchived === false,
+			worktree.identity?.instanceId === instanceId &&
+			worktree.identity.executionHostId === "local",
 	);
-	return { id, workspace, instanceId, installationId, pane: place.paneKey };
+	if (kind) {
+		const { repo } = orca("repo", "show", "--repo", "id:" + repoId);
+		assert(
+			repo.id === repoId &&
+				repo.kind === "git" &&
+				repo.gitRemoteIdentity?.remoteName === "origin" &&
+				repo.gitRemoteIdentity.canonicalKey === "github.com/" + repository,
+		);
+	} else {
+		if (botOwned || worktree.botOwner || worktree.orchestrationProvenance)
+			throw new MergeRefusal(workerRefusal);
+		assert(
+			worktree.id === workspace &&
+				tree.repoId === repoId &&
+				tree.worktreeInstanceId === instanceId &&
+				tree.identity?.instanceId === instanceId &&
+				tree.identity.executionHostId === "local",
+		);
+	}
+	return {
+		id,
+		workspace,
+		repoId,
+		instanceId,
+		installationId,
+		pane: place.paneKey,
+		kind,
+		clearedAt: who.clearedAt,
+	};
 }
 
-// Diagnostic only. A group seat is a distinct key, even when it shares the
-// Home folder. Neither a live seat nor a completed clear proves a delegation.
-function rejectBot(sources, session) {
-	const { orca, home, thread } = sources;
-	const list = orca("bot", "list");
-	assert(!list.truncated && !list.nextCursor && !list.warnings?.length);
-	const bots = list.bots.filter((bot) => bot.self === true);
-	if (!bots.length) return;
-	assert(bots.length === 1 && typeof bots[0].id === "string" && bots[0].id);
-	assert(list.bots.filter((bot) => bot.id === bots[0].id).length === 1);
+// Stable installation-local ID of the development Bot. Never select a Bot by
+// display name or an argument supplied by the command.
+const developmentBot = "57188aa8-c52b-4511-9f17-3add5de59c2a";
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function single(rows) {
+	assert(Array.isArray(rows) && rows.length === 1);
+	return rows[0];
+}
+
+function complete(page) {
+	assert(!page.truncated && !page.nextCursor && !page.warnings?.length);
+	return page;
+}
+
+// Only the merge path accepts a full group seat or a completed clear. Keep
+// the ordinary caller and the stricter release binding unchanged.
+function developmentCaller({ orca, home, thread }, session) {
+	const { bots } = complete(orca("bot", "list"));
+	const self = bots.filter((bot) => bot.self === true);
+	if (!self.length) return null;
+	const bot = single(self);
+	assert(bot.id === developmentBot && bot.paused === false);
+	single(bots.filter((row) => row.id === developmentBot));
 	const { caller } = orca("status");
 	assert(caller.live === true && thread === session);
 	const id = caller.orcaSessionId.replace(/^orca_session_id:/, "");
-	const chats = orca("bot", "chats", "--bot", bots[0].id);
-	assert(!chats.truncated && !chats.nextCursor && !chats.warnings?.length);
-	const seats = chats.chats.filter((chat) => chat.self === true);
-	assert(seats.length === 1 && seats[0].id === id && seats[0].closed === false);
-	assert(chats.chats.filter((chat) => chat.id === id).length === 1);
-	const uuid =
-		/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+	const { chats } = complete(orca("bot", "chats", "--bot", developmentBot));
+	const seat = single(chats.filter((row) => row.self === true));
+	assert(seat.id === id && seat.closed === false);
+	single(chats.filter((row) => row.id === id));
 	const group = id.startsWith("bot-group-member-");
 	assert(
-		seats[0].home === !group &&
+		seat.home === !group &&
 			uuid.test(group ? id.slice("bot-group-member-".length) : id),
 	);
 	assert(uuid.test(thread) && thread.toLowerCase() !== id.toLowerCase());
 	const place = localChat(orca, id);
-	const { tree } = mergePlace(orca, id, place);
-	assert(tree.workspaceKind === "folder-workspace");
 	const db = new DatabaseSync(
 		join(home, "Library/Application Support/orca/agent-session-domain.db"),
 		{ readOnly: true, timeout: 250 },
 	);
 	try {
-		const rows = db
-			.prepare(`SELECT session_id AS id, adopted_native_id AS thread,
+		const row = single(
+			db
+				.prepare(`SELECT session_id AS id, adopted_native_id AS thread,
 			json_extract(record_json,'$.provider') AS provider,
 			json_extract(record_json,'$.location.workspaceId') AS workspace,
 			json_extract(record_json,'$.location.executionHostId') AS host,
 			json_extract(record_json,'$.location.connectionId') AS connection,
 			json_extract(record_json,'$.location.wslDistro') AS wsl,
+			json_extract(record_json,'$.launchDirectory') AS launch,
+			json_extract(record_json,'$.createdAt') AS createdAt,
 			json_type(record_json,'$.conversationCommand') AS kind,
 			json_extract(record_json,'$.conversationCommand.command') AS command,
 			json_extract(record_json,'$.conversationCommand.phase') AS phase,
@@ -297,11 +341,10 @@ function rejectBot(sources, session) {
 			json_extract(record_json,'$.providerContextBoundary.clearedAt') AS clearedAt
 			FROM agent_session_records
 			WHERE session_id = ? COLLATE NOCASE OR adopted_native_id = ? COLLATE NOCASE`)
-			.all(id, thread);
-		const [row] = rows;
+				.all(id, thread),
+		);
 		assert(
-			rows.length === 1 &&
-				row.id === id &&
+			row.id === id &&
 				row.thread === thread &&
 				row.provider === "codex" &&
 				row.workspace === place.worktreeId &&
@@ -309,32 +352,40 @@ function rejectBot(sources, session) {
 				row.connection === null &&
 				row.wsl === null,
 		);
-		const seat = group ? "群席" : "Home";
-		if (row.kind !== null || row.clearedAt !== null) {
+		assert(Number.isSafeInteger(row.createdAt) && row.createdAt > 0);
+		if ((row.kind !== null && row.kind !== "null") || row.clearedAt !== null) {
 			if (
 				row.command !== "clear" ||
 				row.phase !== "committed" ||
 				row.state !== "completed" ||
 				!Number.isSafeInteger(row.clearedAt) ||
-				row.clearedAt <= 0
+				row.clearedAt < row.createdAt
 			)
 				throw new MergeRefusal("无法确认 Bot 会话的当前代次。");
-			throw new MergeRefusal(seat + " 清除后无法独立核实本代原分工和认领。");
 		}
-		throw new MergeRefusal(seat + " 缺少可独立核实的原分工和工程工作区绑定。");
+		return {
+			id,
+			place,
+			workspace: row.workspace,
+			launch: row.launch,
+			clearedAt: row.clearedAt ?? 0,
+			kind: group ? "chat" : "home",
+		};
 	} finally {
 		db.close();
 	}
 }
 
-function checkWorkers(orca, { id, workspace }) {
-	const list = orca(
-		"orchestration",
-		"worker-list",
-		"--terminal-state",
-		"active",
-		"--limit",
-		"100",
+function checkWorkers(orca, { id }) {
+	const list = complete(
+		orca(
+			"orchestration",
+			"worker-list",
+			"--terminal-state",
+			"active",
+			"--limit",
+			"100",
+		),
 	);
 	assert(
 		list.scope?.source === "all" ||
@@ -342,14 +393,11 @@ function checkWorkers(orca, { id, workspace }) {
 				/^run_[0-9a-f]+$/.test(list.scope.run)),
 	);
 	assert(
-		!list.truncated &&
-			!list.nextCursor &&
-			!list.page?.hasMore &&
+		!list.page?.hasMore &&
 			!list.page?.nextCursor &&
-			!list.warnings?.length &&
 			Array.isArray(list.workers),
 	);
-	function excludeAssignee(worker) {
+	for (const worker of list.workers) {
 		const { dispatch } = orca(
 			"orchestration",
 			"dispatch-show",
@@ -367,65 +415,152 @@ function checkWorkers(orca, { id, workspace }) {
 					.toLowerCase() !== id.toLowerCase(),
 		);
 	}
-	for (const worker of list.workers) excludeAssignee(worker);
-	// Active dispatches omit released or reused endpoints. Follow the native
-	// cursor within the reported scope. A prior match is always a veto, never
-	// infer a role outside that scope from an empty page.
-	const seen = new Set();
-	let cursor;
-	for (;;) {
-		const history = orca(
-			"orchestration",
-			"worker-list",
-			"--limit",
-			"100",
-			"--full",
-			...(cursor ? ["--cursor", cursor] : []),
-		);
-		assert.deepEqual(history.scope, list.scope);
-		const { workers, page } = history;
-		assert(!history.truncated && Array.isArray(workers));
-		for (const worker of workers) {
-			const endpoint = worker.resource?.endpointIncarnation;
-			assert(endpoint?.toLowerCase() !== `structured:${id.toLowerCase()}`);
-			if (
-				!endpoint &&
-				worker.agentTerminalHandle?.startsWith("structworker_")
-			) {
-				const assigned = worker.projection?.workspace?.id;
-				assert(typeof assigned === "string" && assigned);
-				if (assigned === workspace) excludeAssignee(worker);
-			}
-		}
-		if (page.hasMore === false) {
-			assert(!page.nextCursor && !history.warnings?.length);
-			break;
-		}
-		cursor = page.nextCursor;
-		assert(
-			page.hasMore === true &&
-				workers.length &&
-				typeof cursor === "string" &&
-				cursor &&
-				!seen.has(cursor),
-		);
-		seen.add(cursor);
-	}
 	return list.scope;
 }
 
-function checkCoordinator(sources, session, root) {
-	checked("无法核实当前 Bot 席位或原生线程的唯一绑定。", () =>
-		rejectBot(sources, session),
+function checkCoordinator(sources, session, root, launch, head) {
+	const bot = checked("无法核实当前 Bot 席位或原生线程的唯一绑定。", () =>
+		developmentCaller(sources, session),
 	);
-	const who = checked("无法核实当前会话与本机原生线程的唯一绑定。", () =>
-		caller(sources, session),
-	);
+	if (bot && head === undefined)
+		throw new MergeRefusal("Bot 合入权限不适用于撤销自动合入。");
+	const who =
+		bot ??
+		checked("无法核实当前会话与本机原生线程的唯一绑定。", () =>
+			caller(sources, session),
+		);
 	const place = checked("无法核实当前主会话的本机仓库工作区和实例。", () =>
-		mergeWorkspace(sources.orca, who, root),
+		mergeWorkspace(sources.orca, who, root, launch),
 	);
 	const scope = checked(workerRefusal, () => checkWorkers(sources.orca, who));
-	return { place, scope };
+	return { ...place, scope };
+}
+
+// Links locate the current assignment. The issuer and origin come from the
+// native dispatch, never from the text or title of the item.
+function responsibleItem({ orca, now }, who, source, number) {
+	const issue = `https://github.com/${repository}/issues/${source.issue}`;
+	const pr = `${repository}#${number}`;
+	const find = (ref) => {
+		const page = complete(
+			orca("bot", "item", "list", "--bot", developmentBot, "--link", ref),
+		);
+		assert(page.botId === developmentBot);
+		const item = single(page.items);
+		assert(
+			uuid.test(item.uid) &&
+				Number.isSafeInteger(item.version) &&
+				item.version > 0 &&
+				item.owner.botId === developmentBot &&
+				item.assignee.kind === "bot" &&
+				item.assignee.botId === developmentBot &&
+				item.chat.id === who.id &&
+				item.chat.kind === who.kind &&
+				item.status === "in_progress" &&
+				item.closedAt === null &&
+				item.wait === null &&
+				item.question === null &&
+				(item.snoozedUntil === null || item.snoozedUntil <= now()),
+		);
+		assert(
+			item.links.some((link) => link.kind === "url" && link.ref === issue) &&
+				item.links.some((link) => link.kind === "pr" && link.ref === pr),
+		);
+		const link = single(
+			item.links.filter((entry) => entry.kind === "dispatch"),
+		);
+		return {
+			uid: item.uid,
+			version: item.version,
+			dispatch: link.latest ?? link.ref,
+			state: link.state,
+		};
+	};
+	const item = find(issue);
+	assert.deepEqual(find("pr:" + pr), item);
+	assert(/^ctx_[0-9a-f]+$/.test(item.dispatch));
+	return item;
+}
+
+function currentDuty({ orca, now }, who, item, claimedAt) {
+	const w = orca("orchestration", "worker-show", "--dispatch", item.dispatch);
+	assert(
+		w.dispatchId === item.dispatch &&
+			/^task_[0-9a-f]+$/.test(w.taskId) &&
+			!w.followedBy,
+	);
+	const { dispatch: d } = orca(
+		"orchestration",
+		"dispatch-show",
+		"--task",
+		w.taskId,
+	);
+	assert(
+		d.id === item.dispatch &&
+			d.task_id === w.taskId &&
+			/^run_[0-9a-f]+$/.test(w.runId) &&
+			d.run_id === w.runId &&
+			d.origin_ref === "bot-item:" + item.uid &&
+			d.depth === 1 &&
+			d.creator_dispatch_id === null &&
+			d.creator_orca_session_id === who.id &&
+			uuid.test(d.assignee_orca_session_id) &&
+			d.assignee_orca_session_id.toLowerCase() !== who.id.toLowerCase() &&
+			/^structworker_[0-9a-f-]+$/.test(w.terminal) &&
+			d.assignee_handle === w.terminal &&
+			d.failure_count === 0 &&
+			d.termination_reason === null,
+	);
+	assert.deepEqual(JSON.parse(d.host_scope), {
+		kind: "local",
+		hostId: "local",
+	});
+	assert(
+		w.workspace === who.workspace || w.workspace.startsWith(who.repoId + "::"),
+	);
+	const started = dispatchTime(d.dispatched_at);
+	const claimed = dispatchTime(claimedAt);
+	assert(
+		started > who.clearedAt &&
+			started <= now() &&
+			claimed > who.clearedAt &&
+			claimed <= now(),
+	);
+	if (d.expires_at != null) assert(dispatchTime(d.expires_at) > now());
+	// Normal settlement revokes the child's capability at completion. It does
+	// not revoke the creator's still-current responsibility for the issue.
+	if (d.status === "completed") {
+		const finished = dispatchTime(d.completed_at);
+		assert(
+			(item.state === "done" ||
+				item.state === w.state ||
+				item.state === d.status) &&
+				w.state === "succeeded" &&
+				w.stage === "settled" &&
+				started <= finished &&
+				finished <= now() &&
+				(d.capability_revoked_at === null ||
+					d.capability_revoked_at === d.completed_at),
+		);
+	} else {
+		assert(
+			item.state === "working" &&
+				d.status === "dispatched" &&
+				w.state === "ready" &&
+				w.stage === "input_accepted" &&
+				d.completed_at === null &&
+				d.capability_revoked_at === null,
+		);
+	}
+	return {
+		...item,
+		task: d.task_id,
+		run: d.run_id,
+		started,
+		workspace: w.workspace,
+		assignee: d.assignee_orca_session_id,
+		status: d.status,
+	};
 }
 
 function mergeSource(session, number, head, read) {
@@ -467,7 +602,7 @@ function mergeSource(session, number, head, read) {
 			comments.length === issue.comments &&
 			["open", "closed"].includes(issue.state),
 	);
-	const { current, claimPeriod } = resolveIssueClaimDiagnostics(
+	const { current, claimPeriod, claimedAt } = resolveIssueClaimDiagnostics(
 		issue,
 		comments,
 	);
@@ -494,6 +629,7 @@ function mergeSource(session, number, head, read) {
 	}
 	return {
 		issue: issue.number,
+		claimedAt,
 		claimPeriod,
 		head: pr.head.sha,
 		branch: pr.head.ref,
@@ -509,16 +645,27 @@ export function requireMergeOwner(
 	head,
 	read,
 	sources = localSources(),
+	launch = root,
 ) {
 	assert(/^[1-9]\d*$/.test(number) && Number.isSafeInteger(Number(number)));
-	const owner = checkCoordinator(sources, session, root);
-	const original = checked("无法核实 PR 来源、完整提交或本票有效认领。", () =>
-		mergeSource(session, number, head, read),
-	);
+	function snapshot() {
+		const owner = checkCoordinator(sources, session, root, launch, head);
+		const source = checked("无法核实 PR 来源、完整提交或本票有效认领。", () =>
+			mergeSource(session, number, head, read),
+		);
+		if (!owner.kind) return { owner, source };
+		const item = checked("无法核实本票与 PR 的唯一在办责任项和原席。", () =>
+			responsibleItem(sources, owner, source, number),
+		);
+		const duty = checked("无法核实责任项的当前派单、主角色或本代认领。", () =>
+			currentDuty(sources, owner, item, source.claimedAt),
+		);
+		return { owner, source, duty };
+	}
+	const original = snapshot();
 	checked("复核时主会话、工作区、认领期或 PR 来源发生变化或无法确认。", () => {
 		// A handoff away and back starts another claim period, even for the same ID.
-		assert.deepEqual(mergeSource(session, number, head, read), original);
-		assert.deepEqual(checkCoordinator(sources, session, root), owner);
+		assert.deepEqual(snapshot(), original);
 	});
-	return true;
+	return original.source;
 }

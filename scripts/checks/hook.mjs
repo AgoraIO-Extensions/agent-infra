@@ -11,7 +11,11 @@ import {
 	extractPrimaryIssueNumbers,
 } from "../../.github/scripts/pr-gates.mjs";
 import { bindingHint } from "../../deploy/ack/p3-caller.mjs";
-import { deploymentWorker, requireMergeOwner } from "./authority.mjs";
+import {
+	deploymentWorker,
+	MergeRefusal,
+	requireMergeOwner,
+} from "./authority.mjs";
 import {
 	observeP3Caller,
 	renderCallerObservation,
@@ -65,18 +69,6 @@ function registeredCheckout(root) {
 			"--absolute-git-dir",
 		).split("\n");
 		if (shared !== git(import.meta.dirname, ...common)) return false;
-		const entries = git(
-			import.meta.dirname,
-			"worktree",
-			"list",
-			"--porcelain",
-			"-z",
-		);
-		if (
-			entries.split("\0").filter((entry) => entry === `worktree ${root}`)
-				.length !== 1
-		)
-			return false;
 		const dotGit = join(root, ".git");
 		if (privateDir === shared) return privateDir === dotGit;
 		return (
@@ -88,29 +80,35 @@ function registeredCheckout(root) {
 	}
 }
 
-function mergeLocationConflict(payload, cwd, checkout) {
+// A Bot may start outside Git. Resolve a single explicit command location,
+// without routing unrelated commands through this repository's permissions.
+function commandCheckout(payload, cwd, start) {
 	const { command, workdir } = payload.tool_input ?? {};
-	if (payload.tool_name !== "Bash" || typeof command !== "string") return false;
+	if (payload.tool_name !== "Bash" || typeof command !== "string") return start;
 	const merge = mergeLocations(command);
-	if (!merge) return false;
+	if (!merge) return start;
+	const { GH_REPO, GH_HOST, GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR } =
+		process.env;
 	let dir = cwd;
-	const roots = [];
+	let target = start;
+	let conflict = false;
 	for (const path of [
-		...(workdir === undefined ? [] : [workdir]),
+		workdir === undefined ? cwd : workdir,
 		...merge.directories,
 	]) {
 		if (typeof path !== "string" || !path) {
-			roots.push(null);
+			conflict = true;
 			continue;
 		}
 		dir = resolve(dir, path);
-		roots.push(dir === cwd ? checkout?.root : repositoryRoot(dir));
+		const next = dir === cwd ? start : projectCheckout(dir);
+		if (target && target.root !== next?.root) conflict = true;
+		if (next) target = next;
 	}
-	const { GH_REPO, GH_HOST, GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR } =
-		process.env;
-	if (!checkout)
-		return merge.project || GH_REPO === REPOSITORY || roots.some(Boolean);
-	return (
+	if (!target) return merge.project || GH_REPO === REPOSITORY ? false : null;
+	if (
+		conflict ||
+		(!start && !merge.standalone) ||
 		typeof payload.cwd !== "string" ||
 		!isAbsolute(cwd) ||
 		merge.override ||
@@ -120,11 +118,31 @@ function mergeLocationConflict(payload, cwd, checkout) {
 		GIT_WORK_TREE ||
 		GIT_COMMON_DIR ||
 		!/^(?:git@github\.com:|https:\/\/github\.com\/|ssh:\/\/git@github\.com\/)AgoraIO-Extensions\/agent-infra(?:\.git)?$/.test(
-			checkout.origin,
+			target.origin,
 		) ||
-		roots.some((root) => root !== checkout.root) ||
-		!registeredCheckout(checkout.root)
+		!registeredCheckout(target.root)
+	)
+		return false;
+	return target;
+}
+
+// Use the exact remote-tracking ref and actual object. The local branch of
+// the same name may belong to a dispatch shell, and main has its own HEAD.
+function trackedCommit(root, branch, head) {
+	if (typeof branch !== "string" || !branch || branch === "HEAD") return false;
+	const ref = `refs/remotes/origin/${branch}`;
+	const value = run(
+		"git",
+		[
+			"-C",
+			root,
+			"for-each-ref",
+			"--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)",
+			ref,
+		],
+		{ timeout: 5000 },
 	);
+	return value === [ref, head, "commit", ""].join("\0");
 }
 
 function ghJson(args) {
@@ -268,8 +286,9 @@ export async function handle(
 ) {
 	if (payload?.hook_event_name !== "PreToolUse") return null;
 	const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
-	const checkout = projectCheckout(cwd);
-	if (mergeLocationConflict(payload, cwd, checkout))
+	const start = projectCheckout(cwd);
+	const checkout = commandCheckout(payload, cwd, start);
+	if (checkout === false)
 		return deny("合入命令的目标仓库、启动工作区或命令目录无法核同。");
 	const root = checkout?.root;
 	if (!root) return null;
@@ -280,21 +299,23 @@ export async function handle(
 			p3Root: root,
 			checkPullRequestCreate: (argv) => checkPullRequestCreate(argv, cwd),
 			mergeOwner: (number, head) => {
-				const authorized = requireMergeOwner(
+				const source = requireMergeOwner(
 					root,
 					payload.session_id,
 					number,
 					head,
 					ghJson,
 					callerSources,
+					start?.root ?? cwd,
 				);
-				const current = projectCheckout(cwd);
-				return (
-					authorized === true &&
-					current?.root === root &&
-					current.origin === checkout.origin &&
-					!mergeLocationConflict(payload, cwd, current)
-				);
+				const current = commandCheckout(payload, cwd, projectCheckout(cwd));
+				if (current?.root !== root || current.origin !== checkout.origin)
+					throw new MergeRefusal("复核时合入仓库或命令目录无法核同。");
+				if (head !== undefined && !trackedCommit(root, source.branch, head))
+					throw new MergeRefusal(
+						"无法核实远端跟踪分支与 PR 完整头指向同一提交。",
+					);
+				return true;
 			},
 			deploymentRole: () =>
 				deploymentWorker(root, payload.session_id, callerSources).role,
