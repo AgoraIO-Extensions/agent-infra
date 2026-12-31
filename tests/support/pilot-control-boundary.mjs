@@ -5,7 +5,7 @@ import cp from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import "./pilot-authority-fs.mjs";
+import { openedRoot } from "./pilot-authority-fs.mjs";
 
 let context;
 const realpath = fs.realpathSync;
@@ -51,7 +51,7 @@ cp.execFileSync = (bin, inputArgs, opts) => {
 			[
 				tool,
 				"--kubeconfig",
-				"/etc/agent-infra/pilot-control/client.json",
+				join(openedRoot(), "client.json"),
 				"--request-timeout=15s",
 			],
 		);

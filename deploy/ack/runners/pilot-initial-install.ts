@@ -3,7 +3,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { previewArtifactReader } from "../../release/preview-artifact.ts";
-import { authorityText } from "../pilot-authority.ts";
+import { authorityText, withControlFiles } from "../pilot-authority.ts";
 import { checkPilotWindow } from "../pilot-current.ts";
 import { pilotJson } from "../pilot-version.ts";
 import { controlRoot, initialClient, runnerNamespace } from "./pilot-control.ts";
@@ -11,19 +11,21 @@ import { verifySharedPool } from "./pilot-cutover.ts";
 import { marker, rejection } from "./pilot-initial-policy.ts";
 import { managerClient, denied, toolFailure } from "./pilot-initial-manager.ts";
 import { initialMaterial } from "./pilot-initial.ts";
-import { checkPin, names, namespace, originalObject, pins, slot, type Item } from "./pilot-initial-records.ts";
+import { checkPin, names, namespace, originalObject, pins, resources, slot, type Item } from "./pilot-initial-records.ts";
 import { commitment } from "./pilot-origin.ts";
 import { createOnce, localSource } from "./pilot-registration.ts";
+import { initialChannel } from "./pilot-initial-source.ts";
 
 type Api=Parameters<typeof verifySharedPool>[1];
-const resources:Record<string,string>={
-	Secret:"secrets",Lease:"leases",ServiceAccount:"serviceaccounts",Role:"roles",RoleBinding:"rolebindings",
-	ValidatingAdmissionPolicy:"validatingadmissionpolicies",ValidatingAdmissionPolicyBinding:"validatingadmissionpolicybindings",
-};
 
 // Only the operator client consumes the explicit ACK configuration. The sole
 // writing action addresses one derived slot, once, in order.
-export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconcile",requested?:string,api?:Api) {
+type Action="pool"|"inspect"|"verify"|"create"|"reconcile";
+export function installInitial(action:Action,requested?:string,api?:Api) {
+	return withControlFiles(()=>runInitial(action,requested,api));
+}
+
+function runInitial(action:Action,requested?:string,api?:Api) {
 	const write=action==="create";
 	const material=initialMaterial(action!=="reconcile");
 	const {plan,directory,control,proposal}=material;
@@ -46,6 +48,19 @@ export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconc
 		(stat.mode&0o7777)===0o700);
 	const source=localSource(join(directory,"pilot-initial.json"));
 	assert(source.text===JSON.stringify(proposal));
+	const channel=initialChannel();
+	const retained=new Map<string,ReturnType<typeof localSource>>();
+	const local=(file:string)=>{
+		if(!channel)return localSource(file);
+		const previous=retained.get(file);
+		if(previous){
+			previous.requireUnchanged();
+			return previous;
+		}
+		const input=localSource(file);
+		retained.set(file,input);
+		return input;
+	};
 	const record=pins(material);
 	const list=names(material);
 	const path=(item:Item,ext:string)=>join(directory,"initial-"+slot(item)+"."+ext);
@@ -59,21 +74,22 @@ export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconc
 	};
 	const originals=()=>{
 		source.requireUnchanged();
+		for(const input of retained.values())input.requireUnchanged();
 		const now=lstatSync(directory);
 		assert(realpathSync(directory)===directory && now.dev===stat.dev && now.ino===stat.ino && now.mode===stat.mode && now.uid===stat.uid);
 		assert(isDeepStrictEqual(record,pins(material)) && isDeepStrictEqual(initialMaterial(action!=="reconcile"),material));
-		if(action==="reconcile")return checkPilotWindow(record.observedAt,record.expires);
+		if(action==="reconcile")return checkPilotWindow(record.observedAt,Math.min(record.expires,channel?.deadline??Infinity));
 		// One final clock sample for all three windows. The checkpoint already
 		// bounds every source and the exclusive window, including earlier ends.
 		const {proof,validUntil}=material.checkpoint!;
 		checkPilotWindow(Math.max(plan.notBefore,proof.observedAt,record.observedAt),
-			Math.min(plan.expires,validUntil,record.expires));
+			Math.min(plan.expires,validUntil,record.expires,channel?.deadline??Infinity));
 	};
 	const current=()=>{
 		originals();
 		for(const [i,proof] of record.receipts.entries()){
 			const prior=list[i]!;
-			assert(localSource(path(prior,"intent")).text===intent(prior));
+			assert(local(path(prior,"intent")).text===intent(prior));
 			checkPin(prior,read(prior),proof);
 		}
 		const runner=io.get("namespace",runnerNamespace).metadata;
@@ -99,7 +115,7 @@ export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconc
 			assert(!live && !proof && !lstatSync(reply,{throwIfNoEntry:false}));
 			continue;
 		}
-		assert(i===next && localSource(sent).text===intent(item));
+		assert(i===next && local(sent).text===intent(item));
 		if(!proof){
 			if(live)originalObject(item,live);
 			pending=true;
@@ -107,7 +123,7 @@ export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconc
 		}
 		checkPin(item,live,proof);
 		if(lstatSync(reply,{throwIfNoEntry:false}))
-			assert(localSource(reply).text===JSON.stringify({uid:proof.uid,resourceVersion:proof.statusUpdate?.createdResourceVersion??proof.resourceVersion}));
+			assert(local(reply).text===JSON.stringify({uid:proof.uid,resourceVersion:proof.statusUpdate?.createdResourceVersion??proof.resourceVersion}));
 		next++;
 	}
 	current();
@@ -148,10 +164,11 @@ export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconc
 		required();
 		current();
 		assert(!read(item));
+		if(reserved)assert(local(path(item,"intent")).text===intent(item));
+		channel?.refresh(reserved?"send":"seal",commitment(item));
 		assert(!lstatSync(path(item,"created"),{throwIfNoEntry:false}));
 		for(const future of list.slice(next+1))for(const ext of ["intent","created"])
 			assert(!lstatSync(path(future,ext),{throwIfNoEntry:false}));
-		if(reserved)assert(localSource(path(item,"intent")).text===intent(item));
 		// Last check after the permission and object reads, both before the
 		// intent and before transport. A valid but different proof must stop.
 		originals();
@@ -159,15 +176,21 @@ export function installInitial(action:"pool"|"inspect"|"verify"|"create"|"reconc
 	ready(false);
 	createOnce(path(item,"intent"),intent(item));
 	try {
+		if(channel)assert(local(path(item,"intent")).text===intent(item));
 		ready(true);
 		const created=pilotJson(io.call(["create","-f","-","-o","json"],body));
 		const receipt=JSON.stringify(originalObject(item,created,"response"));
 		createOnce(path(item,"created"),receipt);
+		if(channel)assert(local(path(item,"created")).text===receipt);
 		// Controller status can arrive later. The independent pin still requires it.
 		const observed=read(item);
 		const live=originalObject(item,observed,item.kind==="ValidatingAdmissionPolicy" && !observed.status?.observedGeneration?"response":"live");
 		assert(live.uid===created.metadata.uid && (item.kind==="ValidatingAdmissionPolicy" ||
 			live.resourceVersion===created.metadata.resourceVersion));
+		if(channel) {
+			channel.refresh("completed",commitment(item));
+			originals();
+		}
 		return "PILOT_INITIAL_AWAITING_ORIGINAL";
 	} catch {throw new Error("PILOT_INITIAL_RESULT_UNKNOWN");}
 }

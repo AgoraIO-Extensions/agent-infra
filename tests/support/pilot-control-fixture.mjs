@@ -53,6 +53,7 @@ export function fixture(t) {
 		journalUid: "journal",
 	};
 	mount("control.json", control);
+	mount("token", "synthetic-control");
 	mount("client.json", {
 		apiVersion: "v1",
 		kind: "Config",

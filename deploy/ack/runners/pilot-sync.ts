@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { previewArtifactReader } from "../../release/preview-artifact.ts";
-import { authorityText, readPilotAuthority } from "../pilot-authority.ts";
+import { authorityText, controlEntry, controlFilePath, readPilotAuthority } from "../pilot-authority.ts";
 import { checkPilotWindow } from "../pilot-current.ts";
 import { pilotDigest, pilotJson, pilotSelection } from "../pilot-version.ts";
 import { installationRepository } from "./installation-repository.ts";
@@ -44,7 +44,7 @@ function pinDirectory(path:string, privateRoot=false) {
 // flock belongs to the open description inherited by Python. Prove that
 // exclusion survives helper exit using an independent open of the same inode.
 function exclusive(fd:number) {
-	const path = join(controlRoot,"control.json");
+	const path = controlFilePath("control.json");
 	const original = fstatSync(fd,{bigint:true});
 	const lock = (file:number) => spawnSync("/usr/bin/python3",["-I","-S","-c",
 		"import fcntl,sys\ntry: fcntl.flock(3,fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept BlockingIOError: sys.exit(73)"],
@@ -58,7 +58,7 @@ function exclusive(fd:number) {
 	return () => {
 		const stat = fstatSync(fd,{bigint:true});
 		assert(stat.ctimeNs===original.ctimeNs && stat.nlink===1n && stat.ino===original.ino && stat.dev===original.dev);
-		const named = lstatSync(path,{bigint:true});
+		const named = lstatSync(controlFilePath("control.json"),{bigint:true});
 		assert(named.ino===stat.ino && named.dev===stat.dev);
 	};
 }
@@ -236,7 +236,7 @@ async function reconcile(root:string, records:string, fd:number) {
 			assert.deepEqual(readPilotAuthority(operation+".pilot-create.json"),permit);
 			assert(!lstatSync(join(directory,version+".attempt"),{throwIfNoEntry:false}) &&
 				!lstatSync(join(directory,version+".created"),{throwIfNoEntry:false}) &&
-				!lstatSync(join(controlRoot,operation+".creation.json"),{throwIfNoEntry:false}));
+				!lstatSync(controlEntry(operation+".creation.json"),{throwIfNoEntry:false}));
 		};
 		validate();
 		pilotRegistration(records,version,operation,()=>readPilotAuthority("witness.json")).requireReserved("verify",
@@ -285,7 +285,7 @@ if (import.meta.main) {
 		const [action,key,root,option,records] = process.argv.slice(2);
 		assert(process.argv.length===7 && action==="reconcile" && key==="--deployment-root" && root && option==="--records" && records);
 		report.status="control";
-		const fd = openSync(join(controlRoot,"control.json"),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+		const fd = openSync(controlFilePath("control.json"),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
 		try { await reconcile(root,records,fd); } finally { closeSync(fd); }
 	} catch { process.exitCode=1; }
 	console.info(JSON.stringify(report));

@@ -58,16 +58,9 @@ if (process.execArgv.includes(import.meta.filename)) {
 			}
 		},
 	});
-	const stat = fs.lstatSync;
-	fs.lstatSync = (p, ...args) =>
-		stat(
-			typeof p === "string" && p.startsWith("/etc/agent-infra/pilot-control/")
-				? path(p.split("/").at(-1))
-				: p,
-			...args,
-		);
 	const spawn = cp.spawnSync;
 	cp.spawnSync = (bin, args, opts) => {
+		if (bin === "/bin/ls" && args[0] === "-ldne") return spawn(bin, args, opts);
 		if (bin === process.execPath) {
 			const child = spawn(bin, [...preload, ...args], opts);
 			if (
@@ -309,6 +302,7 @@ export function setup(
 		originSha256: hash(origin),
 	};
 	mount("control.json", control);
+	mount("token", "synthetic-control");
 	mount("client.json", {
 		apiVersion: "v1",
 		kind: "Config",

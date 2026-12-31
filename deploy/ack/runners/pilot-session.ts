@@ -14,13 +14,16 @@ export const sessionKey = "agent-infra.agora.io/pilot-execution";
 type Client = ReturnType<typeof controlClient>;
 
 export function session(io: Client) {
-	const lease = io.get("lease",sessionName,pilotNamespace);
+	return checkedSession(io.config,io.get("lease",sessionName,pilotNamespace));
+}
+
+export function checkedSession(config: Client["config"],lease:any) {
 	const meta = lease.metadata;
 	assert(lease.kind === "Lease" && lease.apiVersion === sessionApi && meta.name === sessionName &&
 		meta.namespace === pilotNamespace && meta.uid && meta.resourceVersion && !meta.deletionTimestamp &&
 		!meta.ownerReferences?.length);
 	const value = pilotJson(meta.annotations[sessionKey]);
-	assert(value.installation === io.config.installation && value.issuer === io.config.subjects.installer &&
+	assert(value.installation === config.installation && value.issuer === config.subjects.installer &&
 		value.operation === lease.spec.holderIdentity);
 	return {lease,value};
 }

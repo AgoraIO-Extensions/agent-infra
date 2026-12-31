@@ -5,7 +5,7 @@ import { closeSync, lstatSync, mkdirSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { pilotDigest, pilotJson } from "../pilot-version.ts";
-import { readPilotAuthority } from "../pilot-authority.ts";
+import { controlEntry, controlFilePath, readPilotAuthority, withControlFiles } from "../pilot-authority.ts";
 import { controlRoot, requireTool } from "./pilot-control.ts";
 import { entrypoint, imageDigest, imagePurpose, platform, recipe, type ImageArtifact } from "./pilot-image-binding.ts";
 import { physicalDirectory, plainBytes, type ImageInputs } from "./pilot-image-source.ts";
@@ -83,7 +83,7 @@ function call(tool:string,args:string[],cwd:string) {
 
 function docker(plan:ImageInputs,cwd:string,args:string[]) {
 	return call(requireTool("docker",plan.dockerSha256),
-		["--config",join(controlRoot,"buildx"),"--context",plan.context,...args],cwd);
+		["--config",controlEntry("buildx"),"--context",plan.context,...args],cwd);
 }
 
 export function prepareDependencies(plan:ImageInputs,work:string,tree:string) {
@@ -150,11 +150,13 @@ export function buildArchive(plan:ImageInputs,work:string,image:Parameters<typeo
 // must not fall back to a user's normal Docker login or anonymous access.
 export function registryAuth(plan:ImageInputs,purpose:"publish"|"pull") {
 	const file="pilot-image-"+purpose+".json";
-	const auth=readPilotAuthority(file,controlRoot);
-	const host=plan.repository.split("/")[0]!;
-	assert(isDeepStrictEqual(Object.keys(auth),["auths"]) &&
-		isDeepStrictEqual(Object.keys(auth.auths),[host]) && typeof auth.auths[host]?.auth==="string" && auth.auths[host].auth);
-	return join(controlRoot,file);
+	return withControlFiles(()=>{
+		const auth=readPilotAuthority(file,controlRoot);
+		const host=plan.repository.split("/")[0]!;
+		assert(isDeepStrictEqual(Object.keys(auth),["auths"]) &&
+			isDeepStrictEqual(Object.keys(auth.auths),[host]) && typeof auth.auths[host]?.auth==="string" && auth.auths[host].auth);
+		return controlFilePath(file);
+	});
 }
 
 function readBack(plan:ImageInputs,work:string,source:string,digest:string,image:Parameters<typeof labels>[0]) {
