@@ -923,6 +923,8 @@ test("the confined process requests one client identity, consumes the native gra
 	run("bridge");
 	const pid = Object.getOwnPropertyDescriptor(process, "pid");
 	status.originalUid = process.getuid;
+	// Switch both IDs with the simulated container and installer.
+	t.mock.method(process, "geteuid", () => process.getuid());
 	Object.defineProperty(process, "pid", { ...pid, value: 1 });
 	process.getuid = () => 1002;
 	t.after(() => {

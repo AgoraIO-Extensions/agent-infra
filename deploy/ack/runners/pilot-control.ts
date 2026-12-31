@@ -4,12 +4,12 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { initialPin, validDigest } from "./pilot-origin.ts";
-import { readPilotAuthority } from "../pilot-authority.ts";
+import { controlFilePath, controlRoot, readPilotAuthority, withControlFiles } from "../pilot-authority.ts";
 import { pilotDigest, pilotJson, pilotNamespace, pilotOidcUser } from "../pilot-version.ts";
 
 // Installed by the original permission owner. No fallback to HOME, PATH,
 // the writer's approval directory, current kubectl context or an exec plugin.
-export const controlRoot = "/etc/agent-infra/pilot-control";
+export { controlRoot };
 export const approvalName = "pilot-version-approvals";
 export const journalName = "pilot-installation-witness";
 export const controlNames = [approvalName, journalName];
@@ -66,16 +66,19 @@ export function requireTool(tool: string, sha256: string) {
 
 // The original manager needs the same pinned native client before object
 // UIDs exist. The only two sources are fixed protected files.
-function pinnedClient<T extends Omit<Control,"approvalUid"|"journalUid">>(load:()=>T) {
+function pinnedClient<T extends Omit<Control,"approvalUid"|"journalUid">>(load:()=>T, allowProjection:boolean) {
 	assert(!process.env.NODE_OPTIONS && !process.env.NODE_PATH && !process.env.LD_PRELOAD &&
 		!process.execArgv.some(value => /^--(?:experimental-)?(?:loader|import|require|eval|inspect|inspect-brk)(?:=|$)|^-[re]/u.test(value)));
-	const config = load();
+	const files = new Map<string,string>();
+	const checked = <V>(read:()=>V) => withControlFiles(read,files);
+	const config = checked(load);
 	validatePrincipals(config);
-	const client = readPilotAuthority("client.json", controlRoot);
+	const readClient = () => readPilotAuthority("client.json", controlRoot);
+	const client = checked(readClient);
 	const target = client.clusters?.[0]?.cluster;
 	const auth = client.users?.[0]?.user;
 	const tokenFile = auth?.tokenFile;
-	assert(tokenFile === join(controlRoot,"token") || tokenFile === "/run/pilot-observation/token");
+	assert(tokenFile === join(controlRoot,"token") || (allowProjection && tokenFile === "/run/pilot-observation/token"));
 	assert(/^https:\/\/[a-z0-9.-]+(?::[1-9]\d{0,4})?$/u.test(config.server));
 	assert(typeof target?.["certificate-authority-data"] === "string" &&
 		pilotDigest(Buffer.from(target["certificate-authority-data"], "base64")) === config.caSha256);
@@ -85,10 +88,18 @@ function pinnedClient<T extends Omit<Control,"approvalUid"|"journalUid">>(load:(
 		contexts: [{ name: "control", context: { cluster: "control", user: "control" } }],
 		users: [{ name: "control", user: { tokenFile } }],
 	}) && auth.tokenFile);
+	const checkToken = () => {
+		if (tokenFile === join(controlRoot,"token")) controlFilePath("token");
+	};
+	checked(checkToken);
 	const binary = requireTool("kubectl", config.kubectlSha256);
 	const call = (args: string[], input?: string) => {
-		assert(isDeepStrictEqual(config, load()) && isDeepStrictEqual(client, readPilotAuthority("client.json",controlRoot)));
-		return execFileSync(binary, ["--kubeconfig", join(controlRoot, "client.json"), "--request-timeout=15s", ...args], {
+		const path = checked(() => {
+			assert(isDeepStrictEqual(config, load()) && isDeepStrictEqual(client, readClient()));
+			checkToken();
+			return controlFilePath("client.json");
+		});
+		return execFileSync(binary, ["--kubeconfig", path, "--request-timeout=15s", ...args], {
 			cwd: "/", env: { HOME: "/nonexistent", KUBECTL_KUBERC: "false" },
 			encoding: "utf8", stdio: ["pipe","pipe","pipe"], input, timeout: 20_000, maxBuffer: 4*1024*1024,
 		});
@@ -118,54 +129,66 @@ function pinnedClient<T extends Omit<Control,"approvalUid"|"journalUid">>(load:(
 }
 
 export function initialClient() {
-	const io=pinnedClient<Omit<Control,"approvalUid"|"journalUid">>(()=>readPilotAuthority("initial.json",controlRoot).control);
-	assert(io.tokenFile===join(controlRoot,"token"));
-	return io;
+	return pinnedClient<Omit<Control,"approvalUid"|"journalUid">>(()=>readPilotAuthority("initial.json",controlRoot).control,false);
 }
 
-export function controlClient(expected?: ControlRole) {
-	const {config,user,tokenFile,call,get,review}=pinnedClient(installation);
+export function controlClient(expected: ControlRole | readonly ControlRole[] = roles) {
+	const allowed = typeof expected === "string" ? [expected] : expected;
+	const {config,user,tokenFile,call,get,review}=pinnedClient(installation,allowed.includes("observer"));
 	const role = roles.find(key => config.subjects[key] === user.username);
-	assert(role && (!expected || role === expected) && isDeepStrictEqual(user.groups,config.groups[role]));
+	assert(role && allowed.includes(role) && isDeepStrictEqual(user.groups,config.groups[role]));
 	assert(role === "observer" || tokenFile !== "/run/pilot-observation/token");
 	const isolation = () => {
-		for (const name of controlNames) {
-			review("get","secrets",true,name,pilotNamespace);
-			for (const verb of ["patch","update","delete"])
-				review(verb,"secrets",role === "custodian" && verb === "update",name,pilotNamespace);
-		}
-		for (const verb of ["list","watch"]) review(verb,"secrets",false,undefined,pilotNamespace);
-		for (const target of [...Object.values(config.subjects),pilotOidcUser])
-			if (target !== user.username) review("impersonate","users",false,target);
-		review("create","serviceaccounts",false,undefined,pilotNamespace,undefined,"token");
-		review("create","pods",false,undefined,pilotNamespace);
-		review("create","pods",false,undefined,pilotNamespace,undefined,"exec");
-		review("update","leases",role==="installer","pilot-deployment-execution",pilotNamespace,"coordination.k8s.io");
-		if (role !== "installer") {
-			review("create","rolebindings",false,undefined,pilotNamespace,"rbac.authorization.k8s.io");
-			review("approve","signers",false,"kubernetes.io/kube-apiserver-client",undefined,"certificates.k8s.io");
-		}
+		for (const args of isolationChecks(config,role)) review(...args);
 	};
-	function read(name: string) {
+	function read(name:string) {
 		assert(controlNames.includes(name));
-		const object = get("secret",name,pilotNamespace);
-		const {metadata: meta, data} = object;
-		assert(object.kind === "Secret" && object.apiVersion === "v1" && object.type === "Opaque" &&
-			meta.namespace === pilotNamespace && meta.name === name &&
-			meta.uid === (name === approvalName ? config.approvalUid : config.journalUid) &&
-			!meta.deletionTimestamp && !meta.ownerReferences?.length && typeof meta.resourceVersion === "string" &&
-			meta.resourceVersion && isDeepStrictEqual(Object.keys(data),["record"]));
-		const raw = Buffer.from(data.record,"base64");
-		assert(raw.length && raw.length <= 1048576 && raw.toString("base64") === data.record);
-		const value = pilotJson(new TextDecoder("utf-8",{fatal:true}).decode(raw));
-		assert(value.installation === config.installation && value.clusterUid === config.clusterUid &&
-			value.namespaceUid === config.namespaceUid && value.custodian === config.subjects.custodian);
-		if(name===journalName) {
-			assert(Array.isArray(value.events) && isDeepStrictEqual(initialPin(value),config.initialTip));
-		}
-		return {object, value};
+		return controlRecord(config,name,get("secret",name,pilotNamespace));
 	}
 	return {config,role,read,call,get,review,isolation};
+}
+
+// Both transports use precisely the same allow/deny matrix and record checks.
+export function isolationChecks(config:Control,role:ControlRole) {
+	type Check=[verb:string,resource:string,allowed:boolean,name?:string,namespace?:string,group?:string,subresource?:string];
+	const checks:Check[]=[];
+	const review=(...args:Check)=>checks.push(args);
+	for (const name of controlNames) {
+		review("get","secrets",true,name,pilotNamespace);
+		for (const verb of ["patch","update","delete"])
+			review(verb,"secrets",role === "custodian" && verb === "update",name,pilotNamespace);
+	}
+	for (const verb of ["list","watch"]) review(verb,"secrets",false,undefined,pilotNamespace);
+	for (const target of [...Object.values(config.subjects),pilotOidcUser])
+		if (target !== config.subjects[role]) review("impersonate","users",false,target);
+	review("create","serviceaccounts",false,undefined,pilotNamespace,undefined,"token");
+	review("create","pods",false,undefined,pilotNamespace);
+	review("create","pods",false,undefined,pilotNamespace,undefined,"exec");
+	review("update","leases",role==="installer","pilot-deployment-execution",pilotNamespace,"coordination.k8s.io");
+	if (role !== "installer") {
+		review("create","rolebindings",false,undefined,pilotNamespace,"rbac.authorization.k8s.io");
+		review("approve","signers",false,"kubernetes.io/kube-apiserver-client",undefined,"certificates.k8s.io");
+	}
+	return checks;
+}
+
+export function controlRecord(config:Control,name:string,object:any) {
+	assert(controlNames.includes(name));
+	const {metadata: meta, data} = object;
+	assert(object.kind === "Secret" && object.apiVersion === "v1" && object.type === "Opaque" &&
+		meta.namespace === pilotNamespace && meta.name === name &&
+		meta.uid === (name === approvalName ? config.approvalUid : config.journalUid) &&
+		!meta.deletionTimestamp && !meta.ownerReferences?.length && typeof meta.resourceVersion === "string" &&
+		meta.resourceVersion && isDeepStrictEqual(Object.keys(data),["record"]));
+	const raw = Buffer.from(data.record,"base64");
+	assert(raw.length && raw.length <= 1048576 && raw.toString("base64") === data.record);
+	const value = pilotJson(new TextDecoder("utf-8",{fatal:true}).decode(raw));
+	assert(value.installation === config.installation && value.clusterUid === config.clusterUid &&
+		value.namespaceUid === config.namespaceUid && value.custodian === config.subjects.custodian);
+	if(name===journalName) {
+		assert(Array.isArray(value.events) && isDeepStrictEqual(initialPin(value),config.initialTip));
+	}
+	return {object, value};
 }
 
 export function controlRoles(config: Pick<Control,"subjects">) {

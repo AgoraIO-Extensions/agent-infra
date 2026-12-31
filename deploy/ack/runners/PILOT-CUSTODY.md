@@ -5,11 +5,19 @@
 
 ## 信任边界
 
-[受控客户端](pilot-control.ts) 从系统管理的 /etc/agent-infra/pilot-control 读取 control.json、client.json。
-目录及祖先均由系统控制，拒绝链接和执行者可替换的原件。前者固定 API 地址、CA 和工具摘要、集群和材料空间 UID、
+[受控客户端](pilot-control.ts) 兼容系统管理的 `/etc/agent-infra/pilot-control` 下既有的 control.json、client.json。
+前者固定 API 地址、CA 和工具摘要、集群和材料空间 UID、
 安装标识、两份记录的 UID、初装时独立核实的 initialTip 和四种用途的独立登录及完整组。
 initialTip 含初始 sequence、sha256 和 originSha256，原生查询同时校验此历史前缀，不能用一条另起的新链覆盖作废号。后者为唯一 control 上下文，使用同目录的受限 tokenFile。
 不接受命令行指定的配置、普通作业环境、动态认证插件、共享管理员或本机历史副本。每次核实登录、组和集群，按实际身份查权。
+
+仅在 Darwin 上，[受控读取](../pilot-authority.ts) 对代码固定的控制根逐次核对系统单跳。
+`/etc` 须是 root 控制的单一链接，目标原文只能为 `private/etc` 或 `/private/etc`。
+程序只沿 `/private/etc/agent-infra/pilot-control` 逐级核实物理目录并打开原件。
+目录须由 root 持有、组和其他人不可写，拒绝额外链接、可替换的 ACL、错属主和多重硬链接。
+首装同一命令复读时核对文件身份及原文字节。客户端用核过的物理配置，配置中的 tokenFile 保留原逻辑路径，
+调用前核实该路径与受检实件相同。其他平台和独立的 PILOT_AUTHORITY_DIR 沿用原物理目录规则。
+校验失败即停，不搜索副本，不改配置或重写旧批。路径兼容不能证明原批准、全量历史、未决状态或独占窗口。
 
 | 用途 | 权限边界 |
 | --- | --- |
@@ -28,6 +36,57 @@ initialTip 含初始 sequence、sha256 和 originSha256，原生查询同时校�
 
 在受保护的受审检出内以非 root 身份运行。日常各端只装配本人的控制客户端。
 初装不能调用依赖实际对象 UID 的按次 render。以下命令只说明获准后的步骤，开发和独评仅在隔离环境使用合成材料。
+
+### 由原岗直接取证
+
+原操作端为 Darwin arm64，原权限系统能分别证明当前授权和原件时，用[首装入口](pilot-initial-run.ts)。
+不要求专人投放控制文件。原岗的受控启动环境须已核准下列取用方式，并自动提供原系统的查询通道。
+现场尚未证实这些条件。缺独立依据即停，不能从本机文件缺失、对象查无、签名未过期或装后的双记录推定起点。
+不得为通过检查而添加证书、配置管理策略或另起签发端。下文固定目录命令仅适用于已有的受控输入。
+两条路径均不会在失败后自动改走另一条。
+
+命令格式为 `node deploy/ack/runners/pilot-initial-run.ts <动作> <原变更号> [件名]`。
+使用下节核准的 Node 24 绝对路径和清空继承变量的环境。变更号只定位原操作，角色、地址、证据、工具选路和公钥均不从参数读取。
+
+| 原岗 | 动作 | 取用和停止条件 |
+| --- | --- | --- |
+| 安装方 | pool | 本人认证、目标和旧池核销。须同时核实独立的原始分配、业务核账、现况和全部未决，不前置装后读权 |
+| 管理者 | prepare | 已有同批 pool 证据后自动启动离线子进程。只在原操作目录排他写原格式提案 |
+| 管理者 | inspect、create、verify、reconcile | 仅这四个动作使用原 AGENT_INFRA_KUBECONFIG。按原顺序逐件办理，只有 create 带原件名。沿用原管理工具约束 |
+| 保管方、写方、安装方 | readback | 各用本人身份核实授权和双记录；安装方另验原 Lease、独立清账和全部 17 件。任何一岗未确认均不交还 |
+
+[本机授权读取](pilot-initial-auth.ts)只查询固定管理域 `io.agora.agent-infra.pilot` 的两份公开原文。
+分别是 `PilotInitialAuthority` 的原权威公钥及证书摘要、当前序号、授权摘要和撤销记录，
+以及 `PilotInitialAuthorization` 的有签名授权。两项均须受[系统管理约束](https://developer.apple.com/documentation/corefoundation/cfpreferencesappvalueisforced(_:_:))。
+这只证明普通调用者不能改值。原权威还必须能独立保证当前序号、撤销状态和证据尖端不可回退。
+程序核对原权威身份、证书和公钥、签名、具体用途、目标、角色、主机和非 root 账号、动作、有效期及原号。
+调用者读权与保管方、安装方、独立审计方各自的作证权分开核对，所有签名键须不同。证书链有效或 TLS 成功不授予作证权。
+
+实际测量覆盖当前 Node 可执行文件，以及 `deploy/ack`、`deploy/release` 下的 TS 和 MJS、
+`packages/contracts/src`、`packages/image-registry/src` 下的 TS、根 package.json 和 pnpm-lock.yaml。
+代码摘要按相对路径排序，取每个路径与文件 SHA-256 的二元数组，再对整个数组的紧凑 JSON 取 SHA-256。
+原受审检出、运行时及其依赖的保护须保持有效。未证明读权或实际字节不符时不能接受计划。
+
+原入口从父进程继承独占双向匿名通道 fd 3。[查询](pilot-initial-channel.ts)逐帧使用四字节大端长度和唯一的 UTF-8 紧凑 JSON，
+每帧至多 16 MiB。帧、管道和父进程退出码本身均不能授权。原系统分别以已核准的 P-256 证书和 SHA-256 对原文签名，
+应答绑定本次新挑战、前次请求摘要、授权原文字节、进程用途、操作、有效期和当前代。
+三方原文字节按保管、安装、审计顺序分别取摘要，与管理域授权的合计摘要核对。
+先核[登记全史、禁号、旧批及未决](pilot-initial-source.ts)，再按原字段顺序投影计划和当前依据。
+已有计划须按原字节取回；无版本旧批仅允许原号 reconcile。每件回执从[独立非试算 201 审计](pilot-initial-records.ts)核出，
+不能用提案、一次 GET、本机回执或最后一个序号代替完整审计。
+
+只有原工具确实不适用且原授权预先选定时，pool 和 readback 才使用[固定 HTTPS](pilot-initial-https.ts)。
+只消费本次已验的内存原件，不跟随重定向，不重新打开凭据。集群只允许具名 GET 和向对应集合 POST
+SelfSubjectReview、SelfSubjectAccessReview。403、求值错误和不确定结论一律不能作为预期拒绝。
+仅安装者在 pool 使用可独立证明只读范围的原用户凭据。核本人和仓库后，两次取足运行、尝试、逐作业及步骤、
+注册全表与单查，逐项比较。单查 404、总数相同或仅首尾列表相同都不足以核销。
+
+[离线进程](pilot-initial-offline.ts)自行读取授权，独立挑战并验签，写前再次挑战。
+同一原件、历史、审计前缀、pool、现况、主机和目录身份必须持续一致。
+写前必须有[原权威的连续独占依据](pilot-initial-operation.ts)，覆盖原号、持有人、目录设备与 inode、
+本次动作、计划和对应件，且在文件和目录同步完成前不可提前释放。两次读数相同不能证明中途没有回退或撤权。
+缺此保证不写。落盘后再核同一连续区间和实际字节，失联、冲突或无法确认时报 PILOT_INITIAL_PROPOSAL_UNKNOWN，
+保留原件，不重新准备或续发。管理意图后的未知沿用 PILOT_INITIAL_RESULT_UNKNOWN，只核原号，不重发。
 
 ### 选定 Node 24
 
@@ -331,12 +390,25 @@ observed 和 confirmed 的 UID 由受控客户端从创建后的独立审计取�
 
 ## 离线核对
 
+`node --test --test-name-pattern='direct initial:' tests/ack-pilot-initial.test.mjs` 验证直接取证。
+完整用例要求原生非 root Darwin arm64 和已有的受审管理客户端位置。合成管理域在启动前固定授权原文及签发身份，
+通过独立进程和通道提供公开记录。其他测试进程分持各自的临时签名键。正式入口和子进程执行实际解析、代码测量、
+验签、授权及文件操作。只替换系统查询的外部传输、原记录应答、客户端的外部调用与远端网络，TLS 使用隔离回环端点。
+管理工具文件及合成配置按实际路径核对，管理命令的版本和 API 响应由替身返回。不安装系统输入或访问现场。
+核父子各自拒绝联合换证、跨批、过期、回退、截断、权限变化及写入中断，另核 17 件字节与三岗实读范围。
+
 ```sh
 node --test tests/ack-pilot-initial.test.mjs tests/ack-pilot-custody.test.mjs tests/ack-pilot-registration.test.mjs
 ```
 
 替身只在合成环境模拟系统管理的挂载及原生客户端。核对真实保管程序的条件更新、权限分离、作废、失联与恢复。
 测试不能证明生产管理边界、备份独立性、剩余容量或执行器隔离。
+
+用非 root 的 Node 24 运行 `node --test --test-name-pattern='control path:' tests/ack-pilot-initial.test.mjs`。
+macOS 上只读系统链接和物理祖先元数据，两个下级目录及文件位于隔离临时区，模拟 root 属主。
+批量测试模拟 ACL 输出，原生用例另用系统工具核临时目录及文件的 ACL。
+同一组原件经普通目录和 Darwin 路径比对，离线 prepare 使用独立 CLI 进程。外部身份、审计和 API 为合成替身。
+非 Darwin 主机模拟系统单跳，跳过 macOS 原生 ACL 用例。
 
 旧池用例见[首装回归](../../../tests/ack-pilot-initial.test.mjs)和[合成原件](../../../tests/support/pilot-cutover-fixture.mjs)。
 以首件 NEXT 为核销后的检查点。诊断分列正反试算、意图、模拟发送、立即回读和重发。两条完整路径均应有 17 件

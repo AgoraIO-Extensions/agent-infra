@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { arch, platform, userInfo } from "node:os";
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
+import { checkAcls } from "../pilot-authority.ts";
 import { pilotDigest, pilotJson, pilotNamespace } from "../pilot-version.ts";
 import { localSource } from "./pilot-registration.ts";
 import { privateKubectlPath, privateKubectlSuffix } from "./pilot-initial.ts";
@@ -15,31 +16,6 @@ export const denied="PILOT_INITIAL_PERMISSION_DENIED";
 
 // Official dl.k8s.io/release/v1.36.1/bin/darwin/arm64/kubectl.sha256
 const privateDigest="9092778abaef3079449da4cd70ded0e4be112480c93efcdeace3155968d1d133";
-
-// Darwin POSIX modes alone do not exclude grants to replace a child or edit
-// its ACL. Numeric principals keep names out of the ACL grammar.
-function checkAcls(paths:string[]) {
-	const result=spawnSync("/bin/ls",["-ldne",...paths],{
-		cwd:"/",env:{LC_ALL:"C"},encoding:"utf8",timeout:5000,stdio:["ignore","pipe","pipe"],
-	});
-	assert(result.status===0 && result.stderr==="" && result.stdout.endsWith("\n"));
-	let count=0;
-	let pending=false;
-	for(const line of result.stdout.slice(0,-1).split("\n")){
-		if(/^[d-][rwxstST-]{9}[+@ ]/u.test(line)){
-			assert(!pending);
-			pending=line[10]==="+";
-			count++;
-			continue;
-		}
-		const entry=/^\s*\d+: \S+ (?:inherited )?(deny|allow) ([a-z_,]+)$/u.exec(line);
-		assert(count && entry);
-		pending=false;
-		if(entry[1]==="allow")assert(entry[2]!.split(",").every(right=>
-			["read","list","search","execute","readattr","readextattr","readsecurity","synchronize"].includes(right)));
-	}
-	assert(!pending && count===paths.length);
-}
 
 function privateTool(file:string,sha256:string) {
 	assert(platform()==="darwin" && arch()==="arm64" && sha256===privateDigest);

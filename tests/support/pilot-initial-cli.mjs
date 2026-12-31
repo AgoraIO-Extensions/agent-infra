@@ -5,7 +5,11 @@ import { fileURLToPath } from "node:url";
 import { attach } from "./pilot-control-boundary.mjs";
 
 attach({ native: process.env.PILOT_TEST_KUBECTL });
+const entry =
+	process.argv[2] === "prepare"
+		? "pilot-initial.ts"
+		: "pilot-initial-install.ts";
 process.argv[1] = fileURLToPath(
-	new URL("../../deploy/ack/runners/pilot-initial-install.ts", import.meta.url),
+	new URL(`../../deploy/ack/runners/${entry}`, import.meta.url),
 );
 runMain(process.argv[1]);

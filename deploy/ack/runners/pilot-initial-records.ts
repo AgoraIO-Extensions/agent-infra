@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
-import { readPilotAuthority } from "../pilot-authority.ts";
+import { initialChannel, initialRecord } from "./pilot-initial-source.ts";
+import { exact } from "./pilot-initial-auth.ts";
+import { pilotJson } from "../pilot-version.ts";
 import { checkPilotWindow } from "../pilot-current.ts";
-import { controlRoot, runnerNamespace, uuid } from "./pilot-control.ts";
+import { runnerNamespace, uuid } from "./pilot-control.ts";
 import { commitment, validDigest } from "./pilot-origin.ts";
 import type { initialMaterial } from "./pilot-initial.ts";
 
@@ -12,6 +14,15 @@ export type Client={get(kind:string,name:string,namespace?:string):any};
 export const namespace=(item:Item)=>"namespace" in item.metadata ? String(item.metadata.namespace) : "";
 export const slot=(item:Item)=>item.kind.toLowerCase()+"."+item.metadata.name;
 export const names=(m:Material)=>m.proposal.items;
+export const resources:Record<string,string>={
+	Secret:"secrets",Lease:"leases",ServiceAccount:"serviceaccounts",Role:"roles",RoleBinding:"rolebindings",
+	ValidatingAdmissionPolicy:"validatingadmissionpolicies",ValidatingAdmissionPolicyBinding:"validatingadmissionpolicybindings",
+};
+export function collection(item:Item) {
+	const ns=namespace(item);
+	const prefix=item.apiVersion==="v1"?"/api/v1":"/apis/"+item.apiVersion;
+	return prefix+(ns?"/namespaces/"+ns:"")+"/"+resources[item.kind];
+}
 
 export function originalObject(item:Item,object:any,phase:"live"|"response"|"dry"="live") {
 	const {metadata:meta}=object;
@@ -32,8 +43,40 @@ export function originalObject(item:Item,object:any,phase:"live"|"response"|"dry
 	return {uid,resourceVersion};
 }
 
+// Only the independent, challenge-verified audit can supply a receipt. A live
+// GET or the operator's .created file can corroborate it but cannot create it.
+function auditPins(m:Material,audit:any) {
+	const {events,next,unsettled,observedAt,expires,planSha256,proposalSha256,change}=audit.receipts;
+	exact(audit.receipts,{events,next,unsettled,observedAt,expires,planSha256,proposalSha256,change});
+	assert(Array.isArray(events) && events.length<=names(m).length && proposalSha256===commitment(m.proposal));
+	exact(unsettled,audit.pending);
+	const receipts=events.map((event,i)=>{
+		const item=names(m)[i]!;
+		const {auditId,createdAt,request,response,requestURI,namespaceUid,statusUpdate}=event;
+		exact(event,{auditId,createdAt,request,response,requestURI,namespaceUid,stage:"ResponseComplete",code:201,
+			verb:"create",dryRun:false,user:m.plan.operator,change,clusterUid:m.control.clusterUid,...(statusUpdate && {statusUpdate})});
+		assert(typeof requestURI==="string" && !requestURI.includes("#") && request===JSON.stringify(item));
+		const [path,query,...extra]=requestURI.split("?");
+		assert(path===collection(item) && !extra.length);
+		const params=new URLSearchParams(query);
+		for(const key of params.keys())assert(["fieldManager","fieldValidation","timeout"].includes(key) && params.getAll(key).length===1);
+		const {uid,resourceVersion}=originalObject(item,pilotJson(response),"response");
+		if(statusUpdate){
+			exact(statusUpdate,{createdResourceVersion:resourceVersion,resourceVersion:statusUpdate.resourceVersion,auditSha256:statusUpdate.auditSha256});
+			assert(statusUpdate.resourceVersion!==resourceVersion);
+		}
+		return {auditId,createdAt,uid,resourceVersion:statusUpdate?.resourceVersion??resourceVersion,
+			...(!m.legacy && {groups:event.user.groups,dryRun:false,proposalSha256}),
+			stage:event.stage,code:event.code,verb:event.verb,change,clusterUid:event.clusterUid,namespaceUid,
+			installation:m.control.installation,slot:slot(item),bodySha256:commitment(item),user:event.user.username,
+			...(statusUpdate && {statusUpdate:{createdResourceVersion:resourceVersion,auditSha256:statusUpdate.auditSha256}})};
+	});
+	return {receipts,next,unsettled,observedAt,expires,planSha256,change,...(!m.legacy && {proposalSha256})};
+}
+
 export function pins(m:Material) {
-	const record=readPilotAuthority("initial-pins.json",controlRoot);
+	const channel=initialChannel();
+	const record=channel?auditPins(m,channel.originals.audit):initialRecord("initial-pins");
 	const {receipts,observedAt,expires,next,unsettled}=record;
 	checkPilotWindow(observedAt,expires);
 	const binding=m.legacy?{}:{proposalSha256:commitment(m.proposal)};

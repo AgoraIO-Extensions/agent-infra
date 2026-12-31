@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
-import { readPilotAuthority } from "../pilot-authority.ts";
+import { initialRecord } from "./pilot-initial-source.ts";
 import { checkPastExecutions } from "../pilot-history.ts";
 import { checkPilotWindow } from "../pilot-current.ts";
-import { atom, controlRoot, pilotPool, uuid, type Control } from "./pilot-control.ts";
+import { atom, pilotPool, uuid, type Control } from "./pilot-control.ts";
 import { commitment, validDigest } from "./pilot-origin.ts";
 
 const positive = (n:number) => Number.isSafeInteger(n) && n>0;
@@ -40,7 +40,7 @@ function originalAssignments(scope:any,selected:OldJob[],ordinary:OldJob[]) {
 		new Set([clusterUid,namespaceUid,businessUid,runnerUid,poolUid]).size===5);
 	const target={repository:repo,workflow,workflowId,installation,clusterUid,namespaceUid,businessUid,
 		runnerUid,issuer,pool:oldPool,poolUid,scaleSetId};
-	const original=readPilotAuthority("cutover-8217912612.json",controlRoot);
+	const original=initialRecord("cutover-8217912612");
 	assert(validDigest(originalSha256) && commitment(original)===originalSha256);
 	const {registrations,intervals,closure}=original;
 	exact(original,{decision,facts:8216452147,target,inventorySha256,through,registrations,intervals,closure});
@@ -155,7 +155,7 @@ function checkReview(scope:any,proof:any,control:Client["config"],selected:OldJo
 // Keep the previous deployment lane separate from dedicated authorizations.
 // Neither an empty Lease nor the absence of a queued job settles old writes.
 export function cutover(control:Client["config"],expected:string) {
-	const scope=readPilotAuthority("initial-cleanup.json",controlRoot);
+	const scope=initialRecord("initial-cleanup");
 	const {installation,namespaceUid,clusterUid,subjects}=control;
 	const {businessUid,workflowId,attempts,through,inventorySha256,previous}=scope;
 	const reviewed=Object.hasOwn(scope,"review");
@@ -206,7 +206,7 @@ export function cutover(control:Client["config"],expected:string) {
 		revision=after;
 	}
 	if(reviewed)assert(selected.length===exceptions.length && !previous.length);
-	const proof=readPilotAuthority("cutover-current.json",controlRoot);
+	const proof=initialRecord("cutover-current");
 	const {observedAt,expires,authorityClosedAt,observedThrough,revisionNow,comparisonSha256}=proof;
 	checkPilotWindow(observedAt,expires);
 	assert(validDigest(comparisonSha256) && positive(observedThrough) && positive(revisionNow) &&

@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, normalize } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { readPilotAuthority } from "../pilot-authority.ts";
+import { withControlFiles } from "../pilot-authority.ts";
 import { checkPastExecutions } from "../pilot-history.ts";
 import { checkPilotWindow } from "../pilot-current.ts";
 import { pilotDigest, pilotKey, pilotNamespace } from "../pilot-version.ts";
-import { approvalName, controlClient, controlRoles, controlRoot, journalName, uuid, validatePrincipals } from "./pilot-control.ts";
+import { approvalName, controlClient, controlRoles, journalName, uuid, validatePrincipals } from "./pilot-control.ts";
+import { initialChannel, initialRecord as read } from "./pilot-initial-source.ts";
 import { cutover } from "./pilot-cutover.ts";
 import { initialPin } from "./pilot-origin.ts";
 import { names, pins, checkPin, verifyOriginals } from "./pilot-initial-records.ts";
@@ -16,7 +17,6 @@ import { createOnce } from "./pilot-registration.ts";
 import { csrFence, initialAccounts } from "./pilot-runtime.ts";
 import { session, sessionApi, sessionKey, sessionName } from "./pilot-session.ts";
 
-const read = (name:string) => readPilotAuthority(name+".json",controlRoot);
 const hash = (value:unknown) => pilotDigest(JSON.stringify(value));
 
 // Shared plan readers must never resolve a path against their own account.
@@ -101,6 +101,10 @@ export function initialMaterial(current=true) {
 }
 
 export function initialControl(action:"prepare"|"verify") {
+	return withControlFiles(()=>runInitialControl(action));
+}
+
+function runInitialControl(action:"prepare"|"verify") {
 	const original = initialMaterial();
 	assert(!original.legacy);
 	const {directory,proposal,control,history,approval,value} = original;
@@ -108,13 +112,14 @@ export function initialControl(action:"prepare"|"verify") {
 		const stat=lstatSync(directory);
 		assert(stat.dev===original.plan.device && stat.ino===original.plan.inode && realpathSync(directory)===directory && stat.isDirectory() && stat.uid===process.getuid?.() &&
 			(stat.mode&0o7777)===0o700 && isDeepStrictEqual(initialMaterial(),original));
+		const channel=initialChannel();
+		if(channel)checkPilotWindow(original.plan.notBefore,Math.min(original.plan.expires,original.checkpoint!.validUntil,channel.deadline));
 		// No Kubernetes client is created, and no token or new identity is minted.
 		createOnce(join(directory,"pilot-initial.json"),JSON.stringify(proposal));
 		return;
 	}
 	assert(action==="verify");
-	const io=controlClient();
-	assert(["installer","writer","custodian"].includes(io.role));
+	const io=controlClient(["installer","writer","custodian"]);
 	io.isolation();
 	const {approvalUid,journalUid,...pinned} = io.config;
 	assert(isDeepStrictEqual(pinned,control) && approvalUid!==journalUid);
