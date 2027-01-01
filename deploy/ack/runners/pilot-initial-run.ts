@@ -2,20 +2,36 @@
 // It never tries the fixed-directory commands after an unsuccessful query.
 import assert from "node:assert/strict";
 import { fstatSync } from "node:fs";
-import { uuid } from "./pilot-control.ts";
 
 export type InitialAction = "pool" | "prepare" | "inspect" | "create" | "verify" | "reconcile" | "readback";
 export type InitialRequest = {action: InitialAction; change: string; slot?: string};
 
-export function initialCaller() {
+function initialRuntime() {
 	assert(process.platform==="darwin" && process.arch==="arm64" && process.versions.node.startsWith("24.") &&
-		process.getuid?.() && process.getuid()===process.geteuid?.() && !process.execArgv.length && fstatSync(3).isSocket());
+		process.getuid?.() && process.getuid()===process.geteuid?.() && !process.execArgv.length);
 	assert(!Object.keys(process.env).some(name=>/^(?:NODE_|DYLD_|LD_|PILOT_|GH_|GITHUB_|KUBE|HTTPS?_PROXY$|ALL_PROXY$|SSL_CERT_)/iu.test(name)));
 }
 
-if (import.meta.main) {
+export function initialCaller() {
+	initialRuntime();
+	assert(fstatSync(3).isSocket());
+}
+
+if (import.meta.main && process.argv[2]==="check") {
+	try {
+		initialRuntime();
+		assert(process.argv.length===3 && !Object.keys(process.env).some(name=>/^AGENT_INFRA_/iu.test(name)));
+		const { initialCheck }=await import("./pilot-initial-check.ts");
+		console.info(JSON.stringify(initialCheck()));
+		process.exitCode=2;
+	} catch {
+		console.error("PILOT_INITIAL_CHECK_UNAVAILABLE");
+		process.exitCode=1;
+	}
+} else if (import.meta.main) {
 	try {
 		initialCaller();
+		const { uuid }=await import("./pilot-control.ts");
 		const [action, change, slot] = process.argv.slice(2);
 		assert(action && ["pool","prepare","inspect","create","verify","reconcile","readback"].includes(action) &&
 			change && uuid.test(change) && process.argv.length===(action==="create"?5:4) &&
