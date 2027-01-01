@@ -121,8 +121,7 @@ const test = register(nodeTest);
 test.skip = register(nodeTest.skip);
 test.only = register(nodeTest.only);
 test.todo = register(nodeTest.todo);
-// Keep both writer-claim groups intact on the lighter second entry. They
-// still occupy their original positions in the round robin for other cases.
+// Keep writer-claim groups on the second entry without shifting later tests.
 const testWriterClaim = register(nodeTest, 1);
 
 const deployScript = fileURLToPath(
@@ -4623,9 +4622,9 @@ test("protected CLI rejects an anchored result which differs from the adopted He
 	);
 });
 
-test("protected CLI stops after one claim when the authoritative evidence changes", {
-	concurrency: 2,
-}, async (t) => {
+const oneClaimTitle =
+	"protected CLI stops after one claim when the authoritative evidence changes";
+testWriterClaim(oneClaimTitle, { concurrency: 2 }, async (t) => {
 	await Promise.all(
 		[
 			"plan-zip",
