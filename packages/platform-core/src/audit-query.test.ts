@@ -425,10 +425,10 @@ describe("scoped audit domain", () => {
 			scopes: [...credential.scopes],
 			expiresAt: new Date("2027-01-01T00:00:00Z"),
 		};
-		const parsed = parsePlatformAuditQueryScopeV1({
-			...scope,
-			credential: mutable,
-		});
+		const parsed = parsePlatformAuditQueryScopeV1(
+			{ ...scope, credential: mutable },
+			new Date("2026-09-26T00:00:00Z"),
+		);
 		mutable.scopes.length = 0;
 		mutable.expiresAt.setTime(0);
 		expect(parsed).toMatchObject({
