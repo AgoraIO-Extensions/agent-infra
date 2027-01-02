@@ -8,6 +8,7 @@ import {
 } from "@agent-infra/contracts/runtime";
 import { AgentWorkloadDesiredV1Schema } from "@agent-infra/contracts/workload";
 import {
+	type CodexWorkspaceSummaryReleaseV1,
 	type PaseoStdioCandidateBindingV1,
 	validateRuntimeModelProjectionV4,
 } from "@agent-infra/model-catalog";
@@ -1144,6 +1145,10 @@ export async function insertSessionSandboxBinding(
 		readonly occurredAt: Date;
 		readonly checkpointProfile?: WorkspaceCheckpointPodProfileV1;
 		readonly paseoStdioCandidate?: PaseoStdioCandidateIdentityV1;
+		readonly codexWorkspaceSummary?: {
+			reference: string;
+			release: CodexWorkspaceSummaryReleaseV1;
+		};
 	},
 ): Promise<void> {
 	const binding = parseSessionSandboxBindingV1(input);
@@ -1172,7 +1177,7 @@ export async function insertSessionSandboxBinding(
 			(id, conversation_id, execution_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
 		values (${randomUUID()}, ${binding.sessionId}, null, ${binding.agentId}, ${binding.principal.id},
 			'conversation.sandbox.allocated', ${audit.traceId}, ${audit.requestId}, ${audit.occurredAt},
-			${transaction.json({ sandboxId: binding.sandboxId, sessionGeneration: binding.generation, ...(audit.paseoStdioCandidate && { paseoStdioCandidate: audit.paseoStdioCandidate }) })})
+			${transaction.json({ sandboxId: binding.sandboxId, sessionGeneration: binding.generation, ...(audit.paseoStdioCandidate && { paseoStdioCandidate: audit.paseoStdioCandidate }), ...(audit.codexWorkspaceSummary && { codexWorkspaceSummary: audit.codexWorkspaceSummary }) })})
 	`;
 	await transaction`
 		insert into platform.outbox_items

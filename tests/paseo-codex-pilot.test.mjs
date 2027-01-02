@@ -120,7 +120,9 @@ async function runSession(t, fault) {
 							executionId: current,
 							nativeSessionRef: ref,
 						});
-						const events = await driver.replayEvents(ref, current);
+						const events = fault
+							? await driver.replayEvents(ref, current)
+							: await driver.replayJournalEvents(ref, current);
 						const fact = events.find((event) => event.cursor === cursor);
 						assert.equal(fact.payload.toolId, "workspace.read_text_file");
 						acknowledgements.push(fact.payload.phase);
@@ -182,7 +184,9 @@ async function runSession(t, fault) {
 		}
 		if (errors.length) throw errors[0];
 		assert.equal(await driver.getStatus(ref, current), "completed");
-		return driver.replayEvents(ref, current);
+		return context?.nativeSkill?.skillEvidenceVersion
+			? driver.replayJournalEvents(ref, current)
+			: driver.replayEvents(ref, current);
 	};
 	const retained = randomUUID();
 	const seed = `${retained} ${"context ".repeat(24)}`;
@@ -318,7 +322,10 @@ async function runSession(t, fault) {
 		assert.equal(original.record.result.status, "completed");
 	}
 	current = "summary";
-	const nativeSkill = authority(current);
+	const nativeSkill = {
+		...authority(current),
+		...(!fault && { skillEvidenceVersion: 1 }),
+	};
 	const skills = await driver.readNativeMetadataV1("skills", nativeSkill);
 	assert.deepEqual(
 		skills.capabilities.map((row) => row.name),
@@ -450,6 +457,35 @@ async function runSession(t, fault) {
 	);
 	assert.equal(receipts.at(-2).turn, sends[3].turnId);
 	assert.ok(sends.every((row) => row.thread === receipts.at(-2).thread));
+	const evidence = skillEvents.filter(
+		(event) => event.type === "skill.evidence",
+	);
+	assert.deepEqual(
+		evidence.map((event) => event.payload.fact),
+		["bytes_verified", "native_accepted"],
+	);
+	assert.notEqual(evidence[0].cursor, evidence[1].cursor);
+	// The private Skill submission and model request have separate operation and attempt IDs.
+	const { operationRef, attemptRef } = evidence[0].payload;
+	assert.notEqual(operationRef, grants[3].operationRef);
+	assert.notEqual(attemptRef, grants[3].attemptRef);
+	for (const { executionId, adapterEventKey, payload } of evidence) {
+		assert.equal(executionId, "summary");
+		assert.equal(adapterEventKey, `skill:${attemptRef}:${payload.fact}`);
+		assert.deepEqual(payload, {
+			fact: payload.fact,
+			provider: "codex",
+			sourceCommit: installation.deployment.imageSourceRevision,
+			version: manifest.version,
+			packageDigest: manifest.packageDigest.sha256,
+			manifestDigest: digest(bytes),
+			capabilityId: selectionInput.capabilityId,
+			directoryRevision: selectionInput.directoryRevision,
+			parametersDigest: selectionInput.parametersDigest,
+			operationRef,
+			attemptRef,
+		});
+	}
 	const skillModel = skillEvents.filter(
 		(event) => event.type === "operation" && event.payload.kind === "model",
 	);
@@ -522,7 +558,13 @@ async function runSession(t, fault) {
 	assert.deepEqual(await driver.replayEvents(ref, "manual"), events);
 	assert.deepEqual(await driver.execute(compact), original.record);
 	assert.deepEqual(await driver.execute(skill), invocation.record);
-	assert.deepEqual(await driver.replayEvents(ref, "summary"), skillEvents);
+	assert.deepEqual(
+		await driver.replayJournalEvents(ref, "summary"),
+		skillEvents,
+	);
+	await assert.rejects(driver.replayEvents(ref, "summary"), {
+		code: "RUNTIME_GRANT_INVALID",
+	});
 	current = "withdrawn";
 	const withdrawn = {
 		...skill,

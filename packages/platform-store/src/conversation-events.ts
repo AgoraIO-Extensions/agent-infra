@@ -31,12 +31,12 @@ import {
 	type TaskUserDirectoryV1,
 } from "@agent-infra/platform-core";
 import { decodeVersionedAgentConfigurationRecord } from "./agent-configuration-record.js";
+import { matchesOriginalSkillEvidence } from "./codex-workspace-summary.js";
 import {
 	lockArchiveEventGovernance,
 	revalidateArchiveEvent,
 } from "./conversation-archive-recovery.js";
 import postgres from "./observed-postgres.js";
-import { readPaseoStdioSessionBindingV1 } from "./preview-candidate-admission.js";
 import { readSessionSandboxBinding } from "./session-sandbox.js";
 import {
 	recordUnsavedWorkspaceDetail,
@@ -121,6 +121,7 @@ interface DispatchLeaseRow {
 }
 
 export interface PostgresConversationEventOptionsV1 {
+	readonly codexWorkspaceSummary?: import("@agent-infra/model-catalog").CodexWorkspaceSummaryReleaseV1;
 	readonly databaseUrl: string;
 	readonly archiveUserDirectory?: TaskUserDirectoryV1;
 }
@@ -1013,8 +1014,10 @@ export class PostgresConversationEventTransactionV1
 {
 	readonly #client: ReturnType<typeof postgres>;
 	readonly #archiveUserDirectory: TaskUserDirectoryV1 | undefined;
+	readonly #codexWorkspaceSummary: PostgresConversationEventOptionsV1["codexWorkspaceSummary"];
 
 	constructor(options: PostgresConversationEventOptionsV1) {
+		this.#codexWorkspaceSummary = options.codexWorkspaceSummary;
 		this.#client = postgres(options.databaseUrl, { max: 10 });
 		this.#archiveUserDirectory = options.archiveUserDirectory;
 	}
@@ -1093,15 +1096,16 @@ export class PostgresConversationEventTransactionV1
 				safeInteger(execution.delivery_fence, 0) !== executionDeliveryFence
 			)
 				return "stale";
-			const candidate = await readPaseoStdioSessionBindingV1(
-				transaction,
-				conversationId,
-				execution.agent_id,
-			);
 			const { fact, ...binding } = event.payload;
 			if (
-				candidate?.provider !== binding.provider ||
-				candidate.sourceCommit !== binding.sourceCommit
+				!(await matchesOriginalSkillEvidence(
+					transaction,
+					conversationId,
+					execution.agent_id,
+					executionId,
+					binding,
+					this.#codexWorkspaceSummary,
+				))
 			)
 				unavailable();
 			const [authorized] = await transaction`

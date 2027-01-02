@@ -8,6 +8,7 @@ import type {
 	RuntimeNativeCapabilityRequestV5,
 } from "@agent-infra/contracts/runtime";
 import {
+	type CodexWorkspaceSummaryReleaseV1,
 	runtimeModelInjectionV4,
 	validateRuntimeModelProjectionV4,
 } from "@agent-infra/model-catalog";
@@ -71,6 +72,7 @@ import {
 	type WecomAuthorityV1,
 } from "@agent-infra/platform-core";
 import { readCurrentTaskApiUseGrantV1 } from "./application-task-authorization.js";
+import { captureCodexWorkspaceSummaryAllocation } from "./codex-workspace-summary.js";
 import { stageArchiveRecovery } from "./conversation-archive-recovery.js";
 import {
 	lockConversation as lockDispatchConversation,
@@ -379,6 +381,7 @@ function validateNativeAdmissionPlan(
 import type { RelayDirectoryReader } from "./personal-relay-selection.js";
 
 export interface PostgresConversationExecutionOptionsV1 {
+	readonly codexWorkspaceSummary?: CodexWorkspaceSummaryReleaseV1;
 	readonly candidateAdmission?: CandidateAdmission;
 	readonly archiveRecoveryWriteEnabled?: boolean;
 	readonly relayDirectory?: RelayDirectoryReader;
@@ -413,6 +416,7 @@ export class PostgresConversationExecutionTransactionV1
 	readonly #evaluationPolicy: EvaluationCurrentPolicyReaderV1 | undefined;
 	readonly #archiveRecoveryWriteEnabled: boolean;
 	readonly #candidateAdmission: CandidateAdmission | undefined;
+	readonly #codexWorkspaceSummary: CodexWorkspaceSummaryReleaseV1 | undefined;
 	readonly #client: ReturnType<typeof postgres> | undefined;
 	#activeSessionRecoveryWrites = 0;
 	readonly #existingTransaction: Transaction | undefined;
@@ -445,6 +449,10 @@ export class PostgresConversationExecutionTransactionV1
 	) {
 		this.#candidateAdmission =
 			"candidateAdmission" in options ? options.candidateAdmission : undefined;
+		this.#codexWorkspaceSummary =
+			"codexWorkspaceSummary" in options
+				? options.codexWorkspaceSummary
+				: undefined;
 		this.#archiveRecoveryWriteEnabled =
 			!("transaction" in options) &&
 			options.archiveRecoveryWriteEnabled !== false;
@@ -1802,6 +1810,15 @@ export class PostgresConversationExecutionTransactionV1
 				await insertSessionSandboxBinding(transaction, plan.sandbox, {
 					cold: admission.profile === null,
 					paseoStdioCandidate: candidate,
+					codexWorkspaceSummary:
+						!candidate && this.#codexWorkspaceSummary
+							? await captureCodexWorkspaceSummaryAllocation(
+									transaction,
+									authority,
+									plan.sandbox,
+									this.#codexWorkspaceSummary,
+								)
+							: undefined,
 					checkpointProfile: admission.checkpointProfile,
 					requestId: request.command.requestId,
 					traceId: request.command.traceId,

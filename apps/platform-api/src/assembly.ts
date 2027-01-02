@@ -217,6 +217,7 @@ export interface PlatformApiAssemblyInput {
 	readonly workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1;
 	readonly sessionSandboxReserves?: import("@agent-infra/platform-core").SessionSandboxReserveConfigurationV1;
 	readonly sdkSessionWriteApprovals?: readonly import("@agent-infra/model-catalog").SdkSessionWriteApprovalV1[];
+	readonly codexWorkspaceSummary?: import("@agent-infra/model-catalog").CodexWorkspaceSummaryReleaseV1;
 	readonly connectionHistoricalRevocation?: import("@agent-infra/platform-core").ConnectionHistoricalRevocationDeploymentV1;
 	readonly connectionInstallation?: {
 		readonly publicOrigin: string;
@@ -818,6 +819,7 @@ export function assemblePlatformApi(
 	const conversationTransaction =
 		new PostgresConversationExecutionTransactionV1({
 			candidateAdmission: input.candidateAdmission,
+			codexWorkspaceSummary: input.codexWorkspaceSummary,
 			archiveRecoveryWriteEnabled:
 				process.env.PLATFORM_ORIGINAL_TURN_ARCHIVE_RECOVERY_WRITE === "true",
 			relayDirectory: externalStore,
@@ -844,6 +846,7 @@ export function assemblePlatformApi(
 		databaseUrl: input.databaseUrl,
 	});
 	const conversationQuery = new PostgresConversationQueryV1({
+		codexWorkspaceSummary: input.codexWorkspaceSummary,
 		evaluationCurrent: evaluationTaskAuthority
 			? evaluationTaskAuthority.conversationCurrent.bind(
 					evaluationTaskAuthority,

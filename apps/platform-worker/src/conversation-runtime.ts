@@ -31,8 +31,14 @@ import {
 	runtimeSkillEvidenceNegotiationPath,
 } from "@agent-infra/contracts/runtime";
 import { parseRuntimeOAuthConfigurationsByAgentAndPrincipalV1 } from "@agent-infra/contracts/runtime/oauth-installation-node";
+import { AgentWorkloadDesiredV1Schema } from "@agent-infra/contracts/workload";
 import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
-import { validateRuntimeModelProjectionV4 } from "@agent-infra/model-catalog";
+import {
+	type CodexWorkspaceSummaryReleaseV1,
+	codexWorkspaceSummaryRefV1,
+	matchesWorkspaceSummaryEvidenceV1,
+	validateRuntimeModelProjectionV4,
+} from "@agent-infra/model-catalog";
 import {
 	type ConversationArchiveTargetProofV1,
 	type ConversationDispatchAuthorizationPortV1,
@@ -45,6 +51,7 @@ import {
 	type CurrentTaskApiUseGrantV1,
 	type CurrentTaskApplicationV1,
 	createTaskRuntimeAuthorizationUseCaseV1,
+	isNativeTerminalControlDrain,
 	type LegacyTaskControlRecoveryV1,
 	matchesVerifiedWorkloadVersionV1,
 	type SessionSandboxRuntimeStateV1,
@@ -175,6 +182,7 @@ export interface CandidateReadinessDecisionV1 {
 }
 
 export interface ConversationRuntimeOptionsV2 {
+	readonly codexWorkspaceSummary?: CodexWorkspaceSummaryReleaseV1;
 	readonly supportsSkillEvidence?: () => Promise<boolean>;
 	readonly holdCandidateDecision?: (input: {
 		readonly agentId: string;
@@ -1408,12 +1416,90 @@ export function createConversationRuntimeV2(
 			assertCurrentAuthorization: assertCurrent,
 		});
 	}
+	function workspaceSummaryApproval(
+		prepared: Awaited<ReturnType<typeof prepare>>,
+	) {
+		const release = options.codexWorkspaceSummary;
+		const { state, context, route } = prepared;
+		const { claim } = context;
+		const resource = state.sandboxResource;
+		const native = claim.nativeCapability;
+		const verified = route.workload?.verified;
+		if (
+			!release ||
+			!resource?.codexWorkspaceSummaryRef ||
+			resource.paseoStdioCandidate ||
+			resource.status !== "ready" ||
+			resource.desiredState !== "running" ||
+			!resource.policy ||
+			resource.policy.namespace !== release.target.namespace ||
+			resource.policy.imageDigest !== release.binding.imageDigest ||
+			// A reclaimed terminal can only drain the original journal, never submit.
+			(prepared.authority.purpose === "control" &&
+				(prepared.authority.reason !== "recovery" ||
+					!isNativeTerminalControlDrain(claim))) ||
+			!("revokedAt" in route) ||
+			route.revokedAt ||
+			!verified ||
+			state.runtimeSubmitProtocol !== "v4" ||
+			claim.executionSource !== "web" ||
+			claim.channelId !== "web" ||
+			claim.operation !== "conversation.native-capability.invoke.v1" ||
+			native?.capabilityKind !== "skill" ||
+			native.attachments !== undefined ||
+			native.capabilitySourceVersion !== release.skill.version
+		)
+			return;
+		const { sandbox, policy } = resource;
+		if (
+			sandbox.agentId !== claim.agentId ||
+			sandbox.sessionId !== claim.conversationId ||
+			sandbox.generation !== claim.sessionGeneration ||
+			sandbox.principal.id !== claim.actorId ||
+			sandbox.channelId !== claim.channelId ||
+			context.principal.kind !== "user" ||
+			context.principal.id !== claim.actorId ||
+			(claim.sandbox && !isDeepStrictEqual(sandbox, claim.sandbox))
+		)
+			return;
+		try {
+			const deployment = AgentWorkloadDesiredV1Schema.parse(
+				verified.deployment,
+			);
+			const projection = validateRuntimeModelProjectionV4(
+				verified.modelProjection,
+				verified.configuration,
+			);
+			if (
+				deployment.agentId !== claim.agentId ||
+				deployment.desiredState !== "running" ||
+				deployment.configRevision !== policy.configurationRevision ||
+				deployment.workloadRevision !== policy.workloadRevision ||
+				deployment.imageDigest !== policy.imageDigest ||
+				projection.agentId !== claim.agentId ||
+				projection.configurationRevision !== policy.configurationRevision ||
+				!isDeepStrictEqual(projection.standardTemplateBinding, release.binding)
+			)
+				return;
+			const reference = codexWorkspaceSummaryRefV1(
+				release,
+				sandbox,
+				claim.authorizationRevision,
+				policy.configurationRevision,
+				policy.workloadRevision,
+			);
+			if (reference === resource.codexWorkspaceSummaryRef) return release;
+		} catch {
+			return;
+		}
+	}
 	async function skillEvidenceVersion(
 		prepared: Awaited<ReturnType<typeof prepare>>,
 		signal: AbortSignal,
 	) {
 		if (
-			!prepared.state.sandboxResource?.paseoStdioCandidate ||
+			(!prepared.state.sandboxResource?.paseoStdioCandidate &&
+				!workspaceSummaryApproval(prepared)) ||
 			prepared.context.claim.nativeCapability?.capabilityKind !== "skill" ||
 			!(await options.supportsSkillEvidence?.())
 		)
@@ -1653,7 +1739,27 @@ export function createConversationRuntimeV2(
 			"events.persist",
 			signal,
 		).readEvents({ ...request, grant }, signal);
-		yield* replay.events;
+		for (const event of replay.events) {
+			if (
+				event.type === "skill.evidence" &&
+				!state.sandboxResource?.paseoStdioCandidate
+			) {
+				const release = workspaceSummaryApproval(prepared);
+				const skill = prepared.context.claim.nativeCapability;
+				if (
+					!factVersion ||
+					!release ||
+					!skill ||
+					!matchesWorkspaceSummaryEvidenceV1(release, event.payload) ||
+					event.payload.capabilityId !== skill.capabilityId ||
+					event.payload.directoryRevision !== skill.directoryRevision ||
+					event.payload.parametersDigest !== skill.parametersDigest
+				)
+					unavailable("RUNTIME_EVENT_INVALID");
+				await assertCurrentPrepared(prepared, "events.persist", signal, true);
+			}
+			yield event;
+		}
 	}
 	function continueSafetyEvidence(
 		prepared: Awaited<ReturnType<typeof prepare>>,

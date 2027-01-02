@@ -16,6 +16,7 @@ import {
 	type AgentDefaultRelayKeyEndpointPolicyV1,
 	previewCandidateDecisionTokenFile,
 	previewCandidateSha256,
+	readCodexWorkspaceSummaryReleaseV1,
 	readSdkSessionWriteApprovalsV1,
 } from "@agent-infra/model-catalog";
 import { requireEvaluationObjectStorageV1 } from "@agent-infra/object-storage";
@@ -1634,6 +1635,17 @@ async function createPreparedOwning(
 		},
 		conversation: {
 			holdCandidateDecision,
+			codexWorkspaceSummary:
+				workload.policy.namespace === "agent-infra"
+					? await readCodexWorkspaceSummaryReleaseV1(
+							new URL("./configuration.mjs", import.meta.url),
+							{
+								role: "worker",
+								namespace: workload.policy.namespace,
+								bindings: workload.templateModelBindings ?? [],
+							},
+						)
+					: undefined,
 			databaseUrl: workload.databaseUrl,
 			...(process.env.AGENT_INFRA_ORDINARY_READBACK_NAMESPACE_UID && {
 				ordinaryNamespaceUid:

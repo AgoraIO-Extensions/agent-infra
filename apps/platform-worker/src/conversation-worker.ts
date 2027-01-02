@@ -372,6 +372,7 @@ export function createPlatformConversationWorkerV2(
 	});
 	const transaction = new PostgresConversationEventTransactionV1({
 		databaseUrl: options.databaseUrl,
+		codexWorkspaceSummary: options.codexWorkspaceSummary,
 		archiveUserDirectory: options.archiveUserDirectory,
 	});
 	// Spec §18.5.1: a deployment-injected, default-off acceptance window. An invalid document

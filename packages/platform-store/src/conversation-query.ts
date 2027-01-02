@@ -34,6 +34,7 @@ import {
 	type TaskPrincipalV1,
 	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
+import { matchesOriginalSkillEvidence } from "./codex-workspace-summary.js";
 import { exactRecord } from "./conversation-execution-common.js";
 import { readRecentPersonalConversations } from "./conversation-recent-query.js";
 import {
@@ -43,7 +44,6 @@ import {
 } from "./execution-failure-facts.js";
 import { platformDatabaseUrlFromEnvironment } from "./migrate.js";
 import postgres from "./observed-postgres.js";
-import { readPaseoStdioSessionBindingV1 } from "./preview-candidate-admission.js";
 import {
 	conversationSandboxReadBindingSql,
 	readSessionSandboxRuntimeState,
@@ -317,6 +317,7 @@ export type ConversationReplayResultV1 =
 	  };
 
 export interface PostgresConversationQueryOptionsV1 {
+	readonly codexWorkspaceSummary?: import("@agent-infra/model-catalog").CodexWorkspaceSummaryReleaseV1;
 	readonly evaluationCurrent?: (
 		scope: ConversationQueryScopeV1,
 		conversationId: string,
@@ -1158,6 +1159,7 @@ async function readSkillEvidence(
 	transaction: postgres.TransactionSql,
 	scope: ConversationQueryScopeV1,
 	execution: ConversationQueryExecutionV1,
+	release: PostgresConversationQueryOptionsV1["codexWorkspaceSummary"],
 ): Promise<SkillEvidenceProjectionV1 | undefined> {
 	const { agentId, conversationId, executionId } = execution;
 	if (!agentId || execution.nativeInvocation?.kind !== "skill") return;
@@ -1192,14 +1194,15 @@ async function readSkillEvidence(
 	)
 		return;
 	// The optional receipt cannot make an independently authorized result unreadable.
-	const original = await readPaseoStdioSessionBindingV1(
-		transaction,
-		conversationId,
-		agentId,
-	).catch(() => undefined);
 	if (
-		original?.provider !== binding.provider ||
-		original.sourceCommit !== binding.sourceCommit
+		!(await matchesOriginalSkillEvidence(
+			transaction,
+			conversationId,
+			agentId,
+			executionId,
+			binding,
+			release,
+		).catch(() => false))
 	)
 		return;
 	const accepted =
@@ -1660,6 +1663,7 @@ export async function readPlatformQueueResourceSnapshot(
 
 export class PostgresConversationQueryV1 {
 	readonly #evaluationCurrent: PostgresConversationQueryOptionsV1["evaluationCurrent"];
+	readonly #codexWorkspaceSummary: PostgresConversationQueryOptionsV1["codexWorkspaceSummary"];
 	readonly #client: ReturnType<typeof postgres>;
 	readonly #replayWindow: number;
 	readonly #replayWindowMs: number;
@@ -1667,6 +1671,7 @@ export class PostgresConversationQueryV1 {
 	readonly #eventWindowMaxEvents: number;
 
 	constructor(options: PostgresConversationQueryOptionsV1) {
+		this.#codexWorkspaceSummary = options.codexWorkspaceSummary;
 		this.#evaluationCurrent = options.evaluationCurrent;
 		try {
 			if (
@@ -2878,6 +2883,7 @@ export class PostgresConversationQueryV1 {
 					transaction,
 					readScope,
 					executionItem,
+					this.#codexWorkspaceSummary,
 				);
 				return {
 					execution: executionItem,

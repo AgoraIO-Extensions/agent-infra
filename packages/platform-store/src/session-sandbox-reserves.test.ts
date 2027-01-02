@@ -10,6 +10,7 @@ import {
 } from "@agent-infra/contracts/pilot";
 import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
 import {
+	type CodexWorkspaceSummaryReleaseV1,
 	createFakeModelCatalogAdapterV1,
 	projectRuntimeModelConfigurationV4,
 	type SdkSessionWriteApprovalV1,
@@ -19,6 +20,7 @@ import {
 	createAgentManagementV1,
 	createConversationExecutionUseCaseV1,
 	createConversationTaskAdmissionUseCaseV1,
+	createNativeCapabilityAdmissionUseCaseV1,
 	createSessionWorkspaceReclamationV1,
 	createWorkloadReconciliationV1,
 	decodeAgentConfigurationRecordV3,
@@ -31,6 +33,7 @@ import {
 	sessionSandboxReserveResourceKindsV1,
 	type TaskUserDirectoryV1,
 } from "@agent-infra/platform-core";
+import { FakeNativeCapabilityMetadataRevalidationV1 } from "@agent-infra/platform-core/testing";
 import postgres from "postgres";
 import {
 	afterAll,
@@ -44,6 +47,7 @@ import {
 } from "vitest";
 import { createPlatformApp } from "../../../apps/platform-api/src/app.js";
 import { loadPlatformApiAssembly } from "../../../apps/platform-api/src/index.js";
+import { createConversationRuntimeV2 } from "../../../apps/platform-worker/src/conversation-runtime.js";
 import {
 	fakeKubernetesApi,
 	workloadTestPolicy,
@@ -52,6 +56,10 @@ import { createSessionSandboxReserveAdapterV1 } from "../../../apps/platform-wor
 import { createPlatformSessionReserveWorkerV1 } from "../../../apps/platform-worker/src/session-reserve-worker.js";
 import { createSessionWorkspaceArchiver } from "../../../apps/platform-worker/src/session-workspace-archive.js";
 import { sessionWorkspacePvcPort } from "../../../apps/platform-worker/src/session-workspace-retention.js";
+import {
+	keySentinel,
+	signing,
+} from "../../../apps/platform-worker/src/test-support/runtime-v4.js";
 import {
 	sessionSandboxDeploymentTokenFixture,
 	sessionSandboxRuntimeAuthFixture,
@@ -66,7 +74,9 @@ import { catalogFixture } from "../../model-catalog/src/catalog.fixture.js";
 import { PostgresAgentConfigurationQueryV1 } from "./agent-configuration.query.js";
 import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
 import { PostgresConversationDispatchStoreV1 } from "./conversation-dispatch.js";
+import { PostgresConversationEventTransactionV1 } from "./conversation-events.js";
 import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
+import { PostgresConversationQueryV1 } from "./conversation-query.js";
 import { migratePlatformDatabase } from "./migrate.js";
 import {
 	type PostgresTestDatabase,
@@ -95,6 +105,7 @@ import {
 } from "./session-sandbox-reserves.js";
 import { persistSessionSandboxUpgradeIntents } from "./session-sandbox-upgrade.js";
 import { PostgresSessionWorkspaceReclamationStoreV1 } from "./session-workspace-reclamation.js";
+import { PostgresTaskAuthorizationStoreV1 } from "./task-authorization.js";
 import { openPostgresWorkloadReconciliationStoreV1 } from "./workload-reconciliation.js";
 import { PostgresWorkspaceCheckpointStoreV1 } from "./workspace-checkpoint-store.js";
 
@@ -486,6 +497,767 @@ async function seedReserveAgent(
 	return projection;
 }
 beforeEach(() => seedReserveAgent());
+
+// Synthetic release, using the public workspace-summary inventory and manifest.
+const approved: CodexWorkspaceSummaryReleaseV1 = {
+	schemaVersion: 1,
+	target: {
+		sourceCommit: "a".repeat(40),
+		clusterUid: "cluster",
+		namespace: "agent-infra",
+		namespaceUid: "ns-uid",
+		installationId: "synthetic",
+	},
+	publication: { tag: "v1.2.3", run: 24, attempt: 1 },
+	configurationRevision: "cfg1",
+	validationSha256: "e".repeat(64),
+	binding: {
+		driver: "codex",
+		templateId: "codex",
+		transport: "paseo-sdk-pod",
+		protocol: "openai-responses-v1",
+		imageRepository: "registry.example.test/pilot/agent-runtime-codex",
+		imageDigest: `sha256:${"a".repeat(64)}`,
+	},
+	skill: {
+		name: "workspace-summary",
+		purpose: "workspace.read_text_file",
+		version: "0.1.0-candidate.1",
+		packageDigest:
+			"1ab20d81137fec09e015d9eadf953b37f4514c3b2cc02ead0dd879e7c2a86889",
+		manifestDigest:
+			"9bbef33672b700f43a6e700263a51fef1a0d534d44bf9d4940af84006f37c2d0",
+	},
+};
+
+async function formalCodexSession(release: typeof approved | undefined) {
+	const { binding, skill } = approved;
+	const policy = {
+		...workloadTestPolicy,
+		namespace: "agent-infra",
+		imageRepository: binding.imageRepository,
+	};
+	const hash = workloadResourceConfigurationHashV1(policy);
+	await seedReserveAgent("codex", true, false, binding.imageRepository, hash);
+	await sql`update platform.workload_reconciliations set registered_pod_uid='managed-host-pod' where agent_id='agent'`;
+	const databaseUrl = database.databaseUrl;
+	const api = new PostgresConversationExecutionTransactionV1({
+		databaseUrl,
+		userDirectory: directory,
+		confirmSavedPersonalRelayKey: async () => true,
+		codexWorkspaceSummary: release,
+	});
+	const dispatch = new PostgresConversationDispatchStoreV1({
+		databaseUrl,
+		userDirectory: directory,
+		sandboxPolicy: createSessionSandboxWorkerPolicyV1({
+			policy,
+			templateModelBindings: [binding],
+			executionCapacityProfiles: [
+				{
+					schemaVersion: 1,
+					imageDigest,
+					resourceProfileRef: "standard",
+					resourceConfigurationHash: hash,
+					maximumConcurrentExecutions: 8,
+					conformanceEvidenceHash: "c".repeat(64),
+				},
+			],
+		}),
+	});
+	stores.push(api, dispatch);
+	const created = await create(api);
+	if (created.outcome !== "accepted")
+		throw new Error("missing new conversation");
+	const { conversationId } = created.result;
+	const allocation = await dispatch.claimSandboxReconciliation({
+		schemaVersion: 1,
+		itemId: `conversation:sandbox:${conversationId}:1`,
+		workerId: "worker",
+		leaseDurationMs: 30000,
+	});
+	if (!allocation) throw new Error("missing original allocation");
+	const resources = (
+		[
+			"Pod",
+			"Service",
+			"ServiceAccount",
+			"PersistentVolumeClaim",
+			"NetworkPolicy",
+			"Secret",
+		] as const
+	).map((kind) => ({
+		kind,
+		namespace: policy.namespace,
+		name: allocation.sandbox.resourceName,
+		uid: `uid-${kind}`,
+		resourceVersion: "1",
+	}));
+	expect(
+		await dispatch.recordSandboxObservation({
+			claim: allocation,
+			observation: { status: "ready", resources },
+		}),
+	).toBe("committed");
+	const hostSessionRef = "host-original";
+	await sql`update platform.conversations set host_session_ref=${hostSessionRef} where id=${conversationId}`;
+	await sql`insert into platform.relay_key_subjects(purpose,subject_id,last_version,current_version) values('personal','user-a',1,1)`;
+	await sql`insert into platform.relay_key_versions(purpose,subject_id,key_version,key_id,ciphertext)
+		values ('personal','user-a',1,'synthetic-key',${sql.json({ purpose: "personal", subjectId: "user-a", keyId: "synthetic-key", keyVersion: 1 })})`;
+	const capabilityId = "a".repeat(64);
+	const directoryRevision = "b".repeat(64);
+	const invocation = createNativeCapabilityAdmissionUseCaseV1({
+		transaction: api,
+		authorization: {
+			authorize: async () => ({ outcome: "allowed", authority: authority() }),
+		},
+		metadata: new FakeNativeCapabilityMetadataRevalidationV1({
+			hostScopeRef: hostSessionRef,
+			projection: {
+				selector: "skills",
+				revision: directoryRevision,
+				capabilities: [
+					{
+						id: capabilityId,
+						kind: "skill",
+						name: skill.name,
+						description: "Read selected file",
+						source: { name: "fixed-deployment", version: skill.version },
+						availability: "discovered",
+					},
+				],
+			},
+		}),
+	});
+	const request = {
+		schemaVersion: 1 as const,
+		conversationId,
+		capabilityId,
+		directoryRevision,
+		parameters: "chosen.txt",
+		idempotencyKey: "select",
+		requestId: "select",
+		traceId: "select",
+	};
+	const admitted = await invocation.admit(request);
+	expect(admitted).toMatchObject({ outcome: "accepted" });
+	if (admitted.outcome !== "accepted") throw new Error("missing admission");
+	const executionId = admitted.result.executionId;
+	const itemId = `conversation:native-capability:${executionId}`;
+	const claimed = await dispatch.claim({
+		schemaVersion: 1,
+		itemId,
+		workerId: "worker",
+		leaseDurationMs: 30000,
+	});
+	expect(claimed).toMatchObject({ outcome: "claimed" });
+	if (claimed.outcome !== "claimed") throw new Error("missing lease");
+	const { claim } = claimed;
+	const read = () => dispatch.readRuntimeState({ claim });
+	return {
+		api,
+		dispatch,
+		claim,
+		read,
+		hostSessionRef,
+		invocation,
+		request,
+		databaseUrl,
+	};
+}
+
+async function formalSkillEvidence(
+	allocated: typeof approved | null = approved,
+	mounted: typeof approved | null = approved,
+) {
+	const session = await formalCodexSession(allocated ?? undefined);
+	const { dispatch, claim, databaseUrl, hostSessionRef, read } = session;
+	expect(
+		await dispatch.prepareRuntimeDispatch({ claim, leaseDurationMs: 30000 }),
+	).toBe(true);
+	expect(await read()).toMatchObject({
+		executionStatus: "unknown",
+		runtimeSubmitProtocol: "v4",
+		runtimeCursor: null,
+	});
+	const options = { databaseUrl, codexWorkspaceSummary: mounted ?? undefined };
+	const events = new PostgresConversationEventTransactionV1(options);
+	const query = new PostgresConversationQueryV1(options);
+	stores.push(events, query);
+	const {
+		agentId,
+		actorId,
+		channelId,
+		conversationId,
+		executionId,
+		sessionGeneration,
+		authorizationRevision,
+		executionDeliveryFence,
+		leaseOwner,
+		itemId,
+		deliveryFence,
+		nativeCapability,
+	} = claim;
+	if (!nativeCapability) throw new Error("missing selection");
+	const { capabilityId, directoryRevision, parametersDigest } =
+		nativeCapability;
+	const { version, manifestDigest, packageDigest } = approved.skill;
+	const event = (fact: "bytes_verified" | "native_accepted") => ({
+		conversationId,
+		hostSessionRef,
+		agentId,
+		actorId,
+		authorizationRevision,
+		sessionGeneration,
+		executionDeliveryFence,
+		dispatchLease: {
+			schemaVersion: 1 as const,
+			itemId,
+			leaseOwner,
+			deliveryFence,
+		},
+		previousCursor: fact === "bytes_verified" ? null : "bytes_verified",
+		event: {
+			schemaVersion: 3 as const,
+			type: "skill.evidence" as const,
+			executionId,
+			adapterEventKey: `skill:attempt:${fact}`,
+			cursor: fact,
+			occurredAt: "2026-12-01T12:00:00Z",
+			payload: {
+				provider: "codex" as const,
+				sourceCommit: approved.target.sourceCommit,
+				version,
+				manifestDigest,
+				packageDigest,
+				capabilityId,
+				directoryRevision,
+				parametersDigest,
+				operationRef: "operation",
+				attemptRef: "attempt",
+				fact,
+			},
+		},
+	});
+	const detail = () =>
+		query.getExecution({ actorId, channelId }, conversationId, executionId);
+	return {
+		...session,
+		events,
+		query,
+		detail,
+		bytes: event("bytes_verified"),
+		native: event("native_accepted"),
+	};
+}
+
+async function formalWorker(
+	session: Awaited<ReturnType<typeof formalSkillEvidence>>,
+	release: typeof approved | undefined,
+	receiptOverride: Partial<typeof session.bytes.event.payload> = {},
+	whileReading?: () => Promise<void>,
+) {
+	const {
+		databaseUrl,
+		claim,
+		hostSessionRef,
+		api,
+		dispatch,
+		events,
+		bytes,
+		native,
+	} = session;
+	const taskAuthorizationStore = new PostgresTaskAuthorizationStoreV1({
+		databaseUrl,
+	});
+	stores.push(taskAuthorizationStore);
+	const sent: { path: string; version?: number; cursor?: string }[] = [];
+	let privatePageDelivered = false;
+	const runtime = createConversationRuntimeV2({
+		workerId: claim.leaseOwner,
+		signing,
+		directory,
+		dispatchStore: dispatch,
+		taskAuthorizationStore,
+		codexWorkspaceSummary: release,
+		supportsSkillEvidence: () => events.supportsSkillEvidence(),
+		channelAuthorizationCurrent: async (record) =>
+			record.boundary.channelId === "web",
+		resolveRuntimeHost: async () => ({
+			baseUrl: "http://runtime.test",
+			workerId: signing.workerId,
+			serviceToken: "synthetic-transport",
+		}),
+		executionKeys: {
+			readAcceptedExecution: (request) => api.readAcceptedExecution(request),
+			readCiphertext: async () => ({ opaque: "isolated" }),
+		},
+		relayKeyDecryptor: {
+			decrypt: async () => ({
+				outcome: "decrypted",
+				plaintext: new TextEncoder().encode(keySentinel),
+			}),
+		},
+		fetch: async (url, init) => {
+			const path = new URL(String(url)).pathname.split(/\/v[34]\//u)[1];
+			if (!path) throw new Error("unexpected route");
+			const body = init?.body ? JSON.parse(String(init.body)) : {};
+			const request = body.businessRequest ?? body;
+			sent.push({
+				path,
+				version: request.skillEvidenceVersion,
+				cursor: request.confirmedCursor ?? request.afterCursor,
+			});
+			if (path === "events/skill-evidence")
+				return Response.json({ skillEvidenceVersion: 1 });
+			if (path === "status")
+				return Response.json({
+					schemaVersion: 3,
+					executionId: claim.executionId,
+					hostSessionRef,
+					outcome: "found",
+					status: "completed",
+				});
+			if (path === "native-capability")
+				return Response.json({
+					schemaVersion: 4,
+					hostSessionRef,
+					operationId: claim.executionId,
+					result: { outcome: "accepted", status: "running" },
+				});
+			if (path === "events/read") {
+				// FileRuntimeStore latches v1 before returning a page containing private facts.
+				if (privatePageDelivered && request.skillEvidenceVersion !== 1)
+					return Response.json(
+						{
+							schemaVersion: 1,
+							code: "RUNTIME_GRANT_INVALID",
+							traceId: claim.traceId,
+							message:
+								"Runtime authorization is unavailable or does not authorize this operation",
+							retryable: false,
+						},
+						{ status: 403 },
+					);
+				if (request.skillEvidenceVersion === undefined)
+					return Response.json({
+						schemaVersion: 4,
+						hostSessionRef,
+						executionId: claim.executionId,
+						events: [
+							{
+								schemaVersion: 1,
+								type: "text",
+								executionId: claim.executionId,
+								adapterEventKey: "reply",
+								cursor: "public-reply",
+								occurredAt: "2026-12-01T12:00:00Z",
+								payload: { delta: "original reply" },
+							},
+						],
+					});
+				privatePageDelivered = true;
+				await whileReading?.();
+				const page =
+					request.afterCursor === null
+						? [bytes.event, native.event]
+						: [native.event];
+				return Response.json({
+					schemaVersion: 4,
+					hostSessionRef,
+					executionId: claim.executionId,
+					events: page.map((event) => ({
+						...event,
+						payload: { ...event.payload, ...receiptOverride },
+					})),
+				});
+			}
+			if (path === "events/ack")
+				return Response.json({
+					schemaVersion: 4,
+					executionId: claim.executionId,
+					confirmedCursor: request.confirmedCursor,
+				});
+			throw new Error("unexpected request");
+		},
+	});
+	stores.push(runtime);
+	const grant = await runtime.authorization.authorize({ ...claim, claim });
+	if (grant.outcome !== "allowed" || !claim.nativeCapability)
+		throw new Error("missing Worker authority");
+	const {
+		requestId,
+		traceId,
+		agentId,
+		actorId,
+		channelId,
+		conversationId,
+		executionId,
+		sessionGeneration,
+		turnId,
+		deliveryFence,
+		executionDeliveryFence,
+	} = claim;
+	const base = {
+		schemaVersion: 1 as const,
+		requestId,
+		traceId,
+		agentId,
+		actorId,
+		channelId,
+		conversationId,
+		executionId,
+		sessionGeneration,
+		turnId,
+		deliveryFence,
+		hostSessionRef,
+		runtimeGrant: grant.authority.runtimeGrant,
+	};
+	const capability = claim.nativeCapability;
+	const submit = () =>
+		runtime.runtimeHost.dispatch({
+			...base,
+			operation: "native-capability.invoke",
+			nativeCapability: capability,
+			executionDeliveryFence,
+		});
+	const receive = async () => {
+		for await (const event of runtime.runtimeHost.events(
+			base,
+			AbortSignal.timeout(2500),
+		))
+			return event;
+		throw new Error("missing private event");
+	};
+	const acknowledge = (confirmedCursor: string) =>
+		runtime.runtimeHost.acknowledge?.({ ...base, confirmedCursor });
+	const recover = () =>
+		runtime.runtimeHost.recoverOriginalStatus?.({ ...base, schemaVersion: 2 });
+	return { sent, submit, receive, acknowledge, recover };
+}
+
+it("drains the original private cursor of a terminal formal Codex allocation without another invocation", async () => {
+	const session = await formalSkillEvidence();
+	const { dispatch, claim, hostSessionRef, events, bytes, native } = session;
+	expect(
+		await dispatch.recordRuntimeResponse({
+			claim,
+			hostSessionRef,
+			originalOperationAccepted: true,
+			transition: { executionStatus: "completed", conversationStatus: "ready" },
+		}),
+	).toBe(true);
+	expect(await events.persistSkillEvidence(bytes)).toBe("persisted");
+	await sql`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second' where id=${claim.itemId}`;
+	const resumed = await dispatch.claim({
+		schemaVersion: 1,
+		itemId: claim.itemId,
+		workerId: "replacement",
+		leaseDurationMs: 30000,
+	});
+	if (resumed.outcome !== "claimed") throw new Error("lost original drain");
+	expect(resumed.claim.runtimeCursor).toBe(bytes.event.cursor);
+	const worker = await formalWorker(
+		{ ...session, claim: resumed.claim },
+		approved,
+	);
+	await expect(worker.recover()).resolves.toMatchObject({
+		outcome: "found",
+		status: "completed",
+	});
+	await worker.acknowledge(bytes.event.cursor);
+	expect(worker.sent.at(-1)).toMatchObject({
+		path: "events/ack",
+		version: 1,
+		cursor: bytes.event.cursor,
+	});
+	expect(await worker.receive()).toEqual(native.event);
+	expect(await events.persistSkillEvidence(native)).toBe("stale");
+	expect(
+		await events.persistSkillEvidence({
+			...native,
+			dispatchLease: {
+				...native.dispatchLease,
+				leaseOwner: resumed.claim.leaseOwner,
+				deliveryFence: resumed.claim.deliveryFence,
+			},
+		}),
+	).toBe("persisted");
+	await worker.acknowledge(native.event.cursor);
+	expect(worker.sent.at(-1)).toMatchObject({
+		path: "events/ack",
+		version: 1,
+		cursor: native.event.cursor,
+	});
+	expect((await session.detail())?.execution.status).toBe("completed");
+	expect(worker.sent.some(({ path }) => path === "native-capability")).toBe(
+		false,
+	);
+});
+
+it("negotiates only the formal Codex allocation supported by the original Worker deployment", async () => {
+	const session = await formalSkillEvidence();
+	const worker = await formalWorker(session, approved);
+	await expect(worker.submit()).resolves.toMatchObject({
+		result: { outcome: "accepted" },
+	});
+	expect(worker.sent).toMatchObject([
+		{ path: "events/skill-evidence" },
+		{ path: "native-capability", version: 1 },
+	]);
+	const { bytes, native, events, detail, read } = session;
+	expect(await worker.receive()).toEqual(bytes.event);
+	await worker.acknowledge(bytes.event.cursor);
+	expect(worker.sent.some((entry) => entry.path === "events/ack")).toBe(false);
+	expect(await events.persistSkillEvidence(bytes)).toBe("persisted");
+	await worker.acknowledge(bytes.event.cursor);
+	expect(worker.sent.at(-1)).toMatchObject({
+		path: "events/ack",
+		version: 1,
+		cursor: bytes.event.cursor,
+	});
+	const resumed = await formalWorker(session, approved);
+	expect(await resumed.receive()).toEqual(native.event);
+	expect(resumed.sent.at(-1)).toMatchObject({
+		path: "events/read",
+		version: 1,
+		cursor: bytes.event.cursor,
+	});
+	expect(await events.persistSkillEvidence(native)).toBe("persisted");
+	await resumed.acknowledge(native.event.cursor);
+	expect(resumed.sent.at(-1)).toMatchObject({
+		path: "events/ack",
+		version: 1,
+		cursor: native.event.cursor,
+	});
+	expect(
+		[...worker.sent, ...resumed.sent].filter(
+			(entry) => entry.path === "native-capability",
+		),
+	).toHaveLength(1);
+	expect((await read())?.executionStatus).toBe("unknown");
+	expect((await detail())?.skillEvidence).toEqual({
+		byteVerification: { status: "verified" },
+		nativeAcceptance: { status: "verified" },
+	});
+});
+
+it("rechecks the formal Codex allocation when authority is revoked during the Host read", async () => {
+	const session = await formalSkillEvidence();
+	const worker = await formalWorker(session, approved, {}, async () => {
+		await sql`update platform.task_authorization_records set revoked_at=now() where execution_id=${session.claim.executionId}`;
+	});
+	await expect(worker.receive()).rejects.toMatchObject({
+		code: "RUNTIME_GRANT_INVALID",
+	});
+	expect(worker.sent.map(({ path, version }) => [path, version])).toEqual([
+		["events/skill-evidence", undefined],
+		["events/read", 1],
+		["events/read", undefined],
+	]);
+	expect((await session.read())?.runtimeCursor).toBeNull();
+	expect(await session.detail()).not.toHaveProperty("skillEvidence");
+});
+
+it("rejects a same-version pair with matching wrong manifests at both formal Codex allocation consumers", async () => {
+	const session = await formalSkillEvidence();
+	const mismatch = { manifestDigest: "c".repeat(64) };
+	const worker = await formalWorker(session, approved, mismatch);
+	await expect(worker.receive()).rejects.toMatchObject({
+		code: "RUNTIME_EVENT_INVALID",
+	});
+	for (const input of [session.bytes, session.native]) {
+		await expect(
+			session.events.persistSkillEvidence({
+				...input,
+				event: {
+					...input.event,
+					payload: { ...input.event.payload, ...mismatch },
+				},
+			}),
+		).rejects.toMatchObject({ code: "unavailable" });
+	}
+	expect((await session.read())?.runtimeCursor).toBeNull();
+	expect(worker.sent.some(({ path }) => path === "events/ack")).toBe(false);
+	expect(await session.detail()).not.toHaveProperty("skillEvidence");
+	await sql`update platform.conversation_executions set skill_evidence=${sql.json(
+		{
+			bytes: {
+				...session.bytes.event,
+				payload: { ...session.bytes.event.payload, ...mismatch },
+			},
+			native: {
+				...session.native.event,
+				payload: { ...session.native.event.payload, ...mismatch },
+			},
+		},
+	)} where execution_id=${session.claim.executionId}`;
+	expect(await session.detail()).not.toHaveProperty("skillEvidence");
+});
+
+it.each([
+	"old session",
+	"wrong generation",
+	"changed preparation",
+	"other installation",
+	"new publication attempt",
+	"missing source",
+	"other source",
+] as const)(
+	"keeps the formal Codex allocation private stream closed for %s without losing the public result",
+	async (reason) => {
+		const mounted =
+			reason === "missing source" ? null : structuredClone(approved);
+		if (mounted) {
+			if (reason === "other installation")
+				mounted.target.installationId = "other";
+			if (reason === "new publication attempt") mounted.publication.attempt++;
+			if (reason === "other source")
+				mounted.target.sourceCommit = "f".repeat(40);
+		}
+		const session = await formalSkillEvidence(
+			reason === "old session" ? null : approved,
+			mounted,
+		);
+		const { databaseUrl, claim, events, bytes, detail, read } = session;
+		if (reason === "old session") {
+			const later = new PostgresConversationExecutionTransactionV1({
+				databaseUrl,
+				userDirectory: directory,
+				codexWorkspaceSummary: approved,
+			});
+			stores.push(later);
+			expect((await create(later)).outcome).toBe("replayed");
+		}
+		if (reason === "wrong generation")
+			await sql`update platform.conversation_audit_events
+		set details=jsonb_set(details,'{sessionGeneration}','2') where conversation_id=${claim.conversationId} and action='conversation.sandbox.allocated'`;
+		if (reason === "changed preparation")
+			await sql`update platform.outbox_items
+				set payload=jsonb_set(payload,'{modelProjection,standardTemplateBinding,transport}','"paseo-sdk"')
+				where scope_id=${claim.conversationId} and operation='conversation.sandbox.reconcile.v1'`;
+		const worker = await formalWorker(session, mounted ?? undefined);
+		expect(await worker.receive()).toMatchObject({
+			type: "text",
+			payload: { delta: "original reply" },
+		});
+		expect(worker.sent).toEqual([
+			{ path: "events/read", version: undefined, cursor: null },
+		]);
+		await expect(events.persistSkillEvidence(bytes)).rejects.toMatchObject({
+			code: "unavailable",
+		});
+		expect((await read())?.runtimeCursor).toBeNull();
+		expect(await detail()).not.toHaveProperty("skillEvidence");
+	},
+);
+
+it("withdraws formal Codex allocation evidence for another user, stale lease, changed grant or replaced deployment", async () => {
+	const { events, read, bytes, native, detail, query, claim, databaseUrl } =
+		await formalSkillEvidence();
+	for (const change of [
+		{ actorId: "user-b" },
+		{ agentId: "other" },
+		{ sessionGeneration: 2 },
+		{ dispatchLease: { ...bytes.dispatchLease, leaseOwner: "stale" } },
+	]) {
+		expect(await events.persistSkillEvidence({ ...bytes, ...change })).toBe(
+			"stale",
+		);
+	}
+	expect((await read())?.runtimeCursor).toBeNull();
+	expect(await events.persistSkillEvidence(bytes)).toBe("persisted");
+	expect(await events.persistSkillEvidence(native)).toBe("persisted");
+	expect((await detail())?.skillEvidence?.nativeAcceptance.status).toBe(
+		"verified",
+	);
+	const scope = { actorId: claim.actorId, channelId: claim.channelId };
+	expect(
+		await query.getExecution(
+			{ ...scope, actorId: "user-b" },
+			claim.conversationId,
+			claim.executionId,
+		),
+	).toBeUndefined();
+	const other = new PostgresConversationQueryV1({
+		databaseUrl,
+		codexWorkspaceSummary: {
+			...approved,
+			publication: { ...approved.publication, attempt: 2 },
+		},
+	});
+	stores.push(other);
+	expect(
+		await other.getExecution(scope, claim.conversationId, claim.executionId),
+	).not.toHaveProperty("skillEvidence");
+	await sql`update platform.task_authorization_records set revoked_at=now() where execution_id=${claim.executionId}`;
+	expect(await detail()).not.toHaveProperty("skillEvidence");
+	expect(
+		(await read())?.sandboxResource?.codexWorkspaceSummaryRef,
+	).toBeUndefined();
+	await expect(events.persistSkillEvidence(native)).rejects.toMatchObject({
+		code: "unavailable",
+	});
+});
+
+it("persists the formal Codex allocation byte receipt once and distinguishes acceptance on refresh", async () => {
+	const { events, read, bytes, native, detail } = await formalSkillEvidence();
+	await expect(events.persistSkillEvidence(native)).rejects.toMatchObject({
+		code: "unavailable",
+	});
+	expect((await read())?.runtimeCursor).toBeNull();
+	expect(await events.persistSkillEvidence(bytes)).toBe("persisted");
+	expect(await read()).toMatchObject({
+		runtimeCursor: bytes.event.cursor,
+		executionStatus: "unknown",
+	});
+	expect(await events.persistSkillEvidence(bytes)).toBe("persisted");
+	expect(await detail()).toMatchObject({
+		execution: {
+			status: "unknown",
+			nativeInvocation: { kind: "skill", name: "workspace-summary" },
+		},
+		skillEvidence: {
+			byteVerification: { status: "verified" },
+			nativeAcceptance: { status: "unverified" },
+		},
+		events: [],
+	});
+	expect(await events.persistSkillEvidence(native)).toBe("persisted");
+	const original = await detail();
+	expect(original).toMatchObject({
+		execution: { status: "unknown" },
+		skillEvidence: {
+			byteVerification: { status: "verified" },
+			nativeAcceptance: { status: "verified" },
+		},
+		events: [],
+	});
+	expect(await events.persistSkillEvidence(native)).toBe("persisted");
+	expect(await detail()).toEqual(original);
+	expect((await read())?.runtimeCursor).toBe(native.event.cursor);
+});
+
+it("keeps the formal Codex allocation reference on the original Web Session and admission replay", async () => {
+	const { api, claim, read, invocation, request } =
+		await formalCodexSession(approved);
+	const state = await read();
+	expect(state?.sandboxResource?.status).toBe("ready");
+	expect(state?.sandboxResource?.codexWorkspaceSummaryRef).toMatch(
+		/^[a-f0-9]{64}$/,
+	);
+	expect(await create(api)).toMatchObject({
+		outcome: "replayed",
+		result: { conversationId: claim.conversationId },
+	});
+	expect(await invocation.admit(request)).toMatchObject({
+		outcome: "replayed",
+		result: { executionId: claim.executionId },
+	});
+	expect((await read())?.sandboxResource?.codexWorkspaceSummaryRef).toEqual(
+		state?.sandboxResource?.codexWorkspaceSummaryRef,
+	);
+});
 
 describe("real PostgreSQL reserve/Conversation transactions", () => {
 	it.each(["compatibility", "enabled"] as const)(

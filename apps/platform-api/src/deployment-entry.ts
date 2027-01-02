@@ -16,6 +16,7 @@ import {
 	previewCandidateDecisionTokenFile,
 	previewCandidateSha256,
 	readClaudePaseoCandidateBindingV1,
+	readCodexWorkspaceSummaryReleaseV1,
 	readInstalledPaseoStdioCandidateV1,
 	readSdkSessionWriteApprovalsV1,
 } from "@agent-infra/model-catalog";
@@ -303,6 +304,12 @@ const previewCandidateConfigurationUrl = process.env
 	: undefined;
 const expectedCandidateTarget = process.env.PLATFORM_API_CLAUDE_PASEO_TARGET;
 const namedCandidate = paseoStdio?.binding ?? claudePaseoCandidate;
+const codexWorkspaceSummary = namedCandidate
+	? undefined
+	: await readCodexWorkspaceSummaryReleaseV1(new URL(configurationModule), {
+			role: "api",
+			templates: apiInput.templates ?? [],
+		});
 if (
 	paseoStdio &&
 	expectedCandidateTarget &&
@@ -791,6 +798,7 @@ export function createPlatformApiAssemblyInput() {
 	const productionInput: ProductionPlatformApiInputV1 = {
 		...configuredApiInput,
 		candidateAdmission,
+		codexWorkspaceSummary,
 		candidateAgentId:
 			paseoStdio?.binding.target.agentId ??
 			expectedCandidateTarget ??

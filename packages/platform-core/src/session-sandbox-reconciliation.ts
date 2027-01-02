@@ -324,6 +324,8 @@ export function canAdvanceSessionSandboxDeletionProgressV1(
 
 /** Persisted resource facts, not a grant to call or recreate the Runtime. */
 export interface SessionSandboxRuntimeStateV1 {
+	/** Original allocation only. The Worker independently matches its protected deployment. */
+	readonly codexWorkspaceSummaryRef?: string;
 	readonly paseoStdioCandidate?: import("@agent-infra/contracts/runtime").PaseoStdioCandidateIdentityV1;
 	readonly executorInstance?: ExecutorInstanceStateV2;
 	/** Source facts only; require original control-purpose authority and live resource verification. */

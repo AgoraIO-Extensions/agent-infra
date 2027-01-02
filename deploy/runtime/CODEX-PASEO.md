@@ -99,10 +99,13 @@
   读取后再次核验，等终态确认，再把结果作为不受信任的数据交给同一次模型请求。
   保留 `tool_choice=none`，不让模型另选路径或启动 Shell。该调用由 Driver 执行，不依赖上游注册动态工具。
   工具事实只存标识、阶段和时间。刷新时回读原工具事实与原回复，不重新打开文件。失权或确认丢失时禁止继续送模。
-- [Worker](../../apps/platform-worker/src/conversation-runtime.ts) 和 [Store](../../packages/platform-store/src/conversation-events.ts)
-  的私有 Skill 证据协商仍要求具名预览绑定。正式目标不能据此确认平台侧字节核验或原生接受。
-  模板绑定摘要只覆盖模板、驱动、镜像仓库与摘要、协议和传输。正式回读还缺原会话可核对的发布源提交、包摘要和清单摘要。
-  [执行详情](../../packages/platform-store/src/conversation-query.ts) 复核原分配、授权、执行、目录、版本和参数摘要。
-  旧执行的记录不确认本次字节校验。原生回执还须与校验记录的操作和尝试一致，分别使用独立事件键与游标。
-  缺少这些证据时，仍可按原权限查看已记录的回复和工具状态。
-  真实镜像、模型、Web 详情与回退效果由正式发布后的独立现场验收核对。
+- [单账号发布](../ack/pilot-deploy.ts) 从获准发布的源提交读取固定包和构建清单，核对文件及库存摘要。
+  通过模板采用检查后，API 和 Worker 的只读挂载应含同一份 `codex-workspace-summary.json`。
+  [两端各自核对](../../packages/model-catalog/src/codex-workspace-summary.ts)原部署依据。相同的包可用于不同发布批次。
+  只有新建的获准 Web 会话能在[原分配事务](../../packages/platform-store/src/codex-workspace-summary.ts)
+  中把发布记录与主体、Agent、会话、沙箱和代次绑定。旧会话不补写。具名预览仍沿用原判据。
+- [Worker](../../apps/platform-worker/src/conversation-runtime.ts) 在协商与收件时复核原引用和实际运行绑定。
+  [Store](../../packages/platform-store/src/conversation-events.ts) 独立核对原发布、分配、授权、执行、目录、版本和参数摘要，
+  提交游标后才允许确认。[执行详情](../../packages/platform-store/src/conversation-query.ts) 分别核对安装字节与原生受理。
+  两项回执须关联同一操作和尝试，使用不同事件键与游标。缺依据时保留未核实，按原权限读取原回复和工具状态。
+  真实发布批次、挂载、模型、Web 效果与回退仍需独立现场验收。
