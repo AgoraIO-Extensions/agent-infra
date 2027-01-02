@@ -11,7 +11,7 @@ Agent Runtime 或 Connection 的运行职责。
   必须确认内容完整的 primary Issue；不得事后补建 Issue 或用占位 PR 追认实现。
 - 人确认范围与授权，使用本地 Agent 实现、验证和评审。PR 不要求人工事前评审或 Approve，
   合并仍须满足 required checks、conversation resolution 和分支保护。
-- 维护者可按 [§7.2.1](#721-ci-豁免) 使用 `ci:skip` 明确豁免单个 PR 的 CI；AI 不能自行豁免。
+- 单个 PR 的 CI 豁免按 [§7.2.1](#721-ci-豁免) 执行。
 - GitHub Issues、PR、原生 Actions 结果和分支保护是交付事实来源。
 - 仓库执行工程检查。任务分派、容量、等待、接续和通知由 Orca 处理。GitHub 不派发无人值守开发任务。
 - 本地验证、受控 fixture 与真实外部验收分别记录；未执行、失败或跳过不能描述为完成。
@@ -155,8 +155,10 @@ Issue Gate 的认领检查读取主 Issue 评论的全部分页；交接评论�
 
 #### 7.2.1 CI 豁免
 
-具有 PR 标签管理权限的维护者可添加 `ci:skip`，豁免该 PR 的 `CI` workflow 中的仓库检查与
-Workload kind。标签使用 GitHub 原生权限管理；AI 不得自行添加豁免标签。被豁免的检查 job 以原生
+具有 GitHub 标签管理权限的维护者或 Agent 可在已有任务授权范围内直接为指定的单个 PR 添加 `ci:skip`。
+已有该标签时无需重复添加。不得默认豁免、因检查失败自动加标或批量加标。
+
+`ci:skip` 仅豁免该 PR 的 `CI` workflow 中的仓库检查与 Workload kind。被豁免的检查 job 以原生
 `skipped` 结束；`CI` 汇总 job 仅报告已豁免并满足 required check，不作为测试通过的证据。
 
 新提交触发 CI 时回读当前标签。添加或移除 `ci:skip` 由独立的 `CI waiver` workflow 处理：它以

@@ -13,4 +13,4 @@ Skill 提及 canonical role 时，使用对应 GitHub label。
 下列标签独立于分诊状态。
 
 - `acceptance:pending` 用于带未验现场 AC 关闭的 Issue。添加、移除与到期处理见[工作流 §10.2](../architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
-- `ci:skip` 由有标签管理权限的维护者明确豁免单个 PR 的 CI，AI 不自行添加。范围见[工作流 §7.2.1](../architecture/SPEC-ai-native-development-workflow.md#721-ci-豁免)。
+- `ci:skip` 用于豁免单个 PR 的 CI。使用权限和豁免范围见[工作流 §7.2.1](../architecture/SPEC-ai-native-development-workflow.md#721-ci-豁免)。
