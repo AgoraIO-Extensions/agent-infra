@@ -105,7 +105,7 @@ node scripts/dev-preflight.mjs plan   # 不再带 node 字段
 [命令检查](../../scripts/checks/guard.mjs)防止常见误操作。受保护分支、CI、环境和访问控制继续生效。
 
 - 通过预检创建工作区，禁止强推。提交遵守 Conventional Commits。创建 PR 时用 `--body-file`，
-  核对最新 main、冲突、落后提交数、Issue Gate、认领和 AC。仅维护者能加 `ci:skip`。
+  核对最新 main、冲突、落后提交数、Issue Gate、认领和 AC。`ci:skip` 的使用见[工作流 §7.2.1](../architecture/SPEC-ai-native-development-workflow.md#721-ci-豁免)。
 - 合入与撤销权限见[工作流 §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)。
   [身份检查](../../scripts/checks/authority.mjs)复核本机原生线程、仓库实例、有效认领期和 PR 来源，拒绝 Worker。
   普通主会话在原 Git 工作区执行。研发 Bot 可由原 Home 或完整群席进入本仓库执行合入，

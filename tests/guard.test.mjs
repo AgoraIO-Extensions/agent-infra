@@ -200,17 +200,51 @@ test("direct API merges and native auto-merge mutations are refused", async () =
 	);
 });
 
-test("CI waivers still belong to maintainers", async () => {
-	assert.match(
-		await evaluate(bash("gh pr edit 12 --add-label ci:skip")),
-		/维护者/,
-	);
-	assert.match(
-		await evaluate(
-			bash("gh api repos/o/r/issues/12/labels -f labels[]=ci:skip"),
-		),
-		/维护者/,
-	);
+test("a PR label edit can request a CI waiver", async () => {
+	for (const command of [
+		"gh pr edit 12 --add-label ci:skip",
+		"gh pr -R org/repo edit 12 --add-label=agent:codex,ci:skip",
+		"gh pr edit 12 --add-label agent:codex",
+		"gh pr edit 12 --remove-label ci:skip",
+		"gh pr view 12 --json labels",
+	])
+		assert.equal(await evaluate(bash(command, "implementer")), null, command);
+});
+
+test("the REST labels endpoint accepts an additive CI waiver request", async () => {
+	for (const command of [
+		"gh api repos/o/r/issues/12/labels -f 'labels[]=ci:skip'",
+		"gh api -X POST /repos/o/r/issues/12/labels -F 'labels[]=ci:skip'",
+	])
+		assert.equal(await evaluate(bash(command)), null, command);
+});
+
+test("CI waiver requests stay limited to adding a label to a single PR", async () => {
+	for (const command of [
+		"gh issue create -l ci:skip",
+		"gh issue edit 12 --add-label ci:skip",
+		"gh issue edit 12 13 --add-label ci:skip",
+		"gh api -X PUT repos/o/r/issues/12/labels -f 'labels[]=ci:skip'",
+		"gh api -X POST repos/o/r/issues/12/labels --method PUT -f 'labels[]=ci:skip'",
+		"gh api -X DELETE repos/o/r/issues/12/labels/ci:skip",
+		"gh api -X POST repos/o/r/labels -f name=ci:skip",
+	])
+		assert.match(await evaluate(bash(command)), /ci:skip/, command);
+});
+
+test("a CI waiver leaves other commands in the chain subject to their own checks", async () => {
+	const edit = "gh pr edit 12 --add-label ci:skip";
+	const add = "gh api repos/o/r/issues/12/labels -f 'labels[]=ci:skip'";
+	for (const [command, reason] of [
+		[`${edit} && gh pr merge 12 --squash --match-head-commit ${sha}`, /主会话/],
+		[`${edit} && gh pr merge 12 --disable-auto`, /主会话/],
+		[
+			`${edit} && gh workflow run deploy-production.yml -f command=deploy`,
+			/releaser/,
+		],
+		[`${add} && git push --force`, /force push/],
+	])
+		assert.match(await evaluate(bash(command)), reason, command);
 });
 
 test("deploy writes belong to the releaser", async () => {
@@ -351,14 +385,6 @@ test("only verified roles may write or accept and no role can dispatch a raw P3 
 	assert.equal(await evaluate(bash(api), verify), null);
 	assert.equal(await evaluate(bash(accept), verify), null);
 	assert.match(
-		await evaluate(bash("gh pr -R org/repo edit 12 --add-label ci:skip")),
-		/维护者/,
-	);
-	assert.match(
-		await evaluate(bash("gh -R org/repo pr create -l ci:skip")),
-		/维护者/,
-	);
-	assert.match(
 		await evaluate(bash("git -C . push -uf origin topic")),
 		/force push/,
 	);
@@ -376,6 +402,12 @@ test("pull request creation runs the injected local check", async () => {
 	assert.equal(
 		await evaluate(bash("gh pr create --title x"), context),
 		"need body",
+	);
+	const waived = "gh -R org/repo pr create -l agent:codex,ci:skip";
+	assert.equal(await evaluate(bash(waived), context), "need body");
+	assert.equal(
+		await evaluate(bash(`${waived} --body-file pr.md`), context),
+		null,
 	);
 	assert.equal(
 		await evaluate({ tool_name: "apply_patch", tool_input: {} }),

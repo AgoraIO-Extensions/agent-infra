@@ -247,15 +247,12 @@ async function ghRule(argv, context) {
 	const [group, action, ...args] = ghArgsWithoutRepository(argv, repositories);
 	if (group === "pr" && action === "merge")
 		return ownerMerge(args, repositories, context);
-	if (
-		(group === "pr" || group === "issue") &&
-		(action === "edit" || action === "create")
-	) {
+	if (group === "issue" && (action === "edit" || action === "create")) {
 		const labels = optionValues(argv, ["--add-label", "--label", "-l"]).flatMap(
 			(value) => value.split(","),
 		);
 		if (labels.some((label) => label.trim() === "ci:skip"))
-			return "`ci:skip` 只能由维护者添加。";
+			return "`ci:skip` 仅用于单个 PR，请使用 `gh pr`。";
 	}
 	if (group === "pr" && action === "create" && context.checkPullRequestCreate) {
 		return context.checkPullRequestCreate(argv);
@@ -362,16 +359,22 @@ async function apiRule(argv, context) {
 		argv.filter((word) => !flags.includes(word)),
 		2,
 	);
-	const method = (
-		optionValues(argv, ["-X", "--method"])[0] ?? ""
-	).toUpperCase();
+	const methods = optionValues(argv, ["-X", "--method"]).map((value) =>
+		value.toUpperCase(),
+	);
+	const [method = ""] = methods;
 	const writes =
 		(method !== "" && method !== "GET") ||
 		hasFlag(argv, ["-f", "-F", "--field", "--raw-field", "--input"]);
 	if (!writes) return null;
 	const labelText = argv.join(" ");
-	if (/\/labels\b/.test(path) && /ci:skip/.test(labelText))
-		return "`ci:skip` 只能由维护者添加。";
+	if (/\/labels\b/.test(path) && /ci:skip/.test(labelText)) {
+		// PRs share the issue labels endpoint. Fields imply POST by default.
+		const add =
+			methods.every((value) => value === "POST") &&
+			/\/issues\/[1-9]\d*\/labels\/?$/.test(path.split(/[?#]/, 1)[0]);
+		if (!add) return "`ci:skip` 仅允许向单个 PR 追加标签。";
+	}
 	if (
 		/\/pulls\/\d+\/merge(?:[/?#]|$)/.test(path) ||
 		(/^\/?graphql$/.test(path) &&
