@@ -7,7 +7,7 @@
 
 ## 安装身份和来源
 
-沿用 `agent-infra/runners/install.sh preview-deploy` 所用的集群安装者身份、
+沿用[预览部署安装](runners/PREVIEW-DEPLOY-INSTALLATION.md)所用的集群安装者身份、
 受控本机和原 kubeconfig。该入口适用 Kubernetes 1.36 及以上和与服务端版本匹配的 kubectl。
 普通预览部署身份读取平台对象，集群安装者负责写入。入口从当前操作系统用户的既有、仅所有者
 可访问的 ACK 安装目录读取原 kubeconfig。该目录须只有一份配置文件，额外路径或多份配置会使
@@ -20,7 +20,7 @@
 无运行中的部署、替换或销毁。namespace 与两件集群对象分属不同 Kubernetes 请求，每次写入前
 会重新读目标 namespace 和两件对象。
 
-从经独立评审已合入公共 main 的干净 checkout 运行。p3 使用受保护配置包，其他槽位沿原来源合同。
+从按[仓库门禁](../../docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入公共 main 的干净 checkout 运行。p3 使用受保护配置包，其他槽位沿原来源合同。
 本机使用 Node.js 24 和仓库固定的 pnpm 版本，先执行 `pnpm install --frozen-lockfile`。
 入口核对公有 GitHub HTTPS 来源和受保护配置包的摘要，不读取私有 Helm Git、SSH 密钥或已知主机文件。
 只从精确配置包读取所选槽位的 lane、安装标记、两份 Helm values 与证书叠层。
@@ -97,7 +97,7 @@ p4、p5 和生产没有这个选项。预装只允许部署身份具名 GET，pu
 
 ## 首次 Prepare 前的网络探针
 
-仅限原发布组在原许可和截止时间内办理 p3 的 `install`。先核对 `prepare-namespace` 的创建
+本节保留原安装的网络检查。只有[原安装与当前授权](../../docs/agents/development-harness.md#p3-单次发布的双侧核对)均核实后才可办理 p3 的 `install`。先核对 `prepare-namespace` 的创建
 attempt、main 分支、应用 `510c6e9f731700ef4689ea7ead376f42ce6974b6`、安装 ID、集群、
 实际 namespace UID 和两对 ECI 的安装回执。此时空间仍为 `initializing`，没有 Worker。
 由原安装者分别核准探针镜像的可拉取完整引用（含真实 SHA-256）、权限和各节点容量。

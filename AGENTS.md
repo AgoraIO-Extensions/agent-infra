@@ -4,18 +4,22 @@
 
 本仓库聚焦企业级 Agent 平台 M1。实现进度见 [README 的当前状态](README.md#当前状态)。
 
+[1.0 基础模板](docs/prd/PRD-agent-platform-M1.md#4-标准模板)只保障经 Paseo 发布的 Codex。
+这次基础模板的开发与排障限于 Codex 和它直接依赖的共享路径。预览与正式发布分别按[目标与授权](docs/architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)核实。
+旧实现仍强制多模板时，报告实际阻断点，交原开发处理。不得代填结果、挪用授权或跳过共享校验。
+
 ## Source Of Truth
 
 按以下顺序读取与维护文档：
 
 1. [Agent 平台 M1 PRD](docs/prd/PRD-agent-platform-M1.md)：产品范围、行为和验收标准。
 2. [Connection M1 PRD](docs/prd/PRD-connection-M1.md)：Connection 的产品范围、授权和隔离标准。
-3. [M1 工程架构 Spec](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md)：技术栈、部署单元、模块接口和工程约束。
+3. [M1 工程架构 Spec](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md) 的[六类工程边界](#engineering-baseline)。
 4. [AI 主导开发工作流 Spec](docs/architecture/SPEC-ai-native-development-workflow.md)：开发责任、人工检查点、Agent 分工和自动化边界。
 
 PRD 是产品结论的权威来源，开发工作流 Spec 是交付流程的权威来源。工程 Spec 只对[Engineering Baseline](#engineering-baseline) 末段列出的六类边界有约束力，其余小节已冻结，只作参考。主 Issue 的 `AC-N` 规定一张票交付什么，只能在 PRD、这六类边界和 [Security](#security) 之内细化；与它们冲突的 AC 先修改 AC，或先按本节修正文档。代码与冻结的小节不一致时，以代码和 AC 为准，不为此改文档。PRD 与这六类边界相互冲突时，先指出冲突并修正文档。
 
-[Connection M1 HLD](docs/architecture/HLD-connection-M1.md) 与 [Agent Runtime M1 HLD](docs/architecture/HLD-agent-runtime-M1.md) 已冻结，只作参考。Connection 的授权和隔离以 Connection PRD 和工程 Spec 的 Connection 授权边界为准，跨用户、跨 Agent、跨 Connection 的访问按 [Security](#security) 写负向测试。HLD 或 ADR 不能覆盖 PRD 或这六类边界，也不得以评审批准、开发 fixture、环境变量或兼容性开关绕过授权与隔离门禁。
+[Connection M1 HLD](docs/architecture/HLD-connection-M1.md) 与 [Agent Runtime M1 HLD](docs/architecture/HLD-agent-runtime-M1.md) 已冻结，只作参考。Connection 的授权和隔离以 Connection PRD 和工程 Spec 的 Connection 授权边界为准，跨用户、跨 Agent、跨 Connection 的访问按 [Security](#security) 写负向测试。HLD 或 [ADR](docs/adr/README.md) 不能覆盖 PRD 或这六类边界，也不得以评审批准、开发 fixture、环境变量或兼容性开关绕过授权与隔离门禁。
 
 本地 `archive/` 与 `research/` 已被 Git 忽略，只用于保留历史和调研证据，不是当前需求或架构依据。不要把其中的旧结论恢复到正式文档。
 
@@ -23,7 +27,7 @@ PRD 是产品结论的权威来源，开发工作流 Spec 是交付流程的权�
 
 ### Issue tracker
 
-Issues 与 specs 使用 `AgoraIO-Extensions/agent-infra` GitHub Issues；创建的 Issue/PR 必须带一个
+交付范围和 `AC-N` 记录在 `AgoraIO-Extensions/agent-infra` GitHub Issues。Agent 创建的 Issue/PR 必须带一个
 `agent:*` 来源标签并记录 `Agent-Session-ID`；规划优先级使用 `priority:P0`、`priority:P1`、
 `priority:P2`。参见 [Issue Tracker](docs/agents/issue-tracker.md)。
 Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec §5.3](docs/architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)。
@@ -44,7 +48,7 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 
 GitHub Issue、PR、检查和发布回执记录交付结果。Orca 负责派工、排队、接续、提醒和收尾。
 在途 PR、返工、异常恢复和提交按[工作流 §2](docs/architecture/SPEC-ai-native-development-workflow.md#2-基本原则)执行。
-项目经理负责协调开发和 PR。范围或验收条件不清时请产品经理澄清，需要补测或复验时请 QA。
+项目经理负责协调开发和 PR。[发布与验收的适用范围](docs/architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)按目标分别核实。范围或验收条件不清时请产品经理澄清，需要补测或复验时请 QA。
 普通修复沿用既定范围和验证。涉及架构评审的方案仍由架构师在实施前独立核对。
 
 1. 先查项目、地图、Issue、PR 或版本的[有效认领](docs/architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)、
@@ -59,12 +63,12 @@ GitHub Issue、PR、检查和发布回执记录交付结果。Orca 负责派工�
 | --- | --- |
 | `dev-<Issue>` | 项目经理协调开发，由 Codex Worker 实现、验证、开非 Draft PR 和处理返工。 |
 | `release-<tag>` | 上线负责人按已有授权派 Codex 发布 Worker 执行[发布](.agents/skills/release/SKILL.md)和私有 Helm 仓库的 PR。[HCI 供应方部署](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)另有分工。 |
-| `accept-<tag>` | 部署成功后由上线负责人另派[验收 Worker](.agents/skills/acceptance/SKILL.md)，只在指定环境执行 `status`、`verify` 和业务 `accept`，集群只读。 |
+| `accept-<tag>` | 部署成功后由上线负责人另派[验收 Worker](.agents/skills/acceptance/SKILL.md)，在指定环境按现场 AC 取证，集群只读。只用该目标支持且已授权的核验入口。 |
 
 - 架构评审、测试和验收不读实现聊天，不修改实现、推送分支或执行部署写入。现场验收与实现使用不同模型。
   验收默认用 Kiro，实现使用 Kiro 时改用 Codex。
   项目经理和上线负责人按各自 Orca 职责安排机器与并发，保留在途 PR 作者、原派单和已批准的例外。
-- 实现方按 [Coding Standards](CODING_STANDARDS.md) 自查。原获授权主会话核对 PR-Agent、处理讨论、
+- 实现方按 [Coding Standards](CODING_STANDARDS.md) 自查。原获授权的研发主会话核对 PR-Agent、处理讨论、
   按[工作流 §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入。实际缺陷交原开发 Worker 修复，无需另派代码评审。
 - 并行任务各用独立 worktree，从最新 `origin/main` 创建。同票获准并行时，按 Issue 记录给 `dev-<Issue>` 加后缀。
   后合入方用 `git merge origin/main` 解决冲突并复验。共享仓库不用 `git stash`。远程派单只写 Issue、PR、分支和提交，不传本机路径或凭据。
@@ -106,7 +110,8 @@ GitHub Issue、PR、检查和发布回执记录交付结果。Orca 负责派工�
 - `packages/`：被多个真实调用方复用的配置、领域或 Adapter 模块。
 - `tests/`：跨应用 smoke、契约、集成、端到端和负载测试入口。
 - `docs/prd/`：正式产品需求，只写已确认的产品结论。
-- `docs/architecture/`：工程架构和跨模块技术决策。
+- `docs/architecture/`：工程与工作流 Spec、冻结 HLD 和部分早期 ADR。
+- `docs/adr/`：[架构决策索引](docs/adr/README.md)与决策记录。
 - `docs/agents/`：Agent 操作入口，只引用正式工作流，不重复定义流程状态。
 - `README.md`：面向团队的仓库入口和文档导航。
 - `AGENTS.md`：编码 Agent 的全仓工作规则。

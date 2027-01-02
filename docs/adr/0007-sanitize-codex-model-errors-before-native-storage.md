@@ -9,7 +9,8 @@
 处理失败，会增加流解析、取消和生命周期验证成本，因此必须以真实 pinned Codex 和实际镜像
 验证；该传输边界不能替代多用户隔离，也不成为通用模型路由或独立部署服务。
 
-决定依据为 #406 记录的委托方案决策；独立评审、实现和验收仍按该票的当前版本证据完成。
+下文是 #406 固定版本的配置和试验。模型授权后续按 [ADR-0016](0016-bind-relay-key-to-execution.md) 交付，
+候选来源见 [ADR-0030](0030-source-standard-template-models-from-relay.md)。
 
 每个 Owner 模型选项可有独立 endpoint 和 credential，不能把 active 配置压缩为一组共享值。
 固定 Codex 的 Turn 接口没有 provider override，实测对已加载 Thread 调用 resume 也不会切换

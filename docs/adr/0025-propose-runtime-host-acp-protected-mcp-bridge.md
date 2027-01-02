@@ -6,7 +6,7 @@
 版本和 `connection: false` 结论保留为历史记录。适用绑定见
 [Runtime HLD §3.1](../architecture/HLD-agent-runtime-M1.md#31-标准-runtime)。
 
-[四模板 Paseo stdio 候选](../architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)
+[原多模板 Paseo stdio 候选](../architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)
 使用内置 Provider 和会话级固定入口。旧 loopback 的声明、开关与回执只用于原绑定，
 不作为候选的启用条件、兜底或验收证据。两条路径都由 Host 复核原授权并持有标准客户端。
 
@@ -62,7 +62,7 @@ transport，因此继续保持 `connection: false`。
 
 ## 规范映射
 
-本提案同时受以下现行边界约束：
+原方案依据下列边界设计。HLD 保留评审时的验证背景。
 
 - [工程 Spec §13.5.3](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1353-secretref权威与交付边界)
   负责 SecretRef、主体/Agent/ConsumerInstance 选择和不向 native 交付原始凭据；
@@ -76,7 +76,7 @@ transport，因此继续保持 `connection: false`。
   [§13](../architecture/HLD-connection-M1.md#13-pilot-验收与成功声明)
   负责 ConsumerInstance、逐次认证、幂等、撤销和真实调用证据。
 
-本 ADR 只是候选 transport adapter；它不能覆盖这些文档。若 bridge 需要改变
+原桥接提案不覆盖上位契约。当时若 bridge 需要改变
 §13.5.4 的“原生 Connection MCP 配置保持为空”或其他边界，必须先修订工程
 Spec 并通过同一套评审，随后才能实施。
 
@@ -106,7 +106,7 @@ Spec 并通过同一套评审，随后才能实施。
   operation/attempt 的开始、终态或 unknown；Connection 关联引用仍只能来自
   同次认证响应，缺失时保持 unverified。
 
-上面的顺序是实现前必须锁定的 contract；当前固定 OpenCode/Pi 版本没有足够
+上面的顺序是实现前必须锁定的 contract；初次评审的 OpenCode/Pi 版本没有足够
 transport/dispatch 证据，因此本 ADR 不提供实现或 capability enable。
 
 ## 额外实施门禁与归属
@@ -139,12 +139,12 @@ transport/dispatch 证据，因此本 ADR 不提供实现或 capability enable�
   开启该 bridge。初次评审使用 OpenCode `1.18.30`、ACP SDK `1.4.0`
   （见 `packages/agent-runtime/src/opencode-release.json`、
   `packages/agent-runtime/src/protected-mcp-compatibility.test.ts`）；这些测试只
-  锁定版本/provenance，不证明受保护 headers 或 dispatch admission，故当前仍关闭。
+  锁定版本/provenance，不证明受保护 headers 或 dispatch admission，故当时保持关闭。
   未来升级到其他版本必须重新提交 artifact source、lock、transport 和泄漏负测证据。
 - Generic ACP 的 artifact 不满足时保持 `connection: false`，不能用
   `OPENCODE_CONFIG_CONTENT`、普通 env/argv、stdio、代理签名或自定义 tool
   replacement 绕过。
-- Pi 仍保持 `connection: false`，直到固定上游提供受保护的 session MCP
+- 初版 Pi 保持 `connection: false`，直到固定上游提供受保护的 session MCP
   transport 或另一个经过评审的等价 seam；Pi extension 不自动成为凭据 bridge。
 
 ## 实施边界
@@ -169,8 +169,8 @@ tickets；不得把 bridge 当作 Connection 服务端或 Platform API 的第二
 - Linux 最终镜像的 loopback、native child、Host material 和 ptrace/FD 边界
   是否可由真实 artifact 验证，而不是由 controlled fixture 推断。
 
-在上述问题被评审和真实固定 artifact 证据覆盖前，本 ADR 不改变当前
-`connection: false` 行为。
+在上述问题被评审和真实固定 artifact 证据覆盖前，初版保持
+`connection: false`。以下增补取代初版对这两款适配的关闭结论。
 
 ## 2026-11-23 增补：OpenCode 与 Pi 的受保护 loopback transport
 
@@ -205,4 +205,4 @@ tickets；不得把 bridge 当作 Connection 服务端或 Platform API 的第二
   停用的 shell 在 spawn 前拒绝。对应负例见 Runtime HLD §11.2。
 
 **不在本增补内。** Claude 的进程内 SDK MCP server 与“原生配置保持空”的关系见 Spec §13.5.4；
-真实 ACK 与最终镜像的 Linux 负例按 HLD §11.2 验收。
+真实 ACK 与最终镜像的 Linux 负例按部署绑定和 AC 核验，历史矩阵见 HLD §11.2。

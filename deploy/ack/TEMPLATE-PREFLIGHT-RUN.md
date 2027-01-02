@@ -1,7 +1,9 @@
 # 模板预检运行目录与临时材料
 
 普通或留存预检在决定确需实测并完成原输入检查后，调用 `withTemplatePreflightRun`。
-调用方传入已选环境、`current` 或 `retained`，以及原 `AGENT_INFRA_STATE_DIR`。缺省沿用用户状态目录。
+调用方传入环境、`current` 或 `retained` 和 `stateRoot`。
+[命令输入](production-template-preflight-inputs.ts)透传 `AGENT_INFRA_STATE_DIR` 时，新建本机任务按[本机状态规则](../../docs/agents/development-harness.md#本机状态与回执)指定。
+[运行目录函数](template-preflight-run.ts)未收到 `stateRoot` 时默认取 `~/.local/state/agent-infra`。受保护 runner 沿用本次工作目录。
 路径仍为 `template-preflight/<环境>-<UTC 时间戳>`，留存批次追加 `-retained`。
 同环境、同类型、同秒的目录已存在时拒绝复用。
 

@@ -1,11 +1,11 @@
 # accept 运行与回执
 
-`acceptance-run.ts` 接收已选环境的来源、Owner 绑定和验收材料，执行原来的四模板、浏览器、文件及 Skill 顺序。
+`acceptance-run.ts` 接收已选环境的来源、Owner 绑定和验收材料，按选择执行模板、浏览器、文件及 Skill 步骤，缺省模板集合见[命令说明](ACCEPTANCE-COMMAND.md)。
 调用方传入相应模块的步骤和受保护的请求入口，并使用共用取消对象登记在途写入。回收请求由登录身份独立发送，
 取消运行后仍能撤销临时凭据。由[交互式验收命令](ACCEPTANCE-COMMAND.md)装配正式运行和输出回执。现场签收由原验收分工负责。
 
 Owner 角色和部署绑定在业务操作之前核对。回执分别记录 `subjectCount`、`primarySubjectVerified` 和
-`humanOwnerVerified`。未绑定时交还人工绑定入口。仅在明确未配置 Relay 密钥时按原条件安装。
+`humanOwnerVerified`。未绑定时按[显式绑定](ACCEPTANCE-IDENTITY-BINDING.md)处理。仅在明确未配置 Relay 密钥时按原条件安装。
 
 临时凭据申请仅发一次，保留六小时有效期及原四项范围。先登记恢复材料，再申请。确认撤销标识、范围、有效期和
 首次签发材料后才执行验收。取消后先等待已发写入结清及已接纳浏览器步骤收尾，再撤销凭据并按选项停止本轮独有

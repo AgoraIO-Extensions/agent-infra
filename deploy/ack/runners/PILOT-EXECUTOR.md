@@ -1,6 +1,15 @@
 # 试点单次执行与核销
 
-仅用于 [Deploy pilot](../../../.github/workflows/deploy-pilot.yml)。原上线会话仍从受保护 main 只传 tag，
+[1.0 正式试点](https://github.com/AgoraIO-Extensions/agent-infra/issues/6001)在现有生产安装上原地升级。
+[部署实现](../pilot-deploy.ts)先核实已有 `deployed` 修订和迁移备份，使用待验证配置升级，
+完成 Codex 真实预检后再升级以采用目录并执行 `helm test`。首次升级由 `--atomic` 保护，
+成功后若预检、采用或测试抛错，程序尝试回到首次升级前的修订。须核实实际回滚结果，不据失败码断言恢复。
+
+程序选择 `--template codex` 只限定预检对象。[正式采用](https://github.com/AgoraIO-Extensions/agent-infra/issues/5978)
+还要核实新会话经 Paseo 使用内置 Codex，按[模板验收](../../../docs/prd/PRD-agent-platform-M1.md#10-模板验收)
+验证原生命令和带参 Skill。共享镜像完整性检查保留，不追加其他模板的业务预检。p3 授权和专用包不进入正式试点。
+
+仅用于 [Deploy pilot](../../../.github/workflows/deploy-pilot.yml)。[原发布 Worker](../../../AGENTS.md#交付方式)从受保护 main 只传 tag，
 沿用 production 环境、生产 OIDC 和串行队列。没有新定时器、人工审批或外部监听服务。
 部署交接与消费均按原生产环境的 PRODUCTION_DEPLOY_IDENTITY 选择身份。空值沿用直接 OIDC，
 service-account 沿用同一 OIDC 的受限部署映射，其他值拒绝。两种部署身份都不能读取版本包。
@@ -31,7 +40,7 @@ Lease 使用原材料空间的 pilot-deployment-execution，承载当前使用�
 3. 按受保护主线和已发布应用核[发布与 Mirror](PILOT-IMAGE-RELEASE.md)。备料及原件核对前置，
    原发布方 check、隔离端 build、原发布方 publish 和 verify，完成回执交接。
 4. 原安装方在派发前运行 ready，复核同一主线、发布、Mirror、独立批准、专用镜像及同时余量。
-   只有通过后才从受保护 main 以单 tag 派发一次。按真实 run、attempt 和唯一排队 job 走下文完整检查。
+   检查通过后由原发布 Worker 从受保护 main 以单 tag 派发一次。按真实 run、attempt 和唯一排队 job 走下文完整检查。
 5. 次日须先实核前次运行终态、拒权与清理，不能复用旧使用号、作业、单元、授权和回执。
    重新核当日应用、发布、Mirror 与镜像。配置不变时不重复登记和写包，不新增逐次人工审批。
    窗口失效、主线变化、回执缺失或前次未决时停在相应步骤。
@@ -121,7 +130,7 @@ runner 只持有本 Pod 具名读取和标准输入连接所需、绑定实际 U
 
 ## 操作次序与异常
 
-以下顺序由原上线会话和原安装方按已有自动化职责执行。每次调用只接受一个动作，均使用上面的固定环境和命令前缀。
+下列操作由原发布 Worker 和原安装方按各自权限执行。每次调用只接受一个动作，均使用上面的固定环境和命令前缀。
 各动作不要求新增人工审批。render 与 permissions 只在原受控目录排他生成声明文件，不能直接整包 apply。
 
 1. render 生成限定角色、独占身份及定向规模集声明。原权限方先核实应用授权、控制器既有权限、限定的准入、

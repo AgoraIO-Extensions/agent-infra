@@ -5,7 +5,7 @@ CLI 默认绑定 `127.0.0.1:8080`，端口 `0` 用于随机分配本地端口，
 `SIGINT` 和 `SIGTERM` 会关闭监听。
 
 ```sh
-node tests/local-real-e2e/browser-acceptance-test-site.ts <run-uuid> [port]
+node tests/local-real-e2e/browser-acceptance-test-site.ts "$run_uuid" "${port:-8080}"
 ```
 
 受信调用方可以给 `createBrowserAcceptanceTestSite(runId, record, options)` 传入

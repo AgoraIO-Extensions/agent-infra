@@ -3,6 +3,9 @@
 `ssh-dev-host` 配方连接已有的 SSH 开发机，使用 Orca 默认的 linked worktree。
 配方先通过 SSH 校验开发机上的基础 checkout，再把连接和仓库路径交给 Orca。
 
+[远程开发分工](../../AGENTS.md#交付方式)适用于这个配方。远端只在原工作树提交，本机取回后推送并操作 GitHub。
+配方连通不授予 PR 权限，远程派单不传本机路径或凭据。
+
 ## 准备
 
 1. 在开发机上用该主机自己的 GitHub SSH 身份准备
@@ -88,7 +91,7 @@ Node.js 或 pnpm 版本变更会重建开发容器。镜像构建仅使用工具
 | `node scripts/orca-vm/workspace.mjs up` | 初始化或恢复容器，同步源码并锁定安装 Linux 依赖 |
 | `node scripts/orca-vm/workspace.mjs status` | 输出容器状态及 API、Web 对应的宿主回环地址 |
 | `node scripts/orca-vm/workspace.mjs sync` | 把编辑和删除同步进容器，适用于开发服务监听源码的场景 |
-| `node scripts/orca-vm/workspace.mjs exec -- <命令>` | 在开发容器内运行命令 |
+| `node scripts/orca-vm/workspace.mjs exec -- node --version` | 在开发容器内运行 `--` 后的命令，此例查询 Node 版本 |
 | `node scripts/orca-vm/workspace.mjs down` | 停止本工作区容器，保留数据库和 Linux 依赖 |
 | `node scripts/orca-vm/workspace.mjs clean --volumes` | 删除本工作区容器、网络和数据库卷，销毁其中的数据 |
 
@@ -130,7 +133,7 @@ ws exec -- node scripts/orca-vm/verify.mjs
 桌面端可以用现有 SSH 连接转发到工作区的动态端口。为两组服务选择不同的本地端口。
 
 ```bash
-ssh -N -L 127.0.0.1:13001:127.0.0.1:<Web动态端口> <现有SSH目标>
+ssh -N -L "127.0.0.1:13001:127.0.0.1:$web_port" "$ssh_target"
 ```
 
 在两个终端中复用下面的 `sql` 函数。在第一个工作区写入数据，第二个工作区的查询结果

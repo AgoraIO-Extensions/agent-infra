@@ -1,32 +1,30 @@
 # Signed own-entry artifact promotion
 
-现有 `publish-signed-own-entry.yml` 默认继续构建单镜像。显式设置
-`promote_existing=true` 时，仅复制已验证的 c549 fixture，不构建其他镜像。
-workflow 必须从 `main` 运行；工作流源码与被复制镜像的源码分别记录。
+[Publish signed own entry](../../../.github/workflows/publish-signed-own-entry.yml)从 `main` 手动派发。
+[默认模式](../../../tests/fixtures/custom-agent-web/README.md)构建一个镜像。`promote_existing=true` 则只复制已发布的自有入口镜像。
+两种操作共享按源码提交排队的并发组，均由原获准发布者先查重。结果未知时只查原操作。
 
-唯一 publisher 在新有限发布 scope 内执行以下调用，未知结果不得重发：
+## 推广已有制品
+
+将 `source_sha` 设为已合入 `main` 的镜像源码完整提交。`origin_run_id` 是本仓库**原单镜像构建**的成功运行号，
+不能填本次推广号或全量发布号。工作流从原运行回读 attempt，获取 `signed-own-entry-amd64-<sourceSHA>-<originAttempt>`。
+原构建、镜像源码与本次推广的工作流提交分别核对。
 
 ```sh
 gh workflow run publish-signed-own-entry.yml --ref main \
-  -f source_sha=4a3c2840e0d918dfc6fef77ce1cb1b7fffc46c60 \
-  -f promote_existing=true
+  -f source_sha="${source_sha:?}" -f promote_existing=true -f origin_run_id="${origin_run_id:?}"
 ```
 
-promotion helper 固定检查官方 origin run `43741080676` attempt 1 成功、
-workflow 源 `334a244152ddef9baba24bcd7eb4fbfc7735317b`、原 artifact 的 bytes hash，
-以及 `custom-agent-web-signed@sha256:45cf40eb5595b0fd48af1f73ae1324aa06793f72e07858413fea7f7362686051`。
-它校验 linux/amd64、source label、显式 self-managed runtime manifest 和启动入口。
-来源、digest 和目标仓库不是调用方可选参数；其他 artifact 需要新的受评审绑定。
+[复制程序](../promote-signed-own-entry.ts)核对原工作流、运行与 attempt、发布回执的原始字节和源码绑定，
+再按回执核对 `custom-agent-web-signed` 的 digest、`linux/amd64`、源码标签、`self-managed` manifest 与入口。
+目标固定为 `agent-runtime-codex` 仓库的 `ownentry-<源码前12位>-<原运行号>-<原attempt>`。
+确认该标签不存在后才可写，认证或网络失败不能视为不存在。
+原 c549 样例的运行 `43741080676/1` 和 `45cf…` digest 仅标识历史制品，不能用于新源码。
 
-目标仅为现有 `agent-runtime-codex` 仓库下
-`ownentry-45cf40eb5595-<runId>-1` 新 tag，不覆盖标准模板 release tag、latest 或已有 tag。
-使用正常 Docker Registry reader/copy，复制前必须明确确认目标不存在；授权或网络错误不能代替 NotFound。
-同源发布与 promotion 共用并发组，生产环境继续保持唯一 publisher。
-
-复制前独占写入 `COPY_STARTED` intent，后续失败保留它；不支持 workflow rerun 自动重放。
+复制前独占写入 `COPY_STARTED` intent，后续失败保留它；本次推广只允许首次 attempt。
 只有 tag 与 immutable target 的 manifest、config 和全部 layer descriptors 均与来源一致，才写出
 `VERIFIED` receipt。回执在 Actions artifact
-`signed-own-entry-promotion-<runId>-<attempt>` 中保留，包含两侧仓库/digest、config/layer hashes、
+`signed-own-entry-promotion-<推广运行号>-<推广attempt>` 中保留，包含两侧仓库/digest、config/layer hashes、
 原发布证据与本次 workflow/run 身份。不上传凭据、环境值或镜像 layer 内容。
 
 promotion 证明内容相同，不证明部署、Owner 授权或 cache 可用性，也不按仓库名推断 Runtime 角色。

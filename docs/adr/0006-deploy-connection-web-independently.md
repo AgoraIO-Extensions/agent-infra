@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受，用于 Connection M1。
+已接受，用于 Connection M1。现行调用入口为 [Direct MCP/API](../prd/PRD-connection-M1.md#4-direct-mcpapi-入口)，下文保留独立 Web 的原部署取舍。
 
 ## 背景
 
@@ -14,7 +14,7 @@ Connection 还需要自己的员工登录和管理员待处理流程。两者的
 
 1. `connection-web` 是独立构建、镜像和部署的 React SPA；Platform `web` 不承载 Connection 管理页面。
 2. Connection Web 只调用版本化 Connection Browser API。Principal、Grant、Connection、Credential 和管理员权限全部由 `connection-api` 服务端解析。
-3. Connection Web 与 Connection API 使用同一批准 public origin；SPA、Browser API、OAuth、Catalog 和 delegated 路由由部署显式分流，不使用跨域 Cookie或公共 tunnel补偿错误路由。
+3. Connection Web 与 Connection API 使用同一批准 public origin；SPA、Browser API、OAuth、Catalog 和当时的 delegated 路由由部署显式分流，不使用跨域 Cookie或公共 tunnel补偿错误路由。
 4. Agent Platform 只展示受控跳转入口或调用 Connection 契约，不复制 Connection 页面和可写状态。
 5. Connection 登录、账号、Grant、调用记录和管理员处理页面默认使用简体中文。
 

@@ -2,15 +2,15 @@
 
 ## 状态
 
-平台消费方设计候选，primary 为
+平台消费方设计已随 [#1537](https://github.com/AgoraIO-Extensions/agent-infra/pull/1537) 合入，归属
 [#1536](https://github.com/AgoraIO-Extensions/agent-infra/issues/1536)。
-设计评审合入后才实现，生产供应及真实验证继续沿
+原生产供应及验证范围见
 [#851](https://github.com/AgoraIO-Extensions/agent-infra/issues/851)。
 本决策不批准 Consumer 登记或真实 Token 启用，不修改 Connection 原生实现、部署和 tickets。
 
 ## 问题
 
-当前 Host 已有私有 export 接收器，Driver 已能直接消费标准 MCP，但生产供应尚未落地。
+制定本方案时 Host 已有私有 export 接收器，Driver 已能直接消费标准 MCP，但生产供应尚未落地。
 公开标准 OAuth 可以证明授权码领取来源；Browser Token CRUD 和本机 CLI 登录既不提供
 Runtime 安装供应，也不替代原主体/Agent 映射。直接复制 PAT、让 Worker 领取 Token 或
 将 Token 放入原生配置会绕开已合入秘密边界。
@@ -35,11 +35,11 @@ Runtime 安装供应，也不替代原主体/Agent 映射。直接复制 PAT、�
 动态注册增加每个 Agent 独立 client 的生命周期与清理责任；注册只建立 OAuth client 入口，
 不创建 Grant 或替代用户确认。Runtime 必须校验 DCR 响应的 `client_id`、redirect URI、
 grant/response 类型、scope、token endpoint authentication method 与批准 metadata 完全一致，
-拒绝未知字段或服务端 secret。卸载、重装、Agent 删除、注册失败重试必须执行幂等注销
+拒绝未知字段或服务端 secret。卸载、重装、注册失败重试必须执行幂等注销
 （若端点支持）、Token 撤销和本地凭据擦除；清理未完成时安装保持不可用并进入可观测的
 待清理状态，不以新 client 绕过旧状态。授权码转交通道需要共同评审 Platform 与 Runtime 接缝，并排除访问日志、持久队列和
 自动重试；它让 access/refresh Token 的领取完全留在原 Runtime 秘密边界，避免建立另一个
-Token 服务或将 PKCE verifier 放进控制面。该通道尚未实现，部署回跳地址也须明确批准。
+Token 服务或将 PKCE verifier 放进控制面。[回调转交](../../apps/platform-api/src/connection-installation-callback-forwarder.ts)只用于批准的回跳地址。
 
 DCR 的 loopback redirect URI 只能由受保护 Runtime 为单一安装生成，并与原 principal、Agent、
 client_id、state/PKCE、配置修订和期限绑定；没有受控 loopback receiver 的远程部署不选择
@@ -58,7 +58,8 @@ PKCE/state 不解决跨系统主体映射；没有部署匹配的原主体/实�
 
 初版保持已有重新装配与不可变修订，避免把登录引入热更新、后台同步或新的恢复真值。
 代价是新安装不能即时改变已有 Thread，轮换不确定也不能自动重试；原 unknown 事实和
-会话占用仍按既有停止/恢复规则处理。当地文件删除不代表远端撤销。
+会话占用仍按既有停止/恢复规则处理。本地文件删除不代表远端撤销。
+后续[会话开始声明](0048-declare-dynamic-connection-tools-at-thread-start.md)与[会话级授权](0054-session-scoped-connection-authorization-after-execution.md)允许已声明工具的原会话在授权后重试，不热改工具集合。
 
 ## 验证
 

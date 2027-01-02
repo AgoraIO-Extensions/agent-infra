@@ -10,7 +10,7 @@
 
 `Authorization: Bearer <token>` 是唯一自有身份凭证。匿名请求、无效凭证和只有浏览器身份 Header 的请求返回空 body 的 `401`；凭证属于无 `web:read` 权限的主体时返回空 body 的 `403`。合法主体的页面只显示转义后的主体标识、`self-managed` 责任和当前就绪状态，绝不回显凭证。
 
-样例明确不实现平台身份入口：`x-agent-infra-platform-context` 等平台上下文 Header 不会被自有入口信任，`/platform-auth` 也不存在。#1268 的 Auth Gateway、签名上下文、Key 轮换和真实 LDAP/浏览器验收由其独立实现与验收负责；本 fixture 不构成这些能力的替代证据。
+样例明确不实现平台身份入口：`x-agent-infra-platform-context` 等平台上下文 Header 不会被自有入口信任，`/platform-auth` 也不存在。Auth Gateway、签名上下文、Key 轮换和[真实员工登录](../../../deploy/local/oidc-identity.md)由平台身份入口单独验证。
 
 构建时只使用本文件所在目录作为 Docker context：
 
@@ -89,7 +89,7 @@ gh workflow run publish-signed-own-entry.yml --ref main -f source_sha="$MERGED_S
 `platform-auth-server.mjs` 是独立的应用端 verifier fixture。它消费
 `x-agent-infra-platform-context` 的 `platform-entry-jws` token，校验 issuer、audience、Agent、
 key version、期限和主体授权 revision；授权文件每次请求回读，因此撤权和显式 key rotation
-可以在 Node 测试中复验。它只证明应用端合同语义，不提供 Gateway、LDAP、Kubernetes route/TLS
+可以在 Node 测试中复验。它只证明应用端合同语义，不提供 Gateway、员工登录、Kubernetes route/TLS
 或浏览器实现。
 
 `Dockerfile.platform-auth` 是同一 verifier 的 platform-managed identity sample image。它仍使用
@@ -109,7 +109,7 @@ docker build --build-arg SAMPLE_VERSION=sample-platform-auth \
   --tag custom-agent-platform-auth:local tests/fixtures/custom-agent-web
 ```
 
-这仍是 verifier fixture 和 image contract；固定 Digest、Gateway、LDAP、Kubernetes/TLS、真实
+这仍是 verifier fixture 和 image contract；固定 Digest、Gateway、员工登录、Kubernetes/TLS、真实
 浏览器和 key rotation 的生产验收需要独立证据。
 
 ## 工作区快照业务样例
@@ -127,11 +127,8 @@ docker build --build-arg SAMPLE_VERSION=sample-platform-auth \
 `total=55`，切换到 v2 返回 `repoVersion=2`、`total=60`，回滚后再次得到 55。结果摘要可以回显版本和
 数值，不能回显源码、路径或环境文件正文。
 
-独立受控发布使用已存在的 `publish-signed-own-entry.yml --ref main`，只提供实际合入的
-`source_sha`；保留 main/source 校验、单镜像选择和 linux/amd64，不能为本样例盲开 full release。
-旧 full-release 的 `own_entry_fixture=true` 仍兼容。当前推广入口只绑定已验证的旧 45cf 内容；
-协议能力变化后的新 artifact 需要真实发布回执与新的受评审固定绑定，不能冒用旧推广回执或覆盖
-标准模板 tag。唯一 publisher 执行前按正常流程去重、绑定新有限 scope，镜像仍以 immutable digest
-准入。发布会上传 `signed-own-entry-amd64-<sourceSha>-<attempt>` receipt。该 receipt 只可用于同一
-source SHA 的私有 ACK capsule；本 fixture 不提供 Platform Task API、Connection supply、
+上文单镜像构建上传 `signed-own-entry-amd64-<sourceSha>-<attempt>`。新版本须使用对应源码的新发布回执。
+[推广已有制品](../../../deploy/release/docs/signed-own-entry-promotion.md)另需原构建运行号。
+旧全量发布的 `own_entry_fixture=true` 只说明兼容的构建方式，不能作为推广来源。
+本样例交付沿用与镜像同一 source SHA 的私有 ACK capsule；本 fixture 不提供 Platform Task API、Connection supply、
 Ingress 或 DNS 证据，相关门禁继续由 [#3874](https://github.com/AgoraIO-Extensions/agent-infra/issues/3874) 的独立验收处理。

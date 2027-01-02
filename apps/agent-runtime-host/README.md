@@ -1,5 +1,8 @@
 # Runtime Host Connection 安装接收
 
+先区分[实际运行通道](../../packages/agent-runtime/README.md)与[按需关联、使用者授权](../../docs/prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth)。
+下文的 Skill Hub 投射、[受保护候选的固定 Skill](../../deploy/runtime/skills/README.md#paseo-固定-connection-结果包)和 Connection 安装各自核验。
+
 ## Skill Hub Applied 装配
 
 Runtime Host 只消费 Worker 生成的 `AGENT_INFRA_RUNTIME_SKILL_HUB_BINDING`。该环境值是受
@@ -10,7 +13,7 @@ Web、Owner、URL、调用方路径或单独的 projections。环境值缺失或
 digest、grant、身份或重复项不一致时，Skill directory 保持不可用并 fail closed。
 
 Worker 必须在写入并确认 Applied receipt 后再把该 envelope 放入 Workload Desired；部署配置
-不得自行拼接或覆盖 binding。受控 projection fixture 不代表真实四模板部署验收。
+不得自行拼接或覆盖 binding。受控 projection fixture 不能证明真实会话已加载或执行 Skill。
 
 Host 启动时可消费部署批准的私有文件 export，随后使用已有标准 MCP reader。
 完整信任、秘密保护、发布与失败规则以

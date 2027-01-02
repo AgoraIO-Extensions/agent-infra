@@ -2,7 +2,7 @@
 
 ## 状态
 
-待评审。设计依据 [会话工作区试点](https://github.com/AgoraIO-Extensions/agent-infra/issues/4981)。
+检查点设计已随 [#4995](https://github.com/AgoraIO-Extensions/agent-infra/pull/4995) 合入。先在 [Pi 试点](https://github.com/AgoraIO-Extensions/agent-infra/issues/4993)验证，不能推定已替换其他模板或存量 PVC。设计依据 [会话工作区试点](https://github.com/AgoraIO-Extensions/agent-infra/issues/4981)。
 
 ## 背景
 

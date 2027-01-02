@@ -124,8 +124,10 @@ Codex 使用 `openai-responses-v1`；Claude、OpenCode（`acp`）与 Pi 使用
 `anthropic-messages-v1`。Worker 核对 Driver 与无凭证 V4 模型配置的协议，再将配置和派生的
 传输 Token 写入该 Session 自己的 Secret；未知 Driver、协议错配或模板信任撤销时拒绝创建。
 
-每个模板仍须通过自身的真实模型验证及目标环境上的隔离检查。真实用户对话和执行边界
-按模板和实际部署模式分别验收。
+[绑定](../../packages/model-catalog/src/projection.ts)同时约束镜像、协议和 `transport`。
+Codex 的 `driver` 和 `openai-responses-v1` 在不同通道中相同。核对 `paseo-sdk-pod` 绑定及
+[Host 实际打开的会话](../../packages/agent-runtime/README.md)，再按[1.0 范围](../../docs/prd/PRD-agent-platform-M1.md#10-模板验收)验证。
+兼容其他 Driver 不要求为本次发布运行它们。
 
 ## Skill 物化的 Agent Version
 
@@ -379,10 +381,11 @@ Workload、Conversation 和可选 WeCom 实例共同使用这一数据库绑定�
 
 ## unknown 恢复预算
 
-接受结果不确定（`unknown`）的执行从进入 `unknown` 起按墙钟预算恢复，默认 5 分钟；用尽时以
-`RUNTIME_RECOVERY_TIMEOUT` 收敛为失败。部署可用 `PLATFORM_WORKER_RUNTIME_RECOVERY_BUDGET_MS`
-（1 到 86400000 的整数毫秒）调整，取值无效时 Worker 拒绝启动。规则见
-[Runtime HLD §7.3](../../docs/architecture/HLD-agent-runtime-M1.md#73-重启恢复)。
+[普通执行恢复](../../packages/platform-core/src/conversation-dispatch.ts)从进入 `unknown` 起按墙钟计时，默认 5 分钟。
+部署可用 [`PLATFORM_WORKER_RUNTIME_RECOVERY_BUDGET_MS`](../../apps/platform-worker/src/runtime-recovery-budget.ts)
+调整为 1 至 86400000 的整数毫秒。取值无效时拒绝启动。元数据恢复仍按认领次数处理。
+`RUNTIME_RECOVERY_TIMEOUT` 表示平台恢复超时，不证明原生操作未发生。仍须保留原始事实，按[恢复边界](../../docs/architecture/HLD-agent-runtime-M1.md#73-重启恢复)
+核对停止、排空和原占用，不能重放结果未知的操作或绕过未解除的屏障。
 
 ## Runtime 文件交换注入
 
@@ -467,7 +470,7 @@ export const workloadInput = {
   Worker 将此选择随配置指纹冻结并交付给 RuntimeHost。切换和回退期间同时保留两份不同摘要的模板绑定，
   直到原会话和待核实操作排空；同一模板与镜像摘要只允许一个绑定。旧版本省略 transport。
 - `templateModelBindings` 使用当前获准标准模板 digest、必需 `driver` 与协议，绑定规则见
-  [Runtime HLD §3.1](../../docs/architecture/HLD-agent-runtime-M1.md#31-标准-runtime)。需要从多个
+  [Session Runtime Driver](#session-runtime-driver)。需要从多个
   OCI repository 拉取标准模板时，在对应绑定上同时填写固定的 `imageRepository`；省略时沿用
   `policy.imageRepository`，兼容旧的单 repository 部署。上面空数组仅是形状示例，
   不能验证标准模板；自定义 Agent 可使用空数组。
@@ -475,7 +478,7 @@ export const workloadInput = {
   resource profile 与资源配置 hash。空数组不允许新 Turn。撤回容量证明仍保留原执行控制。
 - 内置消费者对 Web 使用当前 Core 权威判断；启用 WeCom 时同一 Worker 的渠道实例
   复核当前发送者、绑定与配置版本。未知渠道返回 unavailable。`wecom.identity` 须以
-  #889 当前完整快照和 LDAP/Platform 当前状态映射可信发送者，不能采信请求字段或固定用户。
+  [当前完整目录快照与平台账号状态](../../packages/identity/README.md)映射可信发送者，不能采信请求字段或固定用户。
   标准模板的渠道资格不取决于暂时 Ready 状态；自定义平台入口须有已验证
   兼容事实。新业务仍需通过当前身份、Agent 使用权、配置、Workload 与容量终审。
 - Worker-only 文件不得挂载到 API、Agent 或 Web，也不得进入日志、任务正文或 Git。目录

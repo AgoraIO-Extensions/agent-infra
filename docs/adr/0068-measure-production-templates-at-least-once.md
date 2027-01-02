@@ -21,13 +21,13 @@ ADR-0066 只为模型依赖故障放开一次重试，`unknown` 仍让版本作�
 
 ## 决定
 
-测量按至少一次执行：
+以下只适用于旧生产链的受保护模板测量，不适用于[具名 p3 试跑](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)或业务操作。
 
 - 每次运行为每个 tuple 登记新的尝试。之前的尝试失败、结果不明或通过后未被采用，都由之后的运行重测。
 - 同一 tuple 在任意 24 小时内最多登记 10 次尝试，按登记次数计，与结果无关；达到上限时 Plan 与 Apply 以
   `DEPLOY_PREFLIGHT_ATTEMPT_LIMIT` 停止。
 - 结果只由测量它的运行在正式完整 diff 与写前复检通过后采用，复检此时不含模板 publication 是否已准备，沿用 #4916
-  的顺序，管理员才能用这次测量准备 publication；其他运行不能采用或恢复它。
+  的原顺序，管理员再用这次测量准备 publication。该准备时序后由 [ADR-0072](0072-deploy-completes-one-template-publication-per-run.md) 修订。其他运行不能采用或恢复它。
 - 补测前按 label 回收遗留的预检 Pod；本运行的预检资源在测量结束后照常清理，发送后也不保留接收端。
 - 删除原发送者闭合证明、仅用于恢复的 Plan 状态（`reconcile-only`、`recheck-original`）、`renewCompleted` 与 21 分钟
   复用余量，以及读取并恢复未采用测量的路径。
@@ -48,13 +48,13 @@ ADR-0066 只为模型依赖故障放开一次重试，`unknown` 仍让版本作�
 
 ## Consequences
 
-- 中继故障、慢回合与 `unknown` 都可以重跑 `deploy` 重测，处置见
+- 该方案允许后续获准的独立 `deploy` 在上限内重测，原尝试仍记实。适用条件见
   [生产部署说明](../../deploy/ack/PRODUCTION-DEPLOY.md#模板测量失败)。
 - 前一次尝试的模型效果可能晚于新尝试产生；验证提示词固定且禁用工具，叠加的只有一次模型调用的成本。
 - 每次尝试都留在账本中。账本与成功归档共用 1 MiB 的 Secret，写满时以 `PREFLIGHT_ATTEMPT_STORE_FULL` 停止。
 - 账本改为新格式，不含本变更的执行器解码时以 `PREFLIGHT_ATTEMPT_STORE_INVALID` 拒绝，符合
-  [ADR-0065](0065-deploy-pins-the-app-executor-and-plan-inputs.md) 的要求。第一次写入新格式后，不含本变更的 tag 不能再执行
+  [ADR-0065](0065-deploy-pins-the-app-executor-and-plan-inputs.md) 的要求。按当时的执行器选取方式，第一次写入新格式后，不含本变更的 tag 不能再执行
   `deploy`，无需补测时也一样，因为它们写入成功归档前要解码账本以计算剩余空间；本变更的执行器同样拒绝更新的格式。
   回到旧 revision 使用 `rollback`。
 - 已有的 `unknown`、scoped `unknown` 与 unknown range 作为历史保留，不再阻断测量。
-- 执行器仍跟随 App 版本，规则自第一个源提交包含本变更的 tag 起生效。
+- 上述随 tag 生效的方式已由 ADR-0069 取代，较早派单的重跑仍须核对原执行器。

@@ -2,7 +2,8 @@
 
 ## 状态
 
-标准 Codex Native 的专属 Pod 部署模式。适用范围、签名准入和拒绝规则以
+标准 Codex Native 的专属 Pod 部署模式。下述凭据条款须结合[同会话限定例外](0051-accept-non-dumpable-credential-holder-for-standard-mcp.md#后果)阅读。
+适用范围、签名准入和拒绝规则以
 [工程 Spec §11.2](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#112-adapter-部署与-registry-边界)
 为准。
 

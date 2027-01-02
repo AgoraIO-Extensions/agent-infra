@@ -177,9 +177,12 @@ node tests/local-real-e2e/conversation-browser.mjs --check-config \
 ACK_BROWSER_FIXTURE_TEST=1 node --test tests/ack-multiturn-browser.test.mjs
 ```
 
-该回归使用合成响应、临时浏览器主体和 loopback 服务，不访问 ACK、不验证 LDAP 或模型。
+该回归使用合成响应、临时浏览器主体和 loopback 服务，不访问 ACK、不验证真实 OIDC 登录或模型。
 
 ## 四模板浏览器发布回执
+
+以下保留多模板套件的输入和原始回执格式。它不定义[1.0 支持范围](../../docs/prd/PRD-agent-platform-M1.md#4-标准模板)。
+不能为 Codex 单款验收补跑其他模板，或用缺项、占位结果生成整套通过的回执。
 
 `runBrowserConformanceSuite({ commit, deployment, deploymentRelease, runTemplate })`
 接收从目标 Helm revision 独立取得的 `deploymentRelease`。其中

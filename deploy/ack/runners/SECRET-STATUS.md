@@ -17,7 +17,7 @@
 用正式安装入口执行只读查询。部署目录只用于读取受保护生产 lane。调用者使用已核准的安装身份和 kubeconfig。
 
 ```sh
-node deploy/ack/runners/install.ts status --deployment-root <部署目录>
+AGENT_INFRA_KUBECONFIG="$kubeconfig" node deploy/ack/runners/install.ts status --deployment-root "$deployment_root"
 ```
 
 [受保护客户端](history-install-client.ts) 复核集群 UID 和安装身份，Helm 与 kubectl 使用同一 kubeconfig、context 和 HTTPS

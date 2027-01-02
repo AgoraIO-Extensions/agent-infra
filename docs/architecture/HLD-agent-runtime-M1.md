@@ -8,13 +8,17 @@
 
 ## 1. 文档边界与依据
 
-本文细化 M1 Agent Runtime 的 Registry、Adapter、Manifest、Conversation、Session、Turn、事件和恢复契约，以及任务 API、真实执行观测、必要审计和 Eval 复用在这些边界上的约束。权威顺序如下：
+本文保留 Registry、Adapter、Manifest、会话与恢复的设计背景和当时的验证矩阵。
+[平台 PRD](../prd/PRD-agent-platform-M1.md)定义产品目标，Runtime Contract、身份传递和数据归属见
+[工程 Spec §11](SPEC-agent-infra-M1-engineering-architecture.md#11-agent-runtime-边界)及[约束顺序](../../AGENTS.md#source-of-truth)。
+核对实现时从[版本化 Schema](../../packages/contracts/src/runtime/)、[Host 装配](../../apps/agent-runtime-host/src/index.ts)
+和主 Issue 的 AC 进入。下文的版本、验收结果和交接记录只覆盖所列绑定与原任务。
 
-1. 产品行为以 Agent Platform PRD 为准。
-2. 部署单元、数据归属、身份和 Connection 边界以 M1 工程架构 Spec 为准。
-3. Runtime 内部实现遵循本文；Session、Turn、事件、幂等、恢复的完整契约和 Runtime Contract/Conformance 详细验证矩阵只在本文维护。
+[1.0 的新会话只保障经 Paseo 使用内置 Codex](../prd/PRD-agent-platform-M1.md#4-标准模板)。
+[预览与正式采用](SPEC-agent-infra-M1-engineering-architecture.md#codex-的-paseo-发布与预览)分开核对。
+下文保留其他模板的历史版本、专用协议和对照数据，不要求为本次发布恢复其联调或验收。
 
-相关 Issue 只记录决策来源和交付状态，不覆盖正式文档：
+原始设计来源包括以下记录。
 
 - [Issue #3 补充决策](https://github.com/AgoraIO-Extensions/agent-infra/issues/3#issuecomment-5279882787)与[标准模板 env/Secret 更新](https://github.com/AgoraIO-Extensions/agent-infra/issues/3#issuecomment-5354328551)：镜像、Digest、env/Secret、升级和回滚边界。
 - [Issue #134](https://github.com/AgoraIO-Extensions/agent-infra/issues/134)：Runtime/Adapter 契约来源。
@@ -50,18 +54,19 @@ Agent / Client --Connection 独立身份--> Connection MCP/API --> External Prov
 
 ### 2.1 M1 轻量运行模式
 
-四个标准模板的目标部署为现有 ACK 上每个会话独立的 ECI Pod 和工作区。Paseo daemon 管理 Harness 生命周期。RuntimeHost 绑定平台用户、Conversation、Execution 和上游 Agent，转发命令与事件，恢复时查询原操作。平台负责访问授权及执行凭据的按次交付。
+原轻量方案在 ACK 上为每个托管会话分配独立的 ECI Pod 和工作区。Paseo daemon 管理 Harness 生命周期。RuntimeHost 绑定平台用户、Conversation、Execution 和上游 Agent，转发命令与事件，恢复时查询原操作。平台负责访问授权及执行凭据的按次交付。
 
 Web 对话、原生命令与恢复按模板验收。Shell 和 NetworkPolicy 分别记录部署探针的结果。某项能力不可用时，依赖它的操作显示不可用；证据不足时显示待核实。会话归属、工作区和凭据隔离仍是业务验收条件。按模板将新会话切到 SDK。旧会话与空闲重连沿原 Driver 和原资源恢复；绑定已停用时按 §10.1 拒绝执行，保留历史与原操作状态。
 
-四个模板的新增能力复用同一套 SDK 会话实现。按[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#四模板-paseo-stdio-预览绑定)逐模板退役自研调度与重复 Provider 实现。仍有调用方的适配按 [§3.1](#31-标准-runtime) 逐项替换。[早期 SDK 验收 #4462](https://github.com/AgoraIO-Extensions/agent-infra/issues/4462) · [ADR-0056](../adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)
+Codex 新能力复用共用 SDK 会话实现。旧 Driver 只用于存量兼容、必要修复和回退，
+其移除排在正式替代、恢复、回退及依赖核实之后。[早期 SDK 验收 #4462](https://github.com/AgoraIO-Extensions/agent-infra/issues/4462) · [ADR-0056](../adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)
 
 部署显式选择 ACS 时，SDK 路径复用相同的 Session / workspace / credential 绑定；
 算力输入、实际实例回读及采用范围见[工程 Spec §10.1](SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)。
 Codex SDK 的 Agent candidate Host 沿 Agent readiness binding 只做健康与签名就绪检查，
 拒绝业务和恢复入口；Session scope 与 companion 只在独立业务 Session 装配，不以候选就绪代替业务验收。
 
-当前 Codex SDK 业务 Pod 使用 `workspace-write`。Full Access 的目标布局将权限限于独立业务 Session 的执行环境。Paseo 在控制侧持久保存原 Agent 与 Codex thread 的绑定。执行侧挂载本会话的工作区，控制侧拥有的 Paseo 状态、控制 socket 和原始凭据均不挂载到执行侧。两个进程角色使用独立的 PID 和挂载边界。在实际 RuntimeHost 与 Session Pod 上验证新建会话、旧会话空闲时沿原 Agent 切换执行布局和模式、daemon 重启后恢复原 Codex thread。三种情形逐轮核对原生 sandbox 和审批策略、工具退出码及工作区文件哈希，显式 Provider 权限选项与所选模式冲突时报告冲突并终止提交。用合成标记验证跨会话工作区、原始凭据和控制状态的隔离。执行侧失联时回读原操作，禁止回退到控制侧执行。部署方在对应算力和布局完成隔离与恢复验证后通过 Helm/env 启用。详见[实施规格 #4643](https://github.com/AgoraIO-Extensions/agent-infra/issues/4643)。
+原 Codex SDK 业务 Pod 使用 `workspace-write`。以下为[已停止的 Full Access 方案](https://github.com/AgoraIO-Extensions/agent-infra/issues/4643#issuecomment-7300704620)的设计条件。其目标布局将权限限于独立业务 Session 的执行环境。Paseo 在控制侧持久保存原 Agent 与 Codex thread 的绑定。执行侧挂载本会话的工作区，控制侧拥有的 Paseo 状态、控制 socket 和原始凭据均不挂载到执行侧。两个进程角色使用独立的 PID 和挂载边界。在实际 RuntimeHost 与 Session Pod 上验证新建会话、旧会话空闲时沿原 Agent 切换执行布局和模式、daemon 重启后恢复原 Codex thread。三种情形逐轮核对原生 sandbox 和审批策略、工具退出码及工作区文件哈希，显式 Provider 权限选项与所选模式冲突时报告冲突并终止提交。用合成标记验证跨会话工作区、原始凭据和控制状态的隔离。执行侧失联时回读原操作，禁止回退到控制侧执行。原计划在对应算力和布局完成隔离与恢复验证后通过 Helm/env 启用。见[历史规格 #4643](https://github.com/AgoraIO-Extensions/agent-infra/issues/4643)。
 
 ## 3. Runtime Registry 与交互模式
 
@@ -69,37 +74,37 @@ Codex SDK 的 Agent candidate Host 沿 Agent readiness binding 只做健康与�
 
 M1 Driver Registry 是平台维护的固定配置，不支持运行时 Provider 插件发现。Paseo SDK 只调度已登记的 Provider。Skill Provider Registry 仍是独立的受控来源目录。
 
-下表按实际绑定列出现有 SDK 路径与待退役的自研实现。模板标识和持久化目录名不决定调用路径。
+下表列出各版本的 SDK 路径与原有实现，现用版本核对[运行时声明](../../packages/agent-runtime/README.md)。模板标识和持久化目录名不决定调用路径。
 [受控预览](#311-paseo-stdio-预览候选)按实际内置 Provider 取证。
-[#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 验收预览，表中四张退役票均在其下游。
+[#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 只验具名预览。本次范围见[试点地图](https://github.com/AgoraIO-Extensions/agent-infra/issues/6015)。下表末列保留各路径的历史依赖。
 早期 SDK、旧 Driver 和预览回执均不能单独证明正式替代已经完成。
 
-| 固定 Harness | `driver` | Paseo SDK Provider | SDK 原生命令与现场回执 | 保留路径、调用方与退役条件 |
+| 固定 Harness | `driver` | Paseo SDK Provider | 历史命令与现场回执 | 保留路径、调用方与原退役设想 |
 | --- | --- | --- | --- | --- |
-| Codex 0.153.0 | `codex` | 内置 Codex app-server | #4515 已验收员工 Web 真实对话、原线程 `/compact`、刷新回读、`/goal` 不可用、重启恢复和回退。原生 Shell、NetworkPolicy 数据面及跨会话隔离按各自验收记录。[命令回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4515#issuecomment-7328460335) · [恢复与回退回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4515#issuecomment-7339247370) | [Codex Native 退役 #5978](https://github.com/AgoraIO-Extensions/agent-infra/issues/5978) · 正式切换前，符合 §10.1 的原路径仍服务已准入的会话。验证 SDK 原生 MCP 替代 §11.2 的直连动态工具，保留内置 Provider 使用的 app-server。业务 SDK 的 Full Access 另见 §2.1。 |
-| Claude Code 2.1.246 | `claude` | 内置 Claude | 员工 Web 已验证原会话 `/compact` 和刷新回读。上游将 `goal` 归为 Skill。[#4516 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4516#issuecomment-7244962442) | [Claude Native 退役 #5979](https://github.com/AgoraIO-Extensions/agent-infra/issues/5979) · 四模板生产发布默认 Claude Native。原路径的 Connection 工具依赖 Claude Agent SDK 0.3.246 的进程内 MCP server 和 Host 授权回调。退役前须替换生产默认路径并验收原生工具和受保护的 Connection，随后满足共同条件。 |
-| OpenCode 1.19.6（ACP SDK 1.4.0） | `acp` | Generic ACP 启动 `opencode acp` | 当前锁定版本在 ACK 员工 Web 完成真实首轮和 `/review`，模拟受理响应丢失后按原键查回同一已完成执行，重登后可重放原结果。目录未提供 `/compact`，1.19.0 的新员工会话回退仍待验。1.19.0 的原会话 `/review` 回执保留为历史证据。[1.19.6 与回退记录](https://github.com/AgoraIO-Extensions/agent-infra/issues/4404#issuecomment-7340519463) · [1.19.0 历史回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4518#issuecomment-7194559706) | [OpenCode 专用 ACP 退役 #5981](https://github.com/AgoraIO-Extensions/agent-infra/issues/5981) · 分别核对直接 ACP 的 `acp-loopback-v1`、旧绑定与回退，以及 SDK 旧自定义 ACP Provider。验证内置 `opencode` 的授权与恢复，保留自定义 Agent 所需的 Generic ACP。 |
-| Pi 0.99.0 | `pi` | 内置 Pi RPC | 员工 Web 已验证 `/autocompact off`，模型调用为零。`/compact` 仅供发现。[#4517 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4517#issuecomment-7153394430) | [Pi 直连 RPC 退役 #5980](https://github.com/AgoraIO-Extensions/agent-infra/issues/5980) · 直接 JSONL RPC Driver 服务旧绑定、回退及 `pi-extension-loopback-v1` 的受保护 Connection 工具。退役前验证 SDK 原生 MCP 的授权与恢复。保留专属 Pod 的 companion 和内置 Pi Provider 使用的 RPC。原同容器本地 daemon 入口保持停用。 |
+| Codex 0.153.0 | `codex` | 内置 Codex app-server | #4515 已验收员工 Web 真实对话、原线程 `/compact`、刷新回读、`/goal` 不可用、重启恢复和回退。原生 Shell、NetworkPolicy 数据面及跨会话隔离按各自验收记录。[命令回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4515#issuecomment-7328460335) · [恢复与回退回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4515#issuecomment-7339247370) | [Codex 正式采用与回退 #5978](https://github.com/AgoraIO-Extensions/agent-infra/issues/5978) · 正式切换前，符合 §10.1 的原路径仍服务已准入的会话。验证 SDK 原生 MCP 替代 §11.2 的直连动态工具，保留内置 Provider 使用的 app-server。业务 SDK 的 Full Access 另见 §2.1。 |
+| Claude Code 2.1.246 | `claude` | 内置 Claude | 员工 Web 已验证原会话 `/compact` 和刷新回读。上游将 `goal` 归为 Skill。[#4516 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4516#issuecomment-7244962442) | [原Claude Native 退役计划 #5979，已取消](https://github.com/AgoraIO-Extensions/agent-infra/issues/5979) · 原目录默认 Claude Native。原路径的 Connection 工具依赖 Claude Agent SDK 0.3.246 的进程内 MCP server 和 Host 授权回调。退役前须替换生产默认路径并验收原生工具和受保护的 Connection，随后满足共同条件。 |
+| OpenCode 1.19.6（ACP SDK 1.4.0） | `acp` | Generic ACP 启动 `opencode acp` | 当前锁定版本在 ACK 员工 Web 完成真实首轮和 `/review`，模拟受理响应丢失后按原键查回同一已完成执行，重登后可重放原结果。目录未提供 `/compact`，1.19.0 的新员工会话回退仍待验。1.19.0 的原会话 `/review` 回执保留为历史证据。[1.19.6 与回退记录](https://github.com/AgoraIO-Extensions/agent-infra/issues/4404#issuecomment-7340519463) · [1.19.0 历史回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4518#issuecomment-7194559706) | [原OpenCode 专用 ACP 退役计划 #5981，已取消](https://github.com/AgoraIO-Extensions/agent-infra/issues/5981) · 分别核对直接 ACP 的 `acp-loopback-v1`、旧绑定与回退，以及 SDK 旧自定义 ACP Provider。验证内置 `opencode` 的授权与恢复，保留自定义 Agent 所需的 Generic ACP。 |
+| Pi 0.99.0 | `pi` | 内置 Pi RPC | 员工 Web 已验证 `/autocompact off`，模型调用为零。`/compact` 仅供发现。[#4517 回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/4517#issuecomment-7153394430) | [原Pi 直连 RPC 退役计划 #5980，已取消](https://github.com/AgoraIO-Extensions/agent-infra/issues/5980) · 直接 JSONL RPC Driver 服务旧绑定、回退及 `pi-extension-loopback-v1` 的受保护 Connection 工具。退役前验证 SDK 原生 MCP 的授权与恢复。保留专属 Pod 的 companion 和内置 Pi Provider 使用的 RPC。原同容器本地 daemon 入口保持停用。 |
 
 Registry 同时保存模板标识、当前镜像 Digest、Adapter 类型、Service/健康检查、capability 和 Owner 可配置的 env/Secret 键。每个模板的 `supplementaryInstruction` 只作为 capability 集合中的一个布尔键维护，不存在独立的第二声明源；缺失时按 `false` 处理，只有对应 Adapter 通过持久幂等 Conformance 后才能设为 `true`，不能按协议名称推断。补充指令按 Driver 分别开启：Codex 按 [§5](#5-platform-conversation-contract) 的 `turn/steer` 映射通过 Conformance 后首先开启；Claude、OpenCode、Pi 通过各自 Conformance 前保持 `false`，执行中消息按[工程 Spec §12.5](SPEC-agent-infra-M1-engineering-architecture.md#125-执行中消息的补充指令与排队)排队。Owner 不选择或覆盖标准模板的 Adapter，也不能提交 Registry 未声明的 env/Secret。
 
-四个标准模板均已接入 `paseo-sdk-pod`。在上表的现有绑定中，调用路径为 `Worker → 自研 RuntimeHost → @getpaseo/client → 会话私有的 Paseo daemon → Harness`。客户端与 daemon 均固定为 0.17.4，RuntimeHost 按模板选择上表的 Provider。[Driver Registry](../../packages/agent-runtime/src/provider-registry.ts) · [客户端版本](../../packages/agent-runtime/package.json) · [daemon 配置](../../deploy/runtime/paseo/config.mjs)
+源码提供多模板 `paseo-sdk-pod` 适配。只有部署实际选中 SDK 绑定时，调用路径才是 `Worker → 自研 RuntimeHost → @getpaseo/client → 会话私有的 Paseo daemon → Harness`。客户端与 daemon 均固定为 0.17.4，RuntimeHost 按模板选择上表的 Provider。[Driver Registry](../../packages/agent-runtime/src/provider-registry.ts) · [客户端版本](../../packages/agent-runtime/package.json) · [daemon 配置](../../deploy/runtime/paseo/config.mjs)
 Worker 使用 RuntimeHost HTTP/SSE 合同。RuntimeHost 将平台 Conversation、generation 与其拥有的 Paseo Agent 绑定，
 将本次操作的原生事件归入对应 Execution，重新连接时回读原绑定。平台授权业务操作，Sandbox 内的原生工具由 Harness 执行。外部 Connection 操作遵循[工程 Spec §13.5](SPEC-agent-infra-M1-engineering-architecture.md#135-platform-外部-connection-consumer-配置契约)。
 SDK 客户端和 daemon 接管 Harness 启动、原生命令目录、会话交互和上游重连。Host 继续负责路径校验、逐次模型授权及代理、平台原会话绑定和故障收口。Pi Pod 的 companion 根据本次 permit 生成 Pi CLI 参数及 `settings.json`、`models.json`。Host 校验会话目录，并交付模型选项、工具许可、回环代理地址及短期代理令牌。代理随本次执行关闭。
 
 Agent candidate Host 继续提供健康和签名就绪探针。按模板核对部署配置、就绪入口、回退和实际会话绑定。
-每张退役票须关联正式切换的 ACK Web 对话、原生命令、带参 Skill、Connection、恢复、隔离与回退证据，
+Codex 退役前须关联正式切换的 ACK Web 对话、原生命令、带参 Skill、Connection、恢复、隔离与回退证据，
 并核对旧绑定与未决操作。退役只移除该模板的专用实现。保留共用的 `SessionRuntimeDriver`、Host 业务授权、
 `StandardMcpClient`、持久确认和原操作恢复。
 
 Relay Key 仅在受保护的模型请求中使用。Paseo 持久化的启动配置只可包含非敏感配置。
-各模板的开放能力取决于这条路径本身的 Conformance 与 ACK Web 验收。替换表中受保护的 Connection 适配前，须用该模板的原生 MCP 客户端验证同一用户、Agent 和会话的授权、凭据隔离、撤权、执行回执与 `unknown` 恢复。若替换会改变凭据持有方或工具调用方，先评审工程 Spec §13.5、Connection HLD、本 HLD 和关于受保护 Driver 的 ADR-0019。与现行契约冲突时，先修订并通过评审再实施。[现有 MCP 适配](../../packages/agent-runtime/README.md#protected-connection-mcp-compatibility) · [ADR-0019](../adr/0019-run-standard-mcp-in-protected-runtime-driver.md) · [实施规格 #4456](https://github.com/AgoraIO-Extensions/agent-infra/issues/4456)
+各模板的开放能力取决于这条路径本身的 Conformance 与 ACK Web 验收。替换表中受保护的 Connection 适配前，须用该模板的原生 MCP 客户端验证同一用户、Agent 和会话的授权、凭据隔离、撤权、执行回执与 `unknown` 恢复。若改变凭据持有方或工具调用方，先按[工程基线](../../AGENTS.md#engineering-baseline)修订对应边界并完成架构评审。[现有 MCP 适配](../../packages/agent-runtime/README.md#protected-connection-mcp-compatibility) · [ADR-0019](../adr/0019-run-standard-mcp-in-protected-runtime-driver.md) · [实施规格 #4456](https://github.com/AgoraIO-Extensions/agent-infra/issues/4456)
 
 现有 Claude 的 `paseo-sdk-pod` 使用固定的 Paseo 客户端、会话私有 daemon 和内置 Claude Provider。RuntimeHost 为每次文本或压缩执行单独开放模型代理，终态关闭代理。目录内的 `compact` 可接受空参数，完成依据为本次请求的手动压缩事件与模型回执。Paseo 将 `goal` 分类为 Skill，M1 尚未开放该调用。
 Paseo v0.17.4 的公开会话协议支持 stdio、HTTP、SSE MCP，Claude Connection 所需的进程内 SDK server 和 Host 工具授权回调无法通过该协议传递。普通文本执行使用 Claude 的安全模式并关闭工具。浏览器执行须满足[工程 Spec §11.5](./SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)。Host 为该执行签发本地 HTTP MCP 网关凭据。Pod 在固定 Claude CLI 的最小模式下关闭内置工具，仅配置本次网关。模型请求按本次工具清单校验。网关在每次调用时检查会话绑定和外部操作授权，执行结束时关闭。最终回复中的报告沿会话结果文件链路交付。有效的 Connection 部署配置可用于核对普通消息的来源，Web 单独呈现工具缺失。
 ACK 的单 Agent 预检可记录此路径的源版本、镜像、执行与目标。具名隔离候选的选择与采用按[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)。
-四模板正式发布继续采用 Claude Native，生产原生工具的验收由 [#4614](https://github.com/AgoraIO-Extensions/agent-infra/issues/4614) 跟踪。
+原多模板目录采用 Claude Native，当时的生产原生工具验收由 [#4614](https://github.com/AgoraIO-Extensions/agent-infra/issues/4614) 跟踪。
 [Claude 选项](https://github.com/getpaseo/paseo/blob/v0.17.4/packages/server/src/server/agent/providers/claude/options.ts#L45-L91)、
 [原生 Query 装配](https://github.com/getpaseo/paseo/blob/v0.17.4/packages/server/src/server/agent/providers/claude/agent.ts#L4006-L4050)、
 [MCP 协议](https://github.com/getpaseo/paseo/blob/v0.17.4/packages/protocol/src/messages.ts#L515-L519)、
@@ -124,24 +129,24 @@ env/Secret、模型配置或 Skill 不能提供或覆盖 selector；Host 保留�
 [工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#104-模板与自定义镜像升级)
 和本文的恢复契约。
 
-标准 Runtime 的 active 配置只包含获准 Relay endpoint、模型、reasoning 和 Driver 能力，不含个人或 Agent 默认 Relay Key。当前 Worker 按 Execution 的冻结绑定解密原版本 Secret，经受认证的私有接口交付本次 Key。Host/Driver 仅在该执行内存中使用，不能跨用户或执行复用。模板只有真实镜像、Driver 和模型链路各自验证后才标记就绪；未就绪时目录显示原因并拒绝申请。执行材料、配置与迁移边界见[工程 Spec §10.7](SPEC-agent-infra-M1-engineering-architecture.md#107-标准模板模型配置)。RuntimeHost 不读取 ModelCatalog、SecretRef、Platform DB 或部署解密 keyring。
+标准 Runtime 的 active 配置只包含获准 Relay endpoint、模型、reasoning 和 Driver 能力，不含个人或 Agent 默认 Relay Key。当前 Worker 按 Execution 的冻结绑定解密原版本 Secret，经受认证的私有接口交付本次 Key。Host/Driver 仅在该执行内存中使用，不能跨用户或执行复用。模板只有真实镜像、Driver 和模型链路各自验证后才标记就绪；未就绪时目录显示原因并拒绝申请。执行材料、配置与迁移边界见[工程 Spec §10.7](SPEC-agent-infra-M1-engineering-architecture.md#107-标准模板模型配置)。RuntimeHost 不读取 ModelCatalog、平台模型密钥引用、Platform DB 或部署解密 keyring。Connection 安装引用另按[受保护客户端边界](SPEC-agent-infra-M1-engineering-architecture.md#1353-secretref权威与交付边界)处理。
 
-标准模板的模型协议与原生 Driver 协议是不同边界。SDK 路径的 Codex 使用 Responses，Claude、OpenCode 与 Pi 使用 Messages。部署预检逐模板验证模型端点。[模板协议绑定](../../deploy/ack/paseo-template.mjs)
+标准模板的模型协议与原生 Driver 协议是不同边界。SDK 路径的 Codex 使用 Responses，Claude、OpenCode 与 Pi 使用 Messages。部署预检按获准范围验证模型端点。[模板协议绑定](../../deploy/ack/paseo-template.mjs)
 Host 只消费 Worker 已验证的
 版本化配置并校验它与部署固定 Driver 绑定一致；profile 的来源、认证、版本兼容和候选回滚
 统一遵循工程 Spec 的[标准模板模型配置](SPEC-agent-infra-M1-engineering-architecture.md#107-标准模板模型配置)。
 
 #### 3.1.1 Paseo stdio 预览候选
 
-[四个标准模板](../prd/PRD-agent-platform-M1.md#4-标准模板)共用一套 Host 内 SDK 会话实现。
+Host 内的 SDK 会话实现可复用，[1.0 范围](../prd/PRD-agent-platform-M1.md#4-标准模板)只取 Codex。
 [原生命令与已安装 Skill](../prd/PRD-agent-platform-M1.md#113-原生命令与已安装-skill)、
 [Skill Hub](../prd/PRD-agent-platform-M1.md#115-skill-hub) 和
 [Connection](../prd/PRD-agent-platform-M1.md#9-connection-集成) 沿用各自的产品合同。
-选择与撤下遵循[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#四模板-paseo-stdio-预览绑定)，
+选择与撤下遵循[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#codex-的-paseo-发布与预览)，
 原生工具入口遵循[工程 Spec §13.5.4](SPEC-agent-infra-M1-engineering-architecture.md#1354-runtime-driver-直接消费标准-mcp)。
-[#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 本次仅在 p3 四款具名新会话使用
-[限定的通道核验](SPEC-agent-infra-M1-engineering-architecture.md#p3-四款候选的通道核验)。
-候选固定使用 Paseo 0.17.4 的内置 Provider。Codex、Claude Code、Pi 和 OpenCode 依次对应
+[#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 本次仅在 p3 具名 Codex 新会话使用
+[限定的通道核验](SPEC-agent-infra-M1-engineering-architecture.md#p3-codex-候选的通道核验)。
+原候选矩阵固定使用 Paseo 0.17.4 的内置 Provider。Codex、Claude Code、Pi 和 OpenCode 依次对应
 `codex`、`claude`、`pi`、`opencode`。固定版本、命令与 Skill 见
 [§5.3 候选矩阵](#paseo-stdio-候选的命令与-skill)，验收见 [§5.4](#54-独立验收与实施交接)。
 
@@ -157,7 +162,7 @@ Host 只消费 Worker 已验证的
   OpenCode 的模板 Driver 标识 `acp` 不能单独选定 Provider。候选只接受内置 `opencode`，
   排除[旧 daemon 配置](../../deploy/runtime/paseo/config.mjs)中的自定义 `agent-infra-opencode`
   和直接 Generic ACP Driver。Claude 保留具名候选的准入，现有文本、压缩或浏览器证据不能开通
-  Connection。各模板均须验证真正启动了受控 stdio 程序、完成发现和请求往返，不能只检查 SDK
+  Connection。对所验候选须验证真正启动了受控 stdio 程序、完成发现和请求往返，不能只检查 SDK
   类型或能力标志。p3 验证实际链路和原操作，进程、双向句柄与启动门的强证明仍记为未通过。
   其他接入保留原强证明。缺少实际功能证据时保留具体缺口，不修改上游、不回落到其他 Provider。
 
@@ -178,7 +183,7 @@ Host readiness 不调用模型或工具。custom 业务使用工程 Spec
 [10.7](SPEC-agent-infra-M1-engineering-architecture.md#107-标准模板模型配置) 规定的独立版本化契约，
 不得据此给标准模板降级，Store 内部协议标记不等于 HTTP 版本。
 
-四个标准模板的任务与真实模型/工具采集按第 11 节分别验收，不从原生协议名推断能力。自定义 Agent 的任务 API、观测和 Eval 复用以实际接入验证为准；Agent 管理 API 可用不代表 `self-managed` 已兼容平台任务协议，其自有会话不纳入本 Contract。
+标准模板按实际验证范围核对第 11 节的任务与模型、工具采集，不从原生协议名推断能力。自定义 Agent 的任务 API、观测和 Eval 复用以实际接入验证为准；Agent 管理 API 可用不代表 `self-managed` 已兼容平台任务协议，其自有会话不纳入本 Contract。
 
 `self-managed` 的应用接口由镜像负责，但 StatefulSet、Service、Ingress 和 NetworkPolicy 仍只由 `platform-worker` 调谐。自有身份入口不经过 Auth Gateway，也不获得可信平台身份或撤权上下文，账号生命周期由 Owner 的身份体系负责；平台身份入口必须经过 Auth Gateway。网络与鉴权细节见工程 Spec 14.3。
 
@@ -196,7 +201,7 @@ Worker 认领同一 Execution 的 outbox，在投递前重验目标、实例版�
 
 ## 4. Runtime Manifest
 
-自定义镜像通过固定 OCI Image Label `io.agora.agent.runtime.manifest` 提供 JSON Runtime Manifest。ImageRegistryAdapter 只为已准入的不可变 Digest 返回 OCI config 和该 Label；具体 Registry、credential、签名与扫描政策不进入 Runtime 契约。平台必须在解析前拒绝超过 64 KiB 的 UTF-8 Label，并使用最大嵌套深度为 8、能够检测重复键的 JSON Object 解析器读取；根对象或任意嵌套对象存在重复键时，在 Schema 校验前拒绝。M1 只接受整数 `schemaVersion: 1`，根对象以及 `service`、`health`、`capabilities` 对象中的未知字段均拒绝。实现阶段必须在 `packages/contracts` 维护与本节一致的版本化 JSON Schema，并以该 Schema 作为创建、升级和契约测试的机器校验入口。
+自定义镜像通过固定 OCI Image Label `io.agora.agent.runtime.manifest` 提供 JSON Runtime Manifest。ImageRegistryAdapter 只为已准入的不可变 Digest 返回 OCI config 和该 Label；具体 Registry、credential、签名与扫描政策不进入 Runtime 契约。平台必须在解析前拒绝超过 64 KiB 的 UTF-8 Label，并使用最大嵌套深度为 8、能够检测重复键的 JSON Object 解析器读取；根对象或任意嵌套对象存在重复键时，在 Schema 校验前拒绝。M1 只接受整数 `schemaVersion: 1`，根对象以及 `service`、`health`、`capabilities` 对象中的未知字段均拒绝。创建、升级和测试使用[版本化 Manifest 契约](../../packages/contracts/src/workload/runtime-manifest.ts)。
 
 | 字段 | 规则 |
 | --- | --- |
@@ -273,7 +278,7 @@ Web、任务 API、托管渠道和 Eval 执行复用同一 Platform Conversation
 
 `packages/agent-runtime` 实现 RuntimeHost 深 Module 和四个固定 Runtime Driver；`apps/agent-runtime-host` 只负责 Agent Pod 内的进程入口、依赖装配和 HTTP/SSE 接入。worker 侧 RuntimeHost Client Adapter 只依赖版本化 Host Contract，不依赖该 package 或任何 Native/ACP library。Agent Service 对 `platform-worker` 始终提供同一内部 HTTP/SSE Interface。
 
-标准模板新 Execution 使用 `RuntimeHostV4` submit：保留 `RuntimeInputV1` 和 `RuntimeSelectionV1` 的 `modelOptionId`/`reasoningLevel`，继承 V3 的 Session 恢复与 Grant 屏障，另由 Worker 在受认证、具传输保密的私有字段交付本次 Relay Key。持久 Execution、outbox、业务 Grant 和 Host 请求摘要只绑定 Key 用途、引用与版本，不保存原值或摘要。Host 在 Driver 副作用前校验选择、Grant、Execution、版本和 operation/fence；重投必须使用相同选择与 Key 版本，否则冲突。RuntimeHost/Driver 不查询 Platform DB、当前默认项或个人设置。标准模板的旧 submit V1–V3 仅处理已受理执行及历史恢复，不能以静态 Pod Key 接纳新业务执行；版本退役遵守独立兼容门禁。原模型选择语义见 [ADR: 将 Execution 有效模型选择绑定到 Runtime submit](../adr/0004-bind-execution-model-selection-to-runtime-submit.md)。
+标准模板新 Execution 使用 `RuntimeHostV4` submit：保留 `RuntimeInputV1` 和 `RuntimeSelectionV1` 的 `modelOptionId`/`reasoningLevel`，继承 V3 的 Session 恢复与 Grant 屏障，另由 Worker 在受认证请求的私有字段交付本次 Relay Key。原集群内业务通道使用[明文 HTTP](#41-内部-runtime-service-映射)，字段隔离不提供传输加密。持久 Execution、outbox、业务 Grant 和 Host 请求摘要只绑定 Key 用途、引用与版本，不保存原值或摘要。Host 在 Driver 副作用前校验选择、Grant、Execution、版本和 operation/fence；重投必须使用相同选择与 Key 版本，否则冲突。RuntimeHost/Driver 不查询 Platform DB、当前默认项或个人设置。标准模板的旧 submit V1–V3 仅处理已受理执行及历史恢复，不能以静态 Pod Key 接纳新业务执行；版本退役遵守独立兼容门禁。原模型选择语义见 [ADR: 将 Execution 有效模型选择绑定到 Runtime submit](../adr/0004-bind-execution-model-selection-to-runtime-submit.md)。
 
 固定 Driver 只使用 Agent Pod 已装配并通过候选配置验证的 active Runtime 配置，把 `modelOptionId` 映射为原生模型，并校验 `reasoningLevel` 属于该选项允许集合。Driver 必须在启动下一次原生执行的协议点显式应用两者；映射缺失、reasoning 不支持或原生协议不能保证应用时，返回稳定且脱敏的 `RUNTIME_MODEL_SELECTION_UNSUPPORTED` rejected 结果，不能静默使用进程默认值、其他模型或其他 reasoning。该失败不产生原生 Turn 副作用，也不暴露 endpoint、credential、原生协议帧或供应商错误正文。
 
@@ -480,7 +485,7 @@ Codex 的 workspace-summary 仍是当前固定安装 Skill 的兼容验收包，
 
 #### Paseo stdio 候选的命令与 Skill
 
-本表仅用于 [§3.1.1](#311-paseo-stdio-预览候选) 的预览绑定。p3 逐款使用随正式镜像审核发布的
+本表保留 [§3.1.1](#311-paseo-stdio-预览候选) 的预览矩阵。1.0 只核 Codex 行。p3 在原授权内使用随镜像审核发布的
 第一方受控固定 Skill 包（[#5854](https://github.com/AgoraIO-Extensions/agent-infra/pull/5854)），
 用新参数提交原生调用。首条业务执行后才沿 §5.1–5.2 授权读取原会话目录。将实际发现与固定映射、
 当前受控装配取交集，区分仅展示、可调用、空目录和读取失败。调用前重验能力 ID、目录修订、来源、参数及权限。Skill 按
@@ -490,7 +495,7 @@ Codex 的 workspace-summary 仍是当前固定安装 Skill 的兼容验收包，
 
 | 固定 Harness | 原会话的命令与效果 | 受控 Skill |
 | --- | --- | --- |
-| Codex 0.153.0 | 对原 thread 核对目录中的 `/compact`、本次手动压缩完成事件与模型事实。M1 拒绝独立的 `/goal`（含带参），保留草稿 | 核对结构化 Skill 选择。已选固定包时，`/goal` 按 Skill 参数提交并因参数无效而拒绝。正例以新的 `format=brief` 或 `format=bullets` 提交。当前版本加载显示“未核实”及原因 |
+| Codex 0.153.0 | 对原 thread 核对目录中的 `/compact`、本次手动压缩完成事件与模型事实。M1 拒绝独立的 `/goal`（含带参），保留草稿 | 核对结构化 Skill 选择。已选固定包时，`/goal` 按 Skill 参数提交并因参数无效而拒绝。正例以新的 `format=brief` 或 `format=bullets` 提交。不能核实加载时保留“未核实”及原因，不计为已生效 |
 | Claude Code 2.1.246 | 在原 Query 的目录区分命令与 Skill，核对无参数 `/compact` 的手动压缩完成和对应模型回执 | 仅将能匹配受控只读来源的 Skill 供选择，不以同名斜杠命令替代 |
 | Pi 0.99.0 | 在会话专用 companion 上核对 `/autocompact off` 提交前游标、本次请求及紧邻的原生关闭确认，无模型调用。仅发现的 `/compact` 不可调用 | 核对固定 Skill 路径及原生展开，不启用任意扩展 |
 | OpenCode 1.19.6 | 从内置 `opencode` 的真实目录选择一项可调用命令，核对本次原生操作标识、终态与效果。若为 `/review`，须能关联原生评审结果 | 核对内置入口实际发现的 Skill 来源与原生选择。命令与 Skill 均不得沿用直接或自定义 ACP 的目录、映射及回执 |
@@ -501,14 +506,14 @@ Codex 的 workspace-summary 仍是当前固定安装 Skill 的兼容验收包，
 
 | 场景 | 通过条件 |
 | --- | --- |
-| 发现与 UI | 固定四模板逐项核对目录、说明、来源/版本、搜索/键盘/输入法/参数/清除与移动布局；目录读取失败区别空目录。真实浏览器使用唯一会话输入框及时间线 |
+| 发现与 UI | 按所验版本核对目录、说明、来源/版本、搜索/键盘/输入法/参数/清除与移动布局；目录读取失败区别空目录。真实浏览器使用唯一会话输入框及时间线 |
 | Codex 原绑定 | 真实 `thread/read` 状态命令、原生压缩及一个确定版本 Skill 各有真实调用与结果；Skill 必含实际工具操作及加载证据。压缩模型/Key/屏障缺口单列未完成，不以只读命令通过抹去 |
 | 有状态命令版本链路 | 受理时冻结的模型/Key/配置与 Native V6、Driver V2、真实模型事实一致；旧 V4、同键异参、配置/Key 变化、跨主体和会话、过期授权及活跃占用在副作用前拒绝。命令超过 metadata 读取期限、HTTP 断开、原 ACK 丢失、停止和重启均回读原操作，不产生第二次压缩 |
 | 参数与变化 | 未知命令、缺参、旧目录、禁用/删除/同名替换包、协议不支持均明确拒绝且零新副作用；普通消息回归，不能静默降级 |
 | 授权与来源 | 两个独立主体、跨 Agent/Conversation/能力 ID 替换、撤权、依赖不可确认、Owner 越权、来源越界均拒绝；个人 HOME 不参与装配，目录/错误/遥测不泄露内容或凭据 |
 | 串行与恢复 | 活跃/等待/unknown 时不发新 Turn；同键重投/异参冲突、受理响应丢失、原生 ACK 后失败、停止竞态、重启和 SSE 重连保持原操作及结果；不重复模型/工具副作用，不提前释放占用 |
 | Claude、OpenCode、Pi 原绑定 | 各按 [§5.3](#53-固定官方能力矩阵) 的原 SDK、ACP、RPC 路径核对发现、调用、加载、工具及终态。缺口绑定版本、原因、原 owner 与实施 AC，不能以四行 unsupported 结案 |
-| 四模板 Paseo stdio 预览候选 | 逐模板按 [§5.3 候选矩阵](#paseo-stdio-候选的命令与-skill) 核对发现、提交与原生命令效果。无可调用命令或无法确认效果时标明原因，本项未通过，禁止转发同名普通消息。显式选择受控 Skill 并带新参数提交，按下文核对加载与调用结果 |
+| Codex Paseo stdio 预览候选 | 按 [§5.3 候选矩阵](#paseo-stdio-候选的命令与-skill) 核对发现、提交与原生命令效果。无可调用命令或无法确认效果时标明原因，本项未通过，禁止转发同名普通消息。显式选择受控 Skill 并带新参数提交，按下文核对加载与调用结果 |
 | Skill Hub 挂载 | 真实控制面完成发布/审核/安装/Agent Version 绑定后，Worker Applied 与 Runtime 目录修订、按需读取和真实工具结果均绑定同一 Skill Version；同步、撤销、升级、回滚、重启和重复提交均保留可回读状态 |
 
 显式 Skill 调用的加载回执验收使用同一浏览器会话。选择一个固定版本并正常调用后，在调用详情核对三种事实、
@@ -531,7 +536,7 @@ Codex 的 workspace-summary 仍是当前固定安装 Skill 的兼容验收包，
 旧 Store 和兼容组合接管或重连，核对不兼容组合拒绝接管，恢复后原事实仍可回读，且没有跳过未持久化事件、
 重复新增事实或倒退 ACK 游标。同步检查回执和遥测的字段范围。验收口径见 [工程 Spec §11.6.4](SPEC-agent-infra-M1-engineering-architecture.md#1164-重放故障与证据边界)。
 
-[#992](https://github.com/AgoraIO-Extensions/agent-infra/issues/992) 以 [#991](https://github.com/AgoraIO-Extensions/agent-infra/issues/991) 契约评审合入为 native blocker；仅文档完成不签收功能或原票 AC。实施前逐 hunk 交接：Web owner 在 [#192](https://github.com/AgoraIO-Extensions/agent-infra/issues/192) 唯一输入框/时间线消费生成 Client，遵循 [#400](https://github.com/AgoraIO-Extensions/agent-infra/issues/400) 固定 `agent-infra/index.html`、`screens/chat.html` IA，旧 Pilot 及按当前实现生成的变体不作依据；[#482](https://github.com/AgoraIO-Extensions/agent-infra/issues/482) 拥有任务 API/Store；[#508](https://github.com/AgoraIO-Extensions/agent-infra/issues/508) 拥有公共执行/Host/控制恢复；Runtime 原 owner 拥有各 Driver；正式装配归 [#504](https://github.com/AgoraIO-Extensions/agent-infra/issues/504)。本新增能力不反向阻塞这些票，不接管其未完成验收，也不重定义 OpenCode 工具来源或原控制恢复条款。
+[#992](https://github.com/AgoraIO-Extensions/agent-infra/issues/992) 原先依赖 [#991](https://github.com/AgoraIO-Extensions/agent-infra/issues/991) 的契约评审。以下为历史分工，实际入口见 [Web 开发说明](../development/web-ui.md)和[当前认领](SPEC-ai-native-development-workflow.md#53-issue-认领与交接)。当时Web owner 在 [#192](https://github.com/AgoraIO-Extensions/agent-infra/issues/192) 唯一输入框/时间线消费生成 Client，遵循 [#400](https://github.com/AgoraIO-Extensions/agent-infra/issues/400) 固定 `agent-infra/index.html`、`screens/chat.html` IA，旧 Pilot 及按当前实现生成的变体不作依据；[#482](https://github.com/AgoraIO-Extensions/agent-infra/issues/482) 拥有任务 API/Store；[#508](https://github.com/AgoraIO-Extensions/agent-infra/issues/508) 拥有公共执行/Host/控制恢复；Runtime 原 owner 拥有各 Driver；正式装配归 [#504](https://github.com/AgoraIO-Extensions/agent-infra/issues/504)。本新增能力不反向阻塞这些票，不接管其未完成验收，也不重定义 OpenCode 工具来源或原控制恢复条款。
 
 ## 6. 数据归属与标识
 
@@ -949,7 +954,7 @@ Host 拒绝续接、新 Host/旧 Worker 保有 V1 行为、跨版本 Grant 拒�
 
 ### 8.5 实际模型/工具事实与必要审计
 
-四个标准 Driver 在实际模型传输、原生工具开始/结束或受控工具执行边界采集事实；Runtime 文本、整体 Turn 耗时和模型声称执行过的动作均不是采集证据。跨进程事实由 `packages/contracts` 的版本化 Zod Schema 发布，Worker 显式映射领域结果；不从日志反解析，也不直接传原生协议帧。
+标准 Driver 在实际模型传输、原生工具开始/结束或受控工具执行边界采集事实；Runtime 文本、整体 Turn 耗时和模型声称执行过的动作均不是采集证据。跨进程事实由 `packages/contracts` 的版本化 Zod Schema 发布，Worker 显式映射领域结果；不从日志反解析，也不直接传原生协议帧。
 
 每项实际操作具有绑定 Execution 的稳定操作引用，真实的新尝试另有稳定尝试引用；开始、结束、失败或未知事实各有跨重连稳定的 `adapterEventKey`。事实携带操作类别、父操作关联（适用时）、实际时间/已确认耗时、状态及受限失败原因；模型附实际有效模型/配置引用和可采集用量，工具附实际工具标识及受控结果引用。不能确认的字段明确缺失或不适用，不填零或猜测；Connection 关联须满足第 9 节。
 
@@ -1114,8 +1119,8 @@ hook 与强制回调分别处理，原 app-server stdio 继续承担既有业务
 
 #### 8.5.2 Codex 模型切换前置压缩
 
-模型选择、原生补丁范围及产品保证以工程 Spec
-[10.8](SPEC-agent-infra-M1-engineering-architecture.md#108-codex-原生模型传输边界)为准。
+模型选择与前置压缩的边界见工程 Spec
+[10.8](SPEC-agent-infra-M1-engineering-architecture.md#108-codex-原生模型传输边界)。下文描述要验证的行为，原补丁方案已由[官方发行物规则](SPEC-agent-infra-M1-engineering-architecture.md#1011-codex-上游原生补丁与执行屏障)取代。
 Driver 仍只准入本次 Execution 冻结的 B；压缩与后续普通采样都是 B 的真实模型请求，复用
 8.5 的模型 operation/attempt、用量和持久确认，不新增授权用途或第二套事实来源。
 
@@ -1348,7 +1353,7 @@ Platform 在受理、实际投递及数据读取前校验当前 Agent 使用权�
 - API 凭证只在平台入口校验，不送入 Runtime。单个凭证过期/撤销时平台关闭该凭证的访问与订阅，已受理任务继续；同主体另一有效凭证可以按当前权限查询/取消，其他主体不能接管。任务详情、SSE、附件及自身审计匹配提交主体，Owner/责任人无额外内容访问权。
 - 主体禁用或 Agent 使用权撤销时，平台取消等待任务并为活跃执行持久发出系统 stop；RuntimeHost 执行已确认撤权控制后阻止该执行的后续受控命令和模型/工具操作，直到按 8.1/7.3 确认停止或隔离。控制操作独立于调用方权限，已发生效果保留；短期 Grant 不能被用于绕过已接收的停止/屏障。
 - Agent/客户端使用原执行用户或应用在 Connection 独立取得的客户端访问凭据直连 MCP/API；后台执行同样遵守，Pod/workload、Runtime Execution Grant 和平台服务身份均不用于替代 Connection 授权。凭据缺失/失效时拒绝调用，不能回退到 Owner 或应用责任人的身份。平台不代理、签发 assertion、校验 Owner Action policy 或复制 Connection 目录/状态/审计，外部账号原始凭证始终留在 Connection。
-- 关联遵循工程 Spec §13.2：受信工具采集在调用前绑定原 Execution/操作/尝试，只从同一次经认证的 Connection 请求/响应取得 Connection 服务端生成的原调用引用，并在 Connection 自身授权下核实主体、操作及原记录与本次请求一致。采集证据随 8.5 的事实可靠保存，平台只接收关联引用和核实状态，不接收 Connection 客户端凭据或调用记录副本。Runtime 摘要、自报 callId、模型转交的真实引用、签名或任意相同字符串都不能独立建立绑定；同主体/Agent 的其他 Execution 调用也不得被重绑。响应丢失时仅沿原操作查询核实，不重发工具操作；缺失/未知如实展示。两侧分别在受控 API/页面查询，关联不授予权限；Connection 的引用返回/核实接口及 OAuth/LDAP/Grant 协议由其 HLD 维护。
+- 关联遵循工程 Spec §13.2：受信工具采集在调用前绑定原 Execution/操作/尝试，只从同一次经认证的 Connection 请求/响应取得 Connection 服务端生成的原调用引用，并在 Connection 自身授权下核实主体、操作及原记录与本次请求一致。采集证据随 8.5 的事实可靠保存，平台只接收关联引用和核实状态，不接收 Connection 客户端凭据或调用记录副本。Runtime 摘要、自报 callId、模型转交的真实引用、签名或任意相同字符串都不能独立建立绑定；同主体/Agent 的其他 Execution 调用也不得被重绑。响应丢失时仅沿原操作查询核实，不重发工具操作；缺失/未知如实展示。两侧分别在受控 API/页面查询，关联不授予权限；Connection 的引用返回与核实接口、OAuth、LDAP 和 Grant 协议由独立服务维护，见[产品边界](../prd/PRD-connection-M1.md#3-系统边界)。
 - `self-managed` 使用平台身份入口时，自定义 Agent 服务端只信任 Auth Gateway 传递的短期签名上下文并负责校验；浏览器身份字段不能改变最终身份。该上下文不创建 Platform Conversation、Execution 或 Execution Grant。
 
 ### 9.1 Codex 独立 Connection consumer profile
@@ -1434,7 +1439,7 @@ native 与 Node Bridge 的同 UID 文件/内存读取隔离。Linux syscall 过�
 
 Runtime callback/client 准备层只校验受信投影和原执行绑定，不签发 Connection token、
 不注册 ConsumerInstance、不替服务端验证当前 Grant；内部 slot/clientId 也不构成授权。
-执行期文件访问由可信 Worker 经 Platform 文件服务签发独立对象级授权，RuntimeHost 消费 `FileAccessGrantV1` 并通过平台认证数据面传输；旧 Execution Grant 仅保留输入附件读取范围。结果必须在对象确认和文件记录提交后才能引用。签发、audience、当前授权、代次、重放及撤权以 [工程 Spec 文件条款](SPEC-agent-infra-M1-engineering-architecture.md#154-文件) 为唯一权威；Driver 不持有对象存储凭证。
+执行期文件访问由 Platform API 文件授权服务核实原执行和服务身份后签发独立对象级授权，受信 RuntimeHost 客户端消费 `FileAccessGrantV1` 并通过平台认证数据面传输；旧 Execution Grant 仅保留输入附件读取范围。结果必须在对象确认和文件记录提交后才能引用。签发、audience、当前授权、代次、重放及撤权以 [工程 Spec 文件条款](SPEC-agent-infra-M1-engineering-architecture.md#154-文件) 为唯一权威；Driver 不持有对象存储凭证。
 
 ## 10. Runtime 安全约束
 
@@ -1455,7 +1460,8 @@ Runtime 事件遵循工程 Spec 的[事件保存](SPEC-agent-infra-M1-engineerin
 Linux 的 Codex Native 按[工程 Spec §11.2](SPEC-agent-infra-M1-engineering-architecture.md#112-adapter-部署与-registry-边界)
 接收声明。标准专属 Runtime Pod 由 Worker 签发 Agent/Session 的 HMAC scope，Host 在打开 Driver
 前验证并绑定该 scope；Bridge 为 `container-boundary` 启动固定官方 app-server 并维持
-Provider `workspace-write`。独立 `session-executor` 使用其独立的签名绑定和执行准入。
+Provider `workspace-write`。独立 `session-executor` 保留[原提案](#103-codex-session-独立-executor-提案)的签名约束。
+Paseo 的 Codex 业务会话另用[会话级证明](SPEC-agent-infra-M1-engineering-architecture.md#1354-runtime-driver-直接消费标准-mcp)。
 未识别模式、缺少边界或无效绑定先于原生子进程启动拒绝。依赖退役模式的原 Core Native、
 私有 callback/Connection 引导或恢复及本地 Pi SDK daemon 不再接收新的启动请求。
 命令能力不可用时按工程 Spec §10.14 在执行前拒绝，继续按原授权处理受支持的其余能力。
@@ -1484,7 +1490,7 @@ Worker 只将属于该业务 Session 的资源绑定交给 RuntimeHost 建立会
 
 适用范围与完整边界以工程 Spec
 [§11.2.1](SPEC-agent-infra-M1-engineering-architecture.md#1121-codex-session-独立-executor提案)为准；
-本方案按 #4085 评审后以独立 `session-executor` 模式实现；上文模式保持，目标部署仍须单独验收。
+本方案按 #4085 评审后以独立 `session-executor` 模式实现。[M1 不启用该模式](../adr/0041-propose-credential-free-codex-session-executor.md#状态)。下文保留原实例、排空和兼容要求。
 
 固定 Codex `0.153.0` 的 app-server 保留在控制容器，通过部署固定的
 `CODEX_EXEC_SERVER_URL` 只选择同 Session Pod 的 remote environment。启动前拒绝可覆盖
@@ -1661,27 +1667,25 @@ Executor 实例或传输会话变化使原准入失效；只有原实例/会话�
 原投影 UID/RV 和待处理意图。创建未确认时不能领取；淘汰后须确认原写入结束且原投影不存在
 才释放预算。当前 Pod 无实例证明、证据来自旧 epoch 或业务晋升结果未确认时，实际首个
 业务投递必须拒绝，原占用继续保留。核对已领取 PVC 不会被预留清理器回收。
-单独运行下述 Stop 与实例身份验收。
-
-在目标 ACK 新 lane 按以下步骤取证。
+原方案将 Stop 与实例身份单独验收。以下为当时的 ACK 取证分工，[专项已停止](../adr/0041-propose-credential-free-codex-session-executor.md#状态)。
 
 1. Runtime 负责人随实现交付版本化的 ACK 运维命令
    `node deploy/ack/session-executor-acceptance.mjs` 和验收手册。部署负责人预先固定
    候选镜像、验收 namespace、两个独占合成 Session Sandbox 及窗口期限，签批对应计划。
-   A 用该命令的 `list --plan <计划引用>` 只读取得可选场景和目标，选择下表一个
-   场景 ID 及一个合成目标。sess_fccff4b2 在获准窗口执行
+   原验收方用该命令的 `list --plan <计划引用>` 只读取得可选场景和目标，选择下表一个
+   场景 ID 及一个合成目标。原部署方在获准窗口执行
    `run --plan <计划引用> --scenario <场景 ID> --target <合成目标引用>`，
-   保存返回的运行引用。现场写入和容器 exec 只由 sess_fccff4b2 执行。命令核对
+   保存返回的运行引用。现场写入和容器 exec 只由获准的原部署方执行。命令核对
    计划及目标的当前归属与 fence，只允许下表固定场景及批准的合成目标。
-2. A 使用同版本命令的 `read --plan <计划引用> --run <运行引用>`，经部署批准的
+2. 原验收方使用同版本命令的 `read --plan <计划引用> --run <运行引用>`，经部署批准的
    只读运维身份回读已持久化的脱敏回执。回执从原启动或原 Stop 的受信记录投影，
    携带运行引用、场景 ID、目标绑定、原启动引用、绝对期限、首次拒绝时刻、固定原因，
    以及就绪、工具准入和排空证明状态。已受理 Stop 另回读原 Stop 引用、屏障、占用和
    后继 Turn 准入状态。缺失证据标记待核实，尚未创建的 Execution 标记不适用。
    `read` 全程只读，依计划鉴权和精确目标范围返回回执，排除身份材料、原始日志、
    用户正文与路径。重复读取核对同一原记录。
-3. 已受理的合成业务由 sess_fccff4b2 通过原业务入口
-   `POST /api/v1/conversations/:conversationId/stops` 提交原 Stop。A 使用
+3. 已受理的合成业务由原部署方通过原业务入口
+   `POST /api/v1/conversations/:conversationId/stops` 提交原 Stop。原验收方使用
    `GET /api/v2/conversations/:conversationId/executions/:executionId` 读取执行状态，
    按同一 Execution 和原 Stop 对照业务状态与脱敏回执。启动失败且未创建 Execution
    时，使用第 2 步的启动回执完成验收。
@@ -1795,7 +1799,7 @@ Store 按原绑定提交 CAS，以数据库时钟检查证据在提交时仍有�
 `POST /internal/runtime/v1/session-promotion/turns` 的 V1 envelope
 `{schemaVersion, turn, promotion}`。`turn` 使用现有
 [RuntimeSubmitTurnTransportV4](../../packages/contracts/src/runtime/host-v4.ts)，
-沿用 V4 受认证且保密的传输。原始 Relay Key 仅在现有 `turn.privateKeyField` 和执行内存中
+沿用 V4 的[传输和服务认证边界](#41-内部-runtime-service-映射)。原始 Relay Key 仅在现有 `turn.privateKeyField` 和执行内存中
 使用。Worker 以部署签名 key 签发 `promotion`，用途与 JWS 类型固定为
 `session-promotion-use-v1`，audience 为 `runtime_host_session_promotion`。
 签名覆盖原晋升回执引用和摘要、已提交的领取和 allocation 引用、真实主体与渠道、
@@ -1848,6 +1852,10 @@ ready、晋升和首次业务投递。保留原意图、领取记录、PVC 和�
 
 ## 11. 验证
 
+以下是原有各绑定的验证案例。1.0 只核 Codex 和直接依赖的共用路径，
+按[模板验收](../prd/PRD-agent-platform-M1.md#10-模板验收)逐项判断，
+不得用其他模板、旧 Native 或 p3 的结果替代正式新会话证据。
+
 ### 11.1 通用 Runtime 与 Driver 验证
 
 Session-owned Sandbox 的 P0 验收须从 Web、企微和 API 三入口分别为同一 Agent 建立两个
@@ -1860,16 +1868,16 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
 文档合并仅冻结契约，不表示上述隔离或 P0 真实环境验收已完成；唯一交接见
 [Sandbox ADR](../adr/0017-session-owned-sandbox-isolation.md)。
 
-- 四个标准模板运行同一 Conformance Suite：Session 创建/恢复、带 Execution 级有效模型选择的 Turn、流式事件与按已确认游标重放、停止、状态和 capability。
+- 受测标准模板复用 Conformance Suite：Session 创建/恢复、带 Execution 级有效模型选择的 Turn、流式事件与按已确认游标重放、停止、状态和 capability。
 - Codex 思考过程验证覆盖：原始推理与推理摘要通知映射为 `reasoning` 事件，并与正文增量保持同批与到达顺序；`encrypted_content` 和签名不输出；回答正文、任务输出与企微答案不含思考内容；V1 SSE 与 Task 投影跳过该事件但推进游标；跨用户、跨 Agent 读不到思考过程；推理中出现的凭证片段被模型传输拦截。真实验收在固定环境用提供原始推理的模型完成 Web 与企微链路。
-- 四模板分别以真实镜像、Driver 与 Relay 模型链路验证可申请状态；未就绪项显示受限原因并拒绝申请。合成目录、`/v1/models` 可见、Fake Driver 或单个模板通过不证明其他模板就绪。
+- 按受测模板的真实镜像、Driver 与 Relay 模型链路验证可申请状态；未就绪项显示受限原因并拒绝申请。合成目录、`/v1/models` 可见、Fake Driver 或单个模板通过不证明其他模板就绪。
 - 标准模板 Key 契约覆盖同 Agent 的 Alice/Bob 使用不同个人 Key、Web、企微、个人 API 与应用 API、Eval 的费用归属、缺失/失效/额度不足不回退、Owner 清单与个人 Key 实际权限不一致的调用失败、Key K1→K2 替换后的新旧执行分离、Relay 撤销 K1、Worker/Pod 重启后同版本恢复，以及跨主体、Agent、Execution、渠道/用途和 Grant/fence 的负向替换。OpenCode/Pi 还须以同一模型的相邻执行验证旧 native handle 退役、新 Key 实际生效和原 Session 连续；旧 handle 排空失败必须拒绝。证实 Key 原值不进入 Pod env/Kubernetes Secret、持久状态、日志、事件、错误或普通查询。
 - API 与 Store/Worker 组合验证用户/应用任务的受理、默认新会话幂等、显式续接、同会话排队、不同会话容量、启动/更新等待、满容量受理前拒绝、等待到期及重启后原顺序/期限恢复；Web 仍可合法补充指令且新 Turn 不插队，停止/停用/故障不能由提交任务绕过。
 - 执行中消息按工程 Spec §12.5 验证：Web/API 默认保持，渠道 interrupt/steer/queue 策略与 capability 为真、为假的 Driver 下打断、补充、排队与繁忙分支；Codex `turn/steer` 的 accepted、明确拒绝转入排队、超时或断连保持 unknown 且不重复提交、同一 `messageId` 重放返回原结果；排队容量与期限、位次、撤回与认领竞态，受理拒绝不产生 stop，连续 `/new` 跨轮次前驱条件、旧内容关闭但真实事件继续保存，以及停止、unknown、重启、撤权和会话不可用后的收敛。
 - 取消故障注入覆盖等待与认领并发、API/Web 同时受理、Agent 启动/更新/停止/停用/故障与准入/实际发送竞态、投递前后崩溃、旧 Worker 迟到提交、unknown、停止未确认与自然完成竞态、停止确认超时及重启/重复取消不延长期限、代次隔离和等待任务收敛；必须证明旧 Turn 无剩余副作用才启动下一任务，不能用超时/换 executionId/新 Session 掩盖不确定结果。
 - API 授权负向验证主体类型/ID、Agent/Conversation/Execution 替换、应用冒用责任人权限、Owner/责任人读取/订阅/取消他人任务。凭证失效关闭旧流但任务继续，同主体新凭证可访问；主体撤权取消等待/活跃任务并阻止后续受控操作，两种失效不得混同。
-- 四模板逐一用真实模型与受控工具操作验证开始/终态/耗时/实际选择/可得用量及原执行关联；摘要、自报 callId、缺失字段、零耗时推断不能冒充事实。Connection 直连与两侧独立鉴权按上位 Spec 验证，覆盖同主体/Agent 的跨 Execution 真实引用调换、伪造响应及丢响应后的只读核实；原生核心 conformance 通过不替代整装验收。
-- 四模板的 Session Sandbox 原生工具（[8.5.4](#854-session-sandbox-原生工具)）各用真实镜像、Host/Driver 与模型链路验证：
+- 用目标模板的真实模型与受控工具操作验证开始/终态/耗时/实际选择/可得用量及原执行关联；摘要、自报 callId、缺失字段、零耗时推断不能冒充事实。Connection 直连与两侧独立鉴权按上位 Spec 验证，覆盖同主体/Agent 的跨 Execution 真实引用调换、伪造响应及丢响应后的只读核实；原生核心 conformance 通过不替代整装验收。
+- 所验模板的 Session Sandbox 原生工具（[8.5.4](#854-session-sandbox-原生工具)）各用真实镜像、Host/Driver 与模型链路验证：
   - 正向：各模板在本人 Conversation 内真实编辑文件、列举与搜索目录；支持 Shell 的路径另验
     `ls`、`find`、脚本和后台命令。工具事实可见，单次工具失败按工具结果处理。
   - 停用入口：Claude、OpenCode 与 Pi 依赖退役命令入口的 Shell 显示不可用。在真实 Host/Driver
@@ -1922,7 +1930,7 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
   开始和结果/失败/取消；覆盖内部新尝试、重用 tool ID、跨主体/Execution、回执丢失与结果
   保存失败、原 Session 重启和控制端隔离。验证源码/target/artifact 与覆盖清单、旧终态
   读取和 active/unknown 兼容；合成敏感哨兵不进入事实、错误或遥测。Fixture 只证明其受控
-  路径，四模板真实模型/Connection、V4 Key 和 Worker 事务验收继续逐项完成。
+  路径。真实模型、Connection、V4 Key 和 Worker 事务均在实际授权范围内逐项验证。
 - 官方扩展替代边界另外验证同参数并发请求的原 Execution/attempt 绑定、旧 slot/请求重放、
   伪造回执、可写配置替换及原工具绕过。intent 保存或授权失败时真实 I/O 为零；实际 I/O
   完成但 terminal ACK 扣留时，后续模型请求为零，释放 ACK 后才能继续；结果已保存后断连
@@ -1941,7 +1949,7 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
 - 标准 MCP/OAuth/PAT 路径按 [§9.1](#91-codex-独立-connection-consumer-profile) 与 [Connection HLD §5.2](HLD-connection-M1.md#52-consumer-与-instance)、[§7](HLD-connection-M1.md#7-mcpapi-调用流程)、[§8](HLD-connection-M1.md#8-幂等与线性化) 和 [§13](HLD-connection-M1.md#13-pilot-验收与成功声明) 验证 token 当前主体/实例、user/application + Agent 选择、工具子进程不可读取、独立撤销、跨实例隔离、幂等和未知不重放；缺 token 不回退 Owner 或共享凭据。profile 明确要求 sender constraint 时另验持有证明，准备层或 token 签发通过不替代真实运行。
 - 可信关联另验同次实际请求/响应、服务端原调用、跨 Execution/attempt 替换、丢响应与只读核实；缺失保持未核实，标准 token 接入不能代签关联。
 - Driver 直接标准 MCP 路径另验固定官方 dynamicTools/server request 的真实等待、受保护 Host 的文件/内存/FD 与诊断拒绝、原安装选择、每次真实发送、结果保存及 ACK；结果保存失败、unknown WRITE 已保存但未核实或 stdio 断连，均不得释放原执行继续推理。覆盖同 UID 工具、旧修订、跨主体/Agent/Sandbox、未知 WRITE、崩溃、撤销与原操作只读恢复，fixture 与真实 Connection/Provider 证据分别记录；通过不外推 native MCP 或其他原生工具。
-- 四个模板的 Connection 验收各自独立，声明点见工程 Spec §13.5.4。原路径的 Claude 验 SDK 进程内 MCP server 的真实
+- 各绑定的 Connection 验收独立，声明点见工程 Spec §13.5.4。以下是原多模板方案的历史对照。原路径的 Claude 验 SDK 进程内 MCP server 的真实
   tool 调用、原生 CLI 子进程环境与配置不含 Connection 材料、unknown WRITE 时原生 owner 被封闭；OpenCode
   与 Pi 验真实固定版本的 loopback bridge（bearer 过期与重放拒绝、无 bearer 拒绝、token 不进原生
   配置或日志，支持的工具子进程不继承 bearer，停用的 shell 在 spawn 前拒绝）。每个模板另验授权前
@@ -1958,13 +1966,13 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
 
 #### 11.2.1 Paseo stdio 候选验证
 
-[§3.1.1](#311-paseo-stdio-预览候选) 的四个模板各自验证下列条件。复用现有模块和测试入口，
+[§3.1.1](#311-paseo-stdio-预览候选) 的 Codex 候选按下列条件核对。复用现有模块和测试入口，
 按原生版本、镜像、配置与会话标识记录每项成功、拒绝或未核实的证据。区分三个层次。
 
 | 层次 | 证据要求 |
 | --- | --- |
 | 本机隔离验证 | 使用受控数据复核原操作、当前许可、协议边界、实际发送计数、持久记录和失败分支。列明模拟的模型和业务端点，保留旧路径的独立对照 |
-| 正式 Linux 镜像 | 在各受支持的最终产物及目标放置上，使用真实固定 SDK、专用 daemon、内置 Harness、真实原生进程和镜像内唯一本地入口。逐款核实初始化、目录、本次原生工具请求和响应的双向传输、请求计数、关闭及资源清退；模型和业务端可用隔离应答端 |
+| 正式 Linux 镜像 | 在各受支持的最终产物及目标放置上，使用真实固定 SDK、专用 daemon、内置 Harness、真实原生进程和镜像内唯一本地入口。核实目标的初始化、目录、本次原生工具请求和响应的双向传输、请求计数、关闭及资源清退；模型和业务端可用隔离应答端 |
 | p3 现场 | 仅在 [#5810 的现场 AC](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 签收实际部署、真实员工、模型、命令、Skill、外部只读结果、撤回与回退。关闭规格或合入实现、镜像通过和模拟原生进程均不能签收 |
 
 | 归属与测试入口 | 必须验证的结果 |
@@ -1976,25 +1984,24 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
 | 同目录的 `standard-mcp-client`、`dynamic-connection`、`session-runtime-driver` 及同名测试 | 覆盖标准安装、授权前拒绝、同会话授权后可用、撤权、陈旧或不唯一请求、安装变更、跨主体、Agent、Connection 或执行替换、伪造及超限帧。注入重复、迟到、断连、丢响应、确认失败和重启，逐次核对实际发送次数、持久屏障、ACK、封闭与原操作只读恢复 |
 | `apps/web/src/features/conversation/conversation-capability-receipt.test.tsx`、`tests/ack-native-command-readback.test.mjs` | 分别回读原生受理、字节校验、实际加载、调用状态和真实业务结果。刷新、重连及重复提交不产生第二次执行。证据缺失显示对应未核实项 |
 
-p3 按工程 Spec 的[限定通道核验](SPEC-agent-infra-M1-engineering-architecture.md#p3-四款候选的通道核验)记录
+p3 按工程 Spec 的[限定通道核验](SPEC-agent-infra-M1-engineering-architecture.md#p3-codex-候选的通道核验)记录
 真实运行与连接实例的会话级对应。[原生启动归属核验](https://github.com/AgoraIO-Extensions/agent-infra/issues/5957#issuecomment-7902419824)
 另记为未通过，保留原保护和独立对照；通过 p3 实调不改变该结论。
 
-p3 使用专用测试员工和具名 Agent，从真实员工 Web 逐模板在同一会话验证以下操作。
+p3 使用专用测试员工和具名 Codex Agent，真实登录 Web 后在同一新会话验证以下操作。
 
 1. 核对同槽成功的部署工作流与写入回执、实际 Helm revision、应用提交、模板、运行镜像摘要、Provider
    和原生版本。核对候选确实启用，原默认目录与无关入口按原规则工作。
-2. 四款各自在同一候选会话完成真实模型回合，再继续目录发现、原生命令、固定 Skill 和只读 Connection。
+2. 在内置 Codex 完成真实模型回合，再验证目录发现、原线程 `/compact` 的手动压缩事件、模型回执和后续回复，以及带参 Skill 和获准的只读 Connection 调用。
    将每次 Web 提交关联到该次 Execution 经 API、Worker、RuntimeHost、Paseo SDK、私有 daemon 与
    原生 Harness 的实际处理，以及原操作和持久事件。实际调用模型的回合按
    [工程 Spec §11.6 的完整接收判据](SPEC-agent-infra-M1-engineering-architecture.md#模型请求的完整接收)
-   核对本次完整请求和同次响应。按能力合同无需模型的命令（如 Pi 的 `/autocompact off`）核对本次原生
-   关闭确认等应有的原生效果，并以受保护模型传输的同一 Execution 计数证明零模型调用。每项按自己的
+   核对本次完整请求和同次响应。每项按自己的
    Execution 取证，不借用同一会话的其他回合证据。
 
    按 [§5.3 候选矩阵](#paseo-stdio-候选的命令与-skill) 和 [§5.4](#54-独立验收与实施交接)
    核对目录、原生命令与效果、固定 Skill 和新参数。分别回读原生受理、字节校验、实际加载、工具调用与
-   外部结果。缺少加载证据时保留“未核实”及原因。菜单、普通回复和平台完成只作各自的显示或状态证据。
+   外部结果。缺少加载证据时保留“未核实”及原因，不签收 Skill 生效。菜单、普通回复和平台完成只作各自的显示或状态证据。
 3. 核对原标准安装、当前授权、原生回合唯一请求与原操作和尝试、实际发送次数、持久确认与 ACK。
    只执行已授权的最小只读动作。取同次认证响应的原调用引用，在 Connection 的独立授权入口核对
    原主体、ActionVersion、请求摘要和真实结果。每次操作沿自己的 Execution 取证，缺证保留未核实。
@@ -2020,7 +2027,7 @@ RuntimeHost 在 M1 中是 Agent Infra 的内部深 Module，同时作为未来�
 ### 12.1 Module、Interface 与依赖方向
 
 - `apps/agent-runtime-host` 保持薄入口，只处理进程启动、依赖装配、配置读取和 HTTP/SSE 协议接入；Runtime 生命周期、Session mapping、Driver 选择、事件归一化、fence、恢复和错误语义属于 `packages/agent-runtime`。
-- worker-facing HTTP/SSE 是外部 Seam。其业务 Interface 包含平台 ID、命令、经过当前 Execution Grant 授权且按 Runtime 输入 Schema 校验的用户内容或短期附件引用、Execution 已固化的版本化有效模型选择和 Key 版本引用、fence、capability、状态和规范化事件。模型选择与用户消息输入分离，不包含 endpoint 或默认解析信息；标准模板 Key 原值仅经独立受认证且具传输保密的执行私有字段交付，不进入业务 Schema、Grant、持久请求摘要或响应。Host 不通过引用回读 Platform DB 或 Connection DB；Grant 的权威结构和校验规则见工程 Spec 的[服务端授权上下文](SPEC-agent-infra-M1-engineering-architecture.md#93-服务端授权上下文)，Host 必须在读取附件或产生 Runtime 副作用前验证其签名、签发方、audience、有效期，以及 Agent、Conversation、Execution、附件引用和操作绑定，不能信任单独提交的身份或对象 ID。Native Session ID、stdio、ACP method、vendor 配置对象和原生事件不能跨出 RuntimeHost。
+- worker-facing HTTP/SSE 是外部 Seam。其业务 Interface 包含平台 ID、命令、经过当前 Execution Grant 授权且按 Runtime 输入 Schema 校验的用户内容或短期附件引用、Execution 已固化的版本化有效模型选择和 Key 版本引用、fence、capability、状态和规范化事件。模型选择与用户消息输入分离，不包含 endpoint 或默认解析信息；标准模板 Key 原值仅经受认证请求的执行私有字段交付，传输范围见[§4.1](#41-内部-runtime-service-映射)，不进入业务 Schema、Grant、持久请求摘要或响应。Host 不通过引用回读 Platform DB 或 Connection DB；Grant 的权威结构和校验规则见工程 Spec 的[服务端授权上下文](SPEC-agent-infra-M1-engineering-architecture.md#93-服务端授权上下文)，Host 必须在读取附件或产生 Runtime 副作用前验证其签名、签发方、audience、有效期，以及 Agent、Conversation、Execution、附件引用和操作绑定，不能信任单独提交的身份或对象 ID。Native Session ID、stdio、ACP method、vendor 配置对象和原生事件不能跨出 RuntimeHost。
 - Runtime Driver 是内部 Seam。共用的 Paseo SDK 会话适配、过渡期原有 Driver 和自定义 Agent 的 ACP 适配遵循同一接口。Driver 只能由已部署且校验通过的标准模板 Registry 或自定义 Agent Manifest 固定绑定，不能由请求方选择或覆盖。上游差异只能留在对应 Adapter 内，不能通过条件分支扩散到 Host Client 或产品调用方。
 - `packages/agent-runtime` 只能依赖 Node.js/TypeScript 标准能力、经过批准且版本固定的 runtime/protocol library，以及 `packages/contracts` 中的 Host/Driver 契约。它不能依赖 `platform-core`、`platform-store`、`identity`、Connection Module、`kubernetes-runtime`、Web/Channel 或应用入口。
 - Platform 主体/Agent 授权在 RuntimeHost 外解析；Host 只消费当前 Runtime Grant 和已裁剪 capability。Connection 独立校验自己的客户端身份与授权，Host 不代替 Connection 作结论，也不能读取 IdentityAdapter、Platform DB、Connection DB、部署解密 keyring 或 Kubernetes API。
@@ -2037,7 +2044,7 @@ RuntimeHost 在 M1 中是 Agent Infra 的内部深 Module，同时作为未来�
 
 - M1 不创建独立开源仓库，不发布公共 npm package，不选择开源 license，也不承诺公共 SemVer 或跨仓支持周期。
 - M1 不为未来开源增加本机 Desktop daemon、通用远程 daemon、ContainerLauncher、调度器、通用 warm pool、动态 Driver/plugin registry 或任意 persistence/transport 抽象。用于新会话启动的有界预留实例只消费[工程 Spec §10.1.1](SPEC-agent-infra-M1-engineering-architecture.md#新会话预留实例)；固定最终身份，领取前没有业务 Session 或 Execution，领取后沿原 Host/Driver 准入，不新增通用身份重绑或跨会话原生进程复用接口。
-- M1 不因为潜在抽取而改变 PRD、四个标准模板、Platform/Connection 授权、Kubernetes 部署、平台历史权威或现有验收范围。
+- M1 不因为潜在抽取而改变 PRD、模板范围、Platform/Connection 授权、Kubernetes 部署、平台历史权威或现有验收范围。
 - 只有出现 Agent Infra 以外的真实 consumer、内部 Interface 经多个上游升级保持稳定，并完成独立安全、维护和供应链评审后，后续决策才能批准抽取。
 
 ## 13. 上游复用与非目标

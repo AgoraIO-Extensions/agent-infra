@@ -21,4 +21,4 @@ Browser action request 在存在受控 execution seam 时携带一个不可变 b
 - Worker/Host 可在恢复前核对 readback record 的 Execution binding。
 - actionId-only 与 idempotency-key readback 保持同一 terminal record。
 - 跨主体、跨 Execution、跨 generation 或 fence 的回读稳定拒绝。
-- 真实持久恢复、Pod/Host 重启和四模板验收仍需由后续 Issue 完成。
+- 真实持久恢复与 Pod/Host 重启另行取证。原四模板验收计划不扩大[当前发布范围](../prd/PRD-agent-platform-M1.md#4-标准模板)。

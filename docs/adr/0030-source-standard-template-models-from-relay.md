@@ -4,6 +4,9 @@
 
 已采纳。产品决定由 Owner 在 [#3115](https://github.com/AgoraIO-Extensions/agent-infra/issues/3115) 中确认，实现归属同一 Issue。取代 [ADR-0026](0026-show-model-reasoning-as-conversation-content.md) 决策 7 中“随镜像追加模型条目”和 `codexModelProfiles` 的部分。
 
+历史提交中的“ADR-0029 模型来源”已[更正编号](https://github.com/AgoraIO-Extensions/agent-infra/pull/3136)。
+现存 [ADR-0029](0029-reject-turns-on-acceptance-unknown-native-session.md)讨论的是原生会话受理不明。
+
 ## 背景
 
 [平台 PRD §8.1](../prd/PRD-agent-platform-M1.md#81-owner-配置) 要求 Owner 从默认 Key 在 Relay 可见、且与模板兼容的模型中选择。实现中，`/models` 返回结果之后还要经过三份写死的清单：

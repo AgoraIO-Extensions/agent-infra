@@ -49,8 +49,7 @@ Agent Runtime 或 Connection 的运行职责。
 - Issue Gate 直接使用 GitHub Actions 原生 job 结果，不调用 Check Run 写接口。
 - `main` 唯一的 required status check 是 GitHub Actions App `15368` 的 `PR Gate`。
   GitHub 另行要求所有 review thread 已解决。看到 `All comments must be resolved` 时，处理并解决相应讨论。
-- 删除无人值守开发和旧 Reviewer 专用 Secret、Variable、workflow 与运行配置。PR-Agent
-  凭证及普通 CI/Auto-merge 的必要凭证保留。
+- PR-Agent、CI 和遗留自动合入的撤销检查各用自己的最小权限。旧开发与评审角色不参与派单或合入。
 
 ## 5. Issue 契约
 
@@ -112,8 +111,8 @@ GitHub native issue dependencies 是依赖权威，正文 `Blocked by` 作为投
 required、skipped 和 reason；跳过不等于通过。开发、重试和修复由人或其监督的本地 Agent 执行，
 GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 
-经授权的工作按 [AGENTS.md](../../AGENTS.md#交付方式) 分派。旧巡检和 Daily 验收定时任务按
-[#6017](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017) 保持停用。发现新事件不授予接管、部署或合入权限。
+经授权的工作按 [AGENTS.md](../../AGENTS.md#交付方式) 由 Orca 接续。仓库内的旧巡检和 Daily 验收调度已停用。
+[Daily Gate](#722-daily-gate-与回归样本)只验证提交。发现新事件不授予接管、部署或合入权限。
 确需交接时先核实授权，再按 [§5.3](#53-issue-认领与交接) 变更认领。
 一次性例外须取得负责人确认，写在对应 Issue 正文的
 「已定 / 不做」，不写进本 Spec；skill 的默认行为不能改变本仓库的 Issue → 实现与验证 → PR 流程。
@@ -122,8 +121,8 @@ GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 
 ### 7.1 PR 内容
 
-PR 正文包含唯一的主 Issue 引用：非现场 AC 均有证据时使用 `Closes #<primary issue>`，合并即关闭 Issue；
-仅交付部分代码时使用 `Refs #<primary issue>`，合并不关闭 Issue。两种写法均通过相同的 Issue Gate，
+PR 正文包含唯一的主 Issue 引用：非现场 AC 均有证据且符合[关闭条件](#102-现场-ac-签收与版本回归)时用 `Closes #<primary issue>`。
+只交付部分范围或仍须保持开放的现场 Issue 用 `Refs #<primary issue>`。两种写法均通过相同的 Issue Gate，
 说明问题、最终改动、AC evidence、验证结果和必要的人工验证。primary Issue 必须在 PR 之前创建；
 Issue 可以在 PR 创建前后处于 open 或 closed，
 只要它仍是有效的非 `wontfix` Issue。一个 Issue 可以由多个 PR 交付，后续 PR 继续引用同一 primary
@@ -147,7 +146,6 @@ PR 创建、重新打开或推送新提交时，GitHub 按各 workflow 的
 当前 head 最近一次 CI 的 `PR Gate` 尚未开始时不处理，已开始或已结束时等该运行结束，只重跑 `PR Gate` 这一个
 job，其余 job 保留上一次的结果；`PR Gate` 没有成功或失败结果时不重跑。修改 base 分支后推送新提交，或关闭
 再打开 PR，以重新校验。
-从旧 main 分出的 PR 也可以在原有 head 上运行属性测试。
 
 Issue Gate 的认领检查读取主 Issue 评论的全部分页；交接评论读取失败时 fail closed。认领不一致时
 失败描述说明当前会话和交接方法，并按固定类别计数被忽略的认领评论，不输出评论正文或用户名。
@@ -234,21 +232,16 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
 - PR-Agent 不维护自定义 Analysis/Publisher、primary Issue 输入、增量 scope、receipt、Coverage、
   recorder/shadow、代理或派生镜像。原生 token 裁剪、文件过滤、分块、空结果与失败提示均由
   上游负责；评论存在不代表完整覆盖，也不保证每种超限情况都能发布“请拆分 PR”。
-- PR-Agent 是辅助评审，不提供 required Coverage Check。移除分支保护中的
-  `Automated Review Coverage` required context，不把失败改写为成功；CI、Issue Gate 和
-  required conversation resolution 保持原样，人工 Approve 不是合并条件。
+- PR-Agent 是辅助评审，不能用它替代 CI、Issue Gate 或讨论解决。它不提供独立的 required check，
+  项目仍要求原负责主会话核实同一 head 的评审结果。
 - PR-Agent 不 Approve、不 Merge、不修改 branch/label，也不解决自己的线程。PR-Agent
   原生讨论由原负责主会话逐条处理。需要改的交原开发修复并复验，不改的回复理由后标为已解决。其他作者的讨论
   留给人处理。合入前确认 PR-Agent 对当前 head 的评审已完成，合入顺序见 [§9](#9-合并)。
   不接入自定义 repair 或 Workflow Outcome 通知。
-- 迁移时移除旧 required context 并回读剩余 Check 的 App 绑定。工作流替换合入后，用默认分支
-  重新启用 `pr-agent-review.yml`，再使用后续测试 PR 核验自动 Review/Suggestions 和两个评论命令。实现 PR 的静态检查不替代
-  hosted 发布证据。
 
 ### 7.4 人工处理标记
 
-自动化不能覆盖真实环境、视觉、权限或外部系统验收时，写成主 Issue 的现场 AC（[§5.1](#51-issue-创建与确认)），
-由独立验收 Worker 按 [§10.2](#102-现场-ac-签收与版本回归) 验证。需要人工处理时在 PR 正文写清内容并添加 `ready-for-human`。该标签表示事后人工处理或验证的可见标记，不触发 workflow，不产生 required
+只有符合 [§5.1](#51-issue-创建与确认) 的验证才列为新增现场 AC，由独立验收 Worker 按 [§10.2](#102-现场-ac-签收与版本回归) 验证。需要人工处理时在 PR 正文写清内容并添加 `ready-for-human`。该标签表示事后人工处理或验证的可见标记，不触发 workflow，不产生 required
 check，也不会因添加、移除或新 commit 阻塞合并。事后复核记录不改变人工 Approve 的可选性质。
 
 ## 8. 失败处理
@@ -263,32 +256,54 @@ CI 或实现验证失败时，负责会话查看原生日志和评论，按 [§2
 人工事前评审和 CODEOWNER approval 都不是合并条件。不再逐 PR 派独立代码评审或复审，不等独立 PASS。
 历史结论只作参考，已知缺陷和未解决的讨论仍须处理。项目要求的架构评审、部署授权和现场验收不变。
 
-同仓库、目标为默认分支的非 Draft PR 由原获授权主会话按 [§7.3](#73-automated-pr-review) 核实当前完整 head 的 PR-Agent 结果并处理讨论。
+同仓库、目标为默认分支的非 Draft PR 由原获授权的研发主会话按 [§7.3](#73-automated-pr-review) 核实当前完整 head 的 PR-Agent 结果并处理讨论。
 等待检查时按 [§2.1](#21-五项交付规则) 接续，不登记 auto-merge。换头后重新核实。开发、测试、发布和验收 Worker 不代为合入。
 
-原获授权主会话在合入前回读主 Issue 的有效认领、PR 的完整 head、自动评审结果、讨论状态和全部 required checks。
+合入前复核主 Issue 的有效认领、PR 来源、完整 head、自动评审结果、讨论状态和全部 required checks。
+本机受保护入口核对当前原生线程与认领和 PR 来源一致。普通仓库主会话与研发 Bot 的原 Home 或原群席
+按各自的[身份与工作区检查](../agents/development-harness.md#codex-hooks)办理。子 Worker 交回结果不转移合入权。
 PR 写 `Closes` 且主 Issue 仍有未勾选的现场 AC 时，先给主 Issue 加 `acceptance:pending`。
-条件全部满足后执行 `gh pr merge <PR> --squash --match-head-commit <已核实的完整 head SHA>`。
+条件全部满足后按 `gh pr merge PR_NUMBER --squash --match-head-commit HEAD_SHA` 的格式执行。
+[命令检查](../../scripts/checks/guard.mjs)读取命令原文，须将 `PR_NUMBER` 和 `HEAD_SHA` 直接写成已核实的数字编号和 40 位小写十六进制提交，不能传 Shell 变量。
 GitHub 校验 expected head、required checks 和 required conversation resolution。
 
-原获授权主会话可用 `gh pr merge <PR> --disable-auto` 撤销已有 auto-merge。
+只有符合本机检查的原获授权普通仓库主会话可用 `gh pr merge PR_NUMBER --disable-auto` 撤销已有 auto-merge。
+研发 Bot 的合入授权不含这项撤销权限。
 `auto-merge.yml` 在检测到未解决讨论时异步撤销遗留或人工登记。异步撤销只提供补充防护，
 精确 head 的合入保障由上述原生命令提供。
 
 ## 10. 安全与验证
 
-本节的发布与部署流程适用于 agent-infra 自身的生产与预览部署。
-Agents Anywhere 的 HCI 供应方部署遵循[工程 Spec §21.2.2](SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
+### 部署目标与授权
 
-每份 Release Candidate 记录目标环境或槽位、精确的 App source SHA、镜像 digest、合入 PR 的
-head 和检查回执，以及该 App SHA 的 Daily 回执。Squash 合并通过 GitHub 的 merge commit
-关联 PR head。缺少 Daily 结果时，发布请求复用进行中的运行或触发指定 SHA 的 Daily。
+按[平台 PRD §4](../prd/PRD-agent-platform-M1.md#4-标准模板)收敛 1.0 范围。
+Codex 直接依赖的共享组件、制品完整性、权限、费用归属、隔离、恢复和防重保持。
+存量代码、镜像清单和 CI 仍有多模板覆盖，不据此追加其他模板的业务验证或宣称已通过。
+若入口强制其他模板的预检或申请，在首次额外操作前停下并交原开发，不能挪用额度、改签历史或填入虚假结果。
 
-Release Queue 使用 GitHub Actions concurrency。生产 `deploy`、`rollback`、`accept` 和卷维护
-`agent-volume-apply` 共用一组，新请求可替换同组尚未开始的请求。预览写操作按槽位使用
-`queue: max`，包括该槽位的 `accept`。运行中的写入执行到结束，只读查询独立执行。
-获得槽位后完成该命令所需的镜像准备、验证、审批和环境操作。队列状态从 Actions run 和取消原因回读。
-主会话在等待该环境时继续推进其余工作。
+先按原派单和 Issue「已定 / 不做」确认目标。共用 namespace 或工作流不能互相借用权限。
+
+| 目标 | 适用入口和证据 |
+| --- | --- |
+| [平台上线试点](https://github.com/AgoraIO-Extensions/agent-infra/issues/6015) | 一个账号在已有 `agent-infra` 生产安装上验证[经 Paseo 正式采用的 Codex](https://github.com/AgoraIO-Extensions/agent-infra/issues/5978)。按 [#6001](https://github.com/AgoraIO-Extensions/agent-infra/issues/6001) 和[试点执行手册](../../deploy/ack/runners/PILOT-EXECUTOR.md)，由受保护 main 手动向 [Deploy pilot](../../.github/workflows/deploy-pilot.yml) 只传一个 tag。首装指准备执行器与受控输入，应用原地升级。部署免人工审批，配置独立核准、备份、恢复和独立现场验收仍须落实。 |
+| [p3 Codex 预览](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) | [原组](../agents/development-harness.md#p3-单次发布的双侧核对)只验证 Codex。沿用[普通 V4 预检](SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)，另核实登、命令、Skill、获准只读调用、撤下与恢复。预览的授权、包与实测结果不能替代正式发布。 |
+| [旧生产与预览发布链](https://github.com/AgoraIO-Extensions/agent-infra/issues/4666) | 整组暂停，已有票和回执保留。§10.3、§10.5 描述原流程和仍被复用的组件。只有获准的独立范围可用相应入口，队列空闲、Daily 成功、旧委托或试点进展都不能恢复旧链。 |
+| HCI 供应方部署 | 按[工程 Spec §21.2.2](SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)的独立分工办理。 |
+
+### 版本与队列
+
+调用 [Release admission](../../.github/workflows/release-admission.yml) 的部署按目标绑定 App SHA、镜像 digest、
+合入 PR 的 head 和检查回执、对应 App SHA 的 Daily Gate 回执。Squash 合并通过 merge commit 关联 PR head。
+普通准入可复用进行中或触发指定 SHA 的 Daily。p3 首投核指定原件，复用阶段按[准入实现](../../deploy/release/release-candidate.mjs)
+核对，不能补派。试点按[发布解析](../../deploy/ack/pilot-release.ts)和独立配置选版核对，不套用旧链的候选与审批流程。
+
+试点与旧生产 `deploy`、`rollback`、`accept` 和卷维护 `agent-volume-apply` 共用 `deploy-production` 并发组。
+试点设置 `queue: max`，旧生产请求可替换同组尚未开始的请求。预览除 `status` 外按槽位排队，
+使用 `queue: max`，包含 `accept` 和来源核对。均不取消进行中的写入。
+[queue-status](../../deploy/release/queue-status.mjs) 只汇总旧生产、卷维护和预览记录，不含试点，也未将浏览器来源采样和清理计入槽位写入。
+核对占用须查相关 Actions 原运行、attempt、作业与取消原因。派工、等待与接续由 Orca 负责。
+
+### 工作流权限
 
 - `pull_request_target` 使用默认分支可信代码，不 checkout 或执行 PR head。
 - GitHub 对 public 仓库默认阻断 `pull_request_target`。本仓库用仓库级 Actions 事件策略，只为
@@ -305,7 +320,7 @@ Release Queue 使用 GitHub Actions concurrency。生产 `deploy`、`rollback`�
   验证结束或异常时恢复原开关和事件策略并回读。先将该路径恢复到共用策略并确认生效，再撤除独立策略。
 - Actions 固定完整 commit SHA，Docker Action 固定 image digest；凭证只传给必要步骤。
 - Secret 不写入日志、Summary、评论或 Artifact；产品和生产凭证不进入开发自动化。例外只有
-  [§10.3](#103-生产部署执行器) 的集群内部署执行器、
+  [试点](../../deploy/ack/runners/PILOT-CUSTODY.md)及[§10.3](#103-生产部署执行器) 的集群内部署执行器、
   [§10.3.2](#1032-外部服务管理验收接收端恢复) 的集群内专用验收材料，以及
   [§10.4](#104-标准镜像同步) 的镜像同步推送凭据。边界以各节为准。
 - 修改 workflow、凭证或 required-check 来源后，必须在默认分支生效后验证真实 GitHub 行为。
@@ -355,15 +370,14 @@ Custom 最终镜像与 init 容器组合由原部署入口生成有界不可变�
 新 Issue 链接原 Issue、部署版本和失败证据，安全类失败为 `priority:P0`，原 Issue 不重开，回滚按[失败处理](#8-失败处理)决定。
 环境或前置能力未就绪的下次再验，不算失败。现场 AC 均已通过或转出后移除标签。需要人参与时由上线负责人汇总，只提醒新出现且需用户本人操作的事项。
 
-Issue 关闭 7 天后仍带 `acceptance:pending` 的，由 `acceptance-expiry.yml` 每天移除标签并留言，其中未验的现场 AC 不再跟踪；
+Issue 关闭超过 7 天仍带 `acceptance:pending` 的，由[到期工作流](../../.github/workflows/acceptance-expiry.yml)移除标签并留言。到期不算通过，未验项不再跟踪，
 属于试点环境的能力由试点环境的现场 AC 覆盖。CI、单元测试、本地 Harness、kind 和 fixture 只用于开发验证，不作现场证据。
 
-旧生产 lane（namespace/release 均为 `agent-infra`）冻结在 r176 / v0.1.27。冻结期间 Daily 不派生产发版，也不在旧生产上验收。
-预览槽位与旧生产 `accept` 的操作规则见 [§10.5](#105-预览槽位部署与旧生产验收)。
+按[部署目标与授权](#部署目标与授权)选择验收入口。旧生产冻结时的 r176 / v0.1.27 只标识历史基线，不能当作试点实装版本。
 
 ### 10.3 生产部署执行器
 
-生产 lane（namespace/release 均为 `agent-infra`）的部署由本仓库的部署 workflow 触发，
+本节说明[暂停的旧生产链](#部署目标与授权)。旧生产（namespace/release 均为 `agent-infra`）由 [Deploy production](../../.github/workflows/deploy-production.yml) 触发，
 在 ACK 集群内的临时 self-hosted runner 上运行派单提交的执行器，加载命令需要的 App 源模块和部署仓库的环境配置。
 输入提交按下文「源码传输」与「部署输入」选定。决策背景见
 [ADR-0055](../adr/0055-deploy-production-from-an-in-cluster-runner.md)；部署逻辑与部署仓库的分工见
@@ -448,7 +462,7 @@ Issue 关闭 7 天后仍带 `acceptance:pending` 的，由 `acceptance-expiry.ym
 - **发布通道的回滚恢复**。回滚沿用原历史资格、`production-approval` 和唯一生产写入队列。若目标早于
   专用端口，Plan 将恢复范围及需要滚动 API 一并纳入原审批。Apply 先通过现有 TLS 端口完成前置核对，
   执行正式 Helm rollback 并确认回滚后的 revision 已部署。专用端口随旧声明移除时暂停生产发布。在同一
-  已批准窗口内，集群安装者使用既有安装身份与 kubeconfig 执行已评审的基础设施恢复步骤；这些步骤迁入本仓库之前位于部署仓库。
+  已批准窗口内，集群安装者使用既有安装身份与 kubeconfig 执行已评审的基础设施恢复步骤；具体步骤按该安装采用的私有部署入口核对。
   该步骤只在原代理 ConfigMap 补 TLS 监听、在原 API Deployment 的 TLS sidecar 补容器端口并等待滚动就绪，
   随后在原 ClusterIP Service 补端口。保留回滚目标的 App source、tag、publication ID、原镜像、其余容器字段、
   业务配置和 PVC。
@@ -468,11 +482,10 @@ Issue 关闭 7 天后仍带 `acceptance:pending` 的，由 `acceptance-expiry.ym
   同样取已部署 revision 的源提交。App 源提交必须在受保护 main 的历史中，按下述 App source 校验通过后才加载其中的模块。
   模块路径上的每一级都须是 App 源检出中的普通目录或文件，交给 Helm 的 chart 只含普通文件与目录；执行器为 App 源安装依赖后
   导入两个脚本，核对派单提交调用的函数。模块缺失、越出检出、导入失败或缺少所需函数时以固定错误码拒绝，不改用派单提交中的同名模块：
-  执行器为 `DEPLOY_APP_SOURCE_UNSUPPORTED`，受保护预检工具为 `PREFLIGHT_PROTECTED_APP_UNSUPPORTED`。部署仓库私有入口从
-  `$AGENT_INFRA_CHART_DIR/..` 运行的发布与 Eval 渲染入口仍来自派单提交。私有入口在渲染时从 App 源检出加载标准模板镜像仓库准入
-  `deploy/ack/standard-template-registry-preflight.ts`，预检结果复用时加载容量匹配 `deploy/ack/workload-capacity.ts`，并要求该目录是
-  App 源提交的干净检出；私有入口修改前，这两项门禁随 App 源提交，其修复随新 tag 生效，改为派单提交见
-  [#5530](https://github.com/AgoraIO-Extensions/agent-infra/issues/5530)。
+  执行器为 `DEPLOY_APP_SOURCE_UNSUPPORTED`，受保护预检工具为 `PREFLIGHT_PROTECTED_APP_UNSUPPORTED`。本仓库的[镜像仓库准入](../../deploy/ack/PRODUCTION-TEMPLATE-REGISTRY.md)
+  和[预检容量校验](../../deploy/ack/RUNTIME-PREFLIGHT.md#模板预检缓存状态)在受保护生产调用中取派单提交。
+  App 仍提供渲染与相应的解析依赖。旧私有脚本自己调用的模块按原入口与固定版本核对，
+  [#5530 的判断](https://github.com/AgoraIO-Extensions/agent-infra/issues/5530#issuecomment-7727120323)没有整体切换这些调用。
   受保护预检工具使用 App 源提交渲染的预检 Pod，并按 [§10.3.4](#1034-plan-与-apply-的分工) 与受保护装配比对。
   `status` 与 `rollback` 不从 App 源提交加载模块，`rollback` 的发布检查使用派单提交的 chart。
   派单提交须能读取已发布 App 源的上述模块。不同派单提交的执行器先后读写同一份集群内状态，
@@ -481,8 +494,8 @@ Issue 关闭 7 天后仍带 `acceptance:pending` 的，由 `acceptance-expiry.ym
   请求 SHA；归档索引生成的完整 Git tree 必须匹配该 commit 的 tree，再进入迁移检查与验证。
   不具备可验证签名 payload 的 source 沿用 Git fetch 和 exact HEAD 核对；任何校验失败均拒绝采用。
   生产 Apply 写入、执行 `verify` 并回读已部署的 Helm revision。业务验收按 [§10.2](#102-现场-ac-签收与版本回归) 单独发起。
-  独立 `accept` 使用当前 deployed revision 的源码和发布回执。生产按 [§10.2](#102-现场-ac-签收与版本回归)
-  在 OpenCode、Codex、Claude Code 和 Pi 的固定验收 Agent 上验收。应用身份绑定存于私有部署配置。
+  旧链独立 `accept` 使用当次 deployed revision 的源码和发布回执。按 [§10.5](#105-预览槽位部署与旧生产验收)
+  在原四款固定验收 Agent 上运行 Task 用例。该命令没有 1.0 的单模板 Web 验收语义。应用身份绑定存于私有部署配置。
   通过正式 API 和已授权审计回读核对 Task 的原应用主体、当前权限、模型完成、持久化回复以及实际运行镜像与发布 digest。
   人类 Owner 按现行授权从 Agent 配置核对，关联其有效的 OIDC 登录证据，过期时续期。业务应用主体与 Owner 核验分别记录。
   回执绑定实际版本、App source SHA 和 Helm revision。`subjectCount` 只计通过正式 Task API 核验的业务主体；
@@ -496,9 +509,8 @@ Issue 关闭 7 天后仍带 `acceptance:pending` 的，由 `acceptance-expiry.ym
   从所用提交到当前 `main` 的改动不涉及生产路径时继续，涉及时拒绝，须重新派发生成新 Plan；Plan 核对一次，
   Apply 在写入前再核对一次。分支和不在 `main` 历史中的提交一律拒绝。生产路径为 `agent-infra/values-prod.yaml`、
   `agent-infra/values-generic-chart-prod.yaml`、`agent-infra/environments/prod/`、`agent-infra/.secrets/prod/`、
-  `agent-infra/releases/`，以及迁移完成前仍由部署仓库提供的 `agent-infra/values.schema.json`（渲染入口读取的 values
-  约束）、`agent-infra/deploy.sh` 与 `agent-infra/scripts/`；目录包含其下全部文件。这三项在迁移完成、部署仓库不再提供后
-  移出清单，此后 schema 只来自「源码传输」选定的本仓库 chart。预览槽位按同一规则核对，清单中带 `prod` 的四项换成
+  `agent-infra/releases/`，以及由旧链读取的 `agent-infra/values.schema.json`（渲染入口读取的 values
+  约束）、`agent-infra/deploy.sh` 与 `agent-infra/scripts/`；目录包含其下全部文件。普通预览按同一规则核对，清单中带 `prod` 的四项换成
   该槽位的 `values-<slot>.yaml`、`values-generic-chart-<slot>.yaml`、`environments/<slot>/` 与 `.secrets/<slot>/`，
   其余各项作为共享路径不变。部署仓库变更合入 `main` 前按该仓库规则完成独立评审，
   合入即批准日常配置部署。本仓库的 `version` 只接受 `vX.Y.Z`：tag source 必须在 main，
@@ -553,27 +565,13 @@ Issue 关闭 7 天后仍带 `acceptance:pending` 的，由 `acceptance-expiry.ym
   `agent-infra/runners/` 与 `agent-infra/observability/`。`environments/` 与 `.secrets/`
   只含 `prod` 与 preview 槽位 `p1`–`p5`；测试 namespace、探针和一次性验收 lane 的输入不提交到部署仓库。
   执行器取得「部署输入」固定的部署仓库提交后在回执中列出不符合的条目，不改变部署结论。
-- **部署仓库内容**：私有 helm 仓库的 `agent-infra/` 目录只保存环境数据（`values-*.yaml`、`environments/` 下的环境声明，以及 runner 与监控的
-  values 和各集群声明）、`.secrets/`，以及两类环境适配代码：员工目录源 `environments/<env>/directory-source/`，以及 chart 挂载给 API 与
-  Worker 的环境配置模块：`.secrets/<env>/config/{api,worker}/` 下的 `configuration.mjs` 及同目录辅助模块。部署逻辑、chart，以及 runner 与监控的安装逻辑
-  都由本仓库提供，执行器运行按「源码传输」选定的本仓库提交中的实现。`deploy.sh` 各命令与 `scripts/*.mjs` 改写为 TypeScript；
-  验收用的 `acceptance-display.sh` 与 `accept-viewer.sh` 可保持 shell，`verify-source.mjs` 与 `scripts/vendor/` 随自带 chart 删除。
-  迁入的代码，以及本仓库 `preview-*.ts` 与 chart 中的同类字面量，不写域名、namespace、IngressClass、Registry 前缀或
-  预览槽位等环境取值，改从部署仓库的环境数据读取，p1–p5 都能配置。执行器访问部署仓库所需的凭据位置、执行器身份，
-  以及用来核对部署仓库声明的生产目标，仍固定在受保护代码中。预览槽位的 namespace（`agent-infra-preview-<slot>`）、
-  控制 namespace（`agent-infra-preview-control`）与预览槽位使用的 IngressClass 同样固定在受保护代码中：控制 namespace
-  保存读取部署仓库的凭据（`<slot>-input-source`），在读到部署仓库数据之前就要用到；preview Environment 身份下的
-  status、access 命令按访问审查读不到部署仓库数据；核对 namespace 属于所选槽位的规则本身也只能由受保护代码给出。生产与各预览槽位均渲染本仓库的 chart，回滚使用 Helm 存储的 manifest。
-  - **迁移**按命令分批进行，依次为渲染输入、只读命令、写命令、预检和验收、手工运维命令，最后删除部署仓库入口与
-    自带 chart，并迁移 runner 与监控。每批先在 p1 跑通，再在生产成功运行一次，然后删除部署仓库中的旧代码。不设新旧
-    双跑期，渲染以离线逐字节对比证明新旧一致。迁移完成前，尚未迁移的命令与安装步骤仍由部署仓库
-    `agent-infra/deploy.sh`、`scripts/`、`runners/` 和 `observability/` 提供；`deploy.sh` 与 `scripts/` 不再增加功能，
-    生产发版必需的缺陷修复与迁移后的删除除外。
-  - 迁移后的代码能读取 Helm 历史中所有保留 revision 的部署仓库数据格式；某种旧格式不再被保留的 revision 使用后，
-    删除对它的兼容。
-  - 生产执行器已移除旧 release 首次迁移。部署仓库的 `release-migration.json` 随旧渲染脚本清退。
-    v0.1.7 的 revision 移出 Helm 历史后，删除 v0.1.7 兼容分支与单 Agent 发布绑定及本节对应规则。
-  - 迁移完成后，目录检查同时列出两类环境适配代码以外的可执行文件，仍只写入回执。
+- **部署仓库内容**。环境值、密钥、员工目录源及 API 和 Worker 的环境配置模块留在私有 helm 仓库。
+  通用代码、chart 与测试按对应入口维护。旧链使用上文选定的本仓库模块和仍被调用的私有渲染入口。
+  [整批迁移与删除私有入口的计划](https://github.com/AgoraIO-Extensions/agent-infra/issues/5072#issuecomment-7917863400)已取消。
+  已合入的工具保留，不据此移除私有文件或要求先经 p1 和生产切换。试点使用[核准的私有 chart 和 values](../../deploy/ack/runners/PILOT-INPUT.md)。
+  受保护代码仍固定执行身份、凭据位置和目标检查。预览 namespace 为 `agent-infra-preview-<slot>`，
+  控制 namespace 为 `agent-infra-preview-control`，身份和 IngressClass 沿各槽位合同核对。
+  旧版本与单 Agent 发布绑定的保留条件见[兼容说明](../../deploy/ack/SINGLE-AGENT-RELEASE.md)。
 - **密钥基准**：部署计划与审批复检以「部署输入」固定的部署仓库提交中的 `.secrets/prod/` 预渲染。
   Apply 通过审批并核对输入仍是 Plan 绑定的那一份后，将变更同步到执行器 namespace 的专用 Secret。
   逐文件核对集群回读与基准字节一致后，正式渲染读取回读副本。独立验证按 Helm revision 记录的基准摘要与目录布局读取集群副本，同时恢复该次部署来源的环境配置。专用 Secret 保存当前及可回滚 revision 的基准。
@@ -583,7 +581,7 @@ Issue 关闭 7 天后仍带 `acceptance:pending` 的，由 `acceptance-expiry.ym
   `deploy` 按 [§10.3.3](#1033-标准模板自动发布) 在同一次运行内完成标准模板发布。
   `destroy` 继续由部署负责人人工执行。其余运维命令（`publication-status`、`publication-resume`、
   `reconcile-status`、`scanner`、`warm-nodes`、`cache-plan`、`test`）同样由部署负责人人工执行，
-  迁入本仓库后也不加入执行器。
+  不属于这个 workflow 的命令。
 - **审批模式**按开发和正式发版阶段配置。以下情况都经过 `production-approval`。开发阶段
   将 required reviewers 留空，正式发版前将部署负责人配置为 required reviewer。两个 Environment 都只允许 `main`。
   批准后、写入前重新做只读检查；出现计划阶段没有、因而未获批准的新情况时拒绝写入：
@@ -764,8 +762,7 @@ Plan 绑定的执行器提交、App 源提交、发布回执、部署仓库提�
 1. 解析版本、发布回执与生产已部署 revision，按 [§10.3](#103-生产部署执行器)「源码传输」取出所选 App 源提交并核对其 chart；
 2. 按「部署输入」固定部署仓库提交，完成「部署仓库目录」检查；
 3. 生成环境输入与渲染输出，渲染 chart；需要补测时，这份渲染只用于预检和本节的离线检查，不是正式发布清单；
-4. 模板预检中不写集群的部分：用 App 源提交的模块渲染预检 Pod，以及受保护预检工具将它与受保护装配比对。生产测量 job 仍由部署仓库的预检入口构造，
-   预检命令批迁入本仓库之前，这一项在 Apply 第 4 步登记补测意图之前完成，迁移后在 Plan 完成；
+4. 模板预检中不写集群的部分：用 App 源提交的模块渲染预检 Pod，以及受保护预检工具将它与受保护装配比对。实际测量的逐项比对在 Apply 第 4 步登记尝试之前完成，见下方说明。
 5. 镜像绑定：渲染中各模板与组件引用的镜像与发布回执一致；
 6. 本次部署所需的镜像缓存组数量不超过上限；
 7. 按 [§10.4](#104-标准镜像同步) 核对渲染引用的每个 digest 都已存在于内部 Registry；
@@ -803,20 +800,19 @@ Apply 不重做执行器在 Plan 完成的第 3、5–7 项，按顺序执行：
    检查，再写入 Helm，按 §10.3.3 准备并激活，执行 `verify` 并回读已部署的 Helm revision。写入 Helm 前失败时，
    正式写入不开始，已采用的结果保留，之后的运行按测量合同复用。
 
-部署仓库提供的私有入口迁入本仓库之前，Apply 调用的 `preflight-manifest`、`gate`、`preflight` 与 `deploy` 仍在内部
+在仍调用私有入口的路径上，Apply 调用的 `preflight-manifest`、`gate`、`preflight` 与 `deploy` 仍在内部
 执行渲染及其中的镜像绑定、缓存组检查和内部 Registry 核对，这些检查不是上述重做：`preflight-manifest` 为第 4、5 步
 重新生成同一输入的预检渲染，`gate` 内的检查属于「审批模式」的批准后只读复检，`preflight` 内的检查属于测量合同，
-`deploy` 内的检查属于正式发布清单的门禁。「不重做」只指执行器自己在 Plan 完成的检查；这些入口随各自命令批迁入
-本仓库后再按本节划分。
+`deploy` 内的检查属于正式发布清单的门禁。「不重做」只指执行器自己在 Plan 完成的检查。实际渲染与采用路径见[渲染契约](../../deploy/ack/CHART-RENDERING.md#受保护执行器的渲染契约)。
 
 预览槽位的写入没有 Plan 与审批，按同一划分：写入 job 在创建 registry pull Secret、补测与 Helm 写入之前完成预检渲染
 及其中的镜像绑定、缓存组与内部 Registry 核对，补测后的正式渲染按正式清单门禁再核对一次。槽位初始化先于这次渲染，
-因为渲染绑定槽位的 namespace UID。p2、p3 采用[§10.2](#102-现场-ac-签收与版本回归)的外置 Agent Workload ECI 准入时，
+因为渲染绑定槽位的 namespace UID。p2、p3 采用[§10.5](#105-预览槽位部署与旧生产验收)的外置 Agent Workload ECI 准入时，
 安装者的独立计划先于槽位部署，部署执行器在引导和 Helm 写入前只读验证所选安装，不能代为供应或修复准入对象。
 
 `deploy` 的续做另有「部署后发布续做」的规则，与本节不同之处以它为准。
 
-依 [§10.2](#102-现场-ac-签收与版本回归)使用 #5758 的一次性确认时，发布 Worker 沿用原派单和受保护工作流。
+仅在[原链获准恢复](#部署目标与授权)且适用 [#5758 的冻结历史](PRODUCTION-BASELINE-CONFIRMATION-5758.md#固定历史)时，发布 Worker 才沿原派单和受保护工作流使用一次性确认。
 前后独立 Verify 都须绑定同一实际安装、采用与健康基线，第二次 Verify 在指定 Plan 工件固定后进行。
 同一原生 attempt 的 Candidate 与 `production-approval` 继续按原依赖和权限核对。Apply 写前重新核对指定 Plan、
 批准、来源与镜像、两次 Verify、工程 Spec §10.4.4 要求的旧请求证据、现场及队列。在首次部署副作用前完成一次消费，包括早于预检测量准备中
@@ -828,7 +824,7 @@ Apply 不重做执行器在 Plan 完成的第 3、5–7 项，按顺序执行：
 
 #### 10.3.5 具名 Agent 卷回收维护
 
-具名 Agent 卷回收按已获批的批次删除已停止 Agent 的数据卷，是与版本部署无关的一次性运维。发布负责人从受保护 `main`
+具名 Agent 卷回收按已获批的批次删除已停止 Agent 的数据卷，是与版本部署无关的一次性运维。获准的[原发布 Worker](../../AGENTS.md#交付方式)从受保护 `main`
 派发独立的 `maintain-agent-volumes.yml`，不经部署 workflow。决策见
 [ADR-0071](../adr/0071-move-agent-volume-reclamation-to-a-maintenance-workflow.md)。
 
@@ -853,7 +849,8 @@ Apply 不重做执行器在 Plan 完成的第 3、5–7 项，按顺序执行：
 子 manifest 复制到部署批准的内部 Registry；也可以手动触发，补同步指定的 digest 集合，例如当前
 生产与保留模板绑定的 digest。
 
-预览槽位从受保护 main 手动运行 `Prepare preview images`，默认选择 p1。父部署运行与子构建的槽位须一致。
+[普通预览](#105-预览槽位部署与旧生产验收)从受保护 main 运行 `Prepare preview images`，默认槽位为 p1。父部署运行与子构建的槽位须一致。
+p3 的 Prepare 由[原发布路径](../agents/development-harness.md#p3-单次发布的双侧核对)核对与复用，不手动补派。
 执行器先确认源码属于本仓具名分支。独立测试镜像可使用包含触发时 main 的分支提交。正式部署使用已合入 main 的提交。独立的 GitHub 托管 runner 按冻结的 source SHA 构建十个
 `linux/amd64` 镜像。复用镜像须核对先前受信运行生成的镜像名、source SHA 和 manifest digest。
 已结束运行中，只要来源校验和该镜像的构建作业成功，即可使用匹配回执。其他镜像构建失败时仍可复用此镜像。
@@ -865,7 +862,8 @@ Apply 不重做执行器在 Plan 完成的第 3、5–7 项，按顺序执行：
 部分重跑按各作业实际执行成功的 attempt 取件。对应回执缺失则同步失败。
 来源回执标明所选槽位，子构建继承父部署的选择。同步作业将十个镜像写入 Registry
 前缀下的 `preview/<slot>/<镜像名>`，生成带槽位的 v2 回执。部署准入核对候选目标与发布回执的槽位一致。
-`Prepare preview images` 的受保护作业在来源核对后，从部署仓库所选槽位的 `lane.json` 读取发布镜像前缀。
+[受保护 Prepare 作业](../../deploy/ack/preview-registry-target.ts)在来源核对后读取所选槽位的 `lane.json`。
+[读取实现](../../deploy/ack/preview-deployment-inputs.ts)对 p3 使用原安装者投递的[版本包](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#p3-版本化配置包)，其他槽位使用部署仓库。
 它生成绑定 run、attempt、槽位和 source SHA 的前缀指纹。同步 workflow 核对生产作业及制品摘要，再比对
 实际写目标。新作业缺少配置回执或目标不一致时，在 Registry 登录前停止。历史回补按来源运行固定的 workflow 和源码识别回执格式。
 旧无槽位回执使用原仓库，已有 p1 专仓回执使用 p1 专仓。写锁内补齐使用当次配置归档的前缀指纹。
@@ -918,7 +916,7 @@ attempt、制品和摘要校验、身份、来源读取预算与目标写入规�
 
 ### 10.5 预览槽位部署与旧生产验收
 
-以下是预览槽位与旧生产 `accept` 的操作规则。旧生产冻结期间，其中针对旧生产的条款不执行；本节随旧发布链一起退役。
+以下为[旧链和获准复用的预览操作](#部署目标与授权)。平台上线试点不运行这里的 `accept`。p3 具名发布只用[原受保护入口](../agents/development-harness.md#p3-单次发布的双侧核对)，不套用普通槽位的改版、重跑、替换或销毁步骤。
 
 可在正式预览槽位验证的现场 AC，使用同一槽位的 `status`、`accept` 与回执签收。明确要求生产部署、生产数据或生产运行结果的
 AC，在 ACK 生产 lane（namespace/release 均为 `agent-infra`）验证。CI、单元测试、本地
@@ -961,9 +959,10 @@ p1 沿用原安装者归属合同。p4、p5 和生产各自保留原准入合同
 正常部署的首笔槽位写入前重新核对历史与本次来源、槽位业务清单及允许保留对象的存在状态和版本，任何漂移或必查项不可读均拒绝。
 准入保持 `freshDestroy=false`，回执单独记录历史及本次来源、目标和 attempt。操作和拒绝条件见[预览输入与准入](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#空历史失败首装恢复)。
 
-配置包绑定运行编号和 attempt。普通部署失败或已记录销毁目标后失败，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。
+配置包绑定运行编号和 attempt。普通槽位部署失败或已记录销毁目标后失败时，先沿原运行核清受理和已有效果。
+只有结果明确且允许重跑时，原发布 Worker 才可用 `Re-run all jobs` 为新 attempt 投递对应配置。
 显式恢复出现部分写入或响应未知时，先回读原运行和同一目标，再决定是否重新派发。
-若首次尝试在保存 `preview-destroy-target` 之前失败，重新发起一次显式销毁以确认当前目标。
+若首次尝试在保存 `preview-destroy-target` 前失败，核实未写入并重新确认目标和销毁授权后才可另行派发。
 运行摘要记录 source SHA、Helm revision 和日志分片数，完整命令输出保存在槽位专用的集群日志 Secret。
 新槽位的[非 Git 部署材料](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md)由获准的预览输入装配身份
 投递到具名控制 Secret。部署 writer 在核实本次归档后读取原值，只投影该槽位批准的文件和版本。
@@ -972,8 +971,9 @@ p1 沿用原安装者归属合同。p4、p5 和生产各自保留原准入合同
 私有安装材料显式固定 namespace UID 时，部署只接受该 UID 对应的现场 namespace。槽位已销毁时，配置所有者须先更新或移除固定值。省略 UID 的槽位沿用正常的重建和证书恢复流程。
 同一分支再次部署会原地升级并保留数据。其他分支占用所选槽位时默认拒绝。首装未留下 Helm revision 时，读取 namespace 创建时登记的分支指纹。旧安装仅登记创建运行时，从该运行的受保护 Prepare 回执恢复指纹，原运行重试也可用固定的派发输入确认分支。无法确认归属时，部署在写入前停止。首装在初始化期间中断时，同分支或显式替换可在原 UID 上补齐部署身份读取 Helm 历史所需的 RoleBinding。显式替换经核实无历史且状态 Secret 缺失时，先补建该 UID 的首装状态记录，再按既有销毁流程处理。维护者在 `deploy` 对不同分支勾选 `replace` 后，执行器核对旧目标 UID、归属和 Helm 历史，将本次替换绑定到旧 UID、安装 ID 及已批准的新分支和 source。按原销毁流程保存证书和清空旧数据后，先创建空 namespace 并输出 `replacement-prepared` 和新 UID。此时 `status` 为 `incomplete`，待取证期间不装配业务资源。维护者取得新 UID 的有效网络证据并投递新私有配置后，从同一分支和 source 发起新的 `deploy`，不再勾选 `replace`。只有原替换运行可续做已绑定的旧 UID 销毁或凭旧销毁回执补建空 namespace。替换清理或补建期间不要求为旧 UID 重新采集网络证据。首次尝试未绑定、材料仍固定旧 UID 或槽位已经换人时，须重新核对目标。
 
-维护者选择 `accept` 后，执行器读取所选槽位当前已部署的 Helm revision 与来源运行，核对原部署 attempt
-的公开镜像制品，再由槽位配置的一名具名、已授权的主验收主体执行四模板业务验收。
+旧链的 `accept` 读取所选槽位当前已部署的 Helm revision 与来源运行，核对原部署 attempt
+的公开镜像制品，再由槽位配置的一名已授权主体执行四模板 Task。它仍按旧矩阵汇总，
+不得用于 1.0 p3 验收。Codex 的真实 Web 操作见[验收指引](../../.agents/skills/acceptance/SKILL.md#3-取证)。
 主体验证须匹配槽位的实际 OIDC origin 和已部署的身份。
 逐模板核对正式 Task 的原业务主体、Agent Owner 与当前权限、
 模型完成及持久化回复、实际运行镜像与发布 digest；主体、Owner、版本绑定或任一模板业务结果缺失时验收失败。
@@ -990,7 +990,7 @@ OIDC 样本可来自所选槽位的受保护配置。缺 Task 输入、OIDC 样�
 公开回执记录源码、revision、实际业务主体数、通过的模板数和四模板结论；业务主体计数与 Owner
 证据分离沿用 [§10.3](#103-生产部署执行器) 的回执口径。
 
-隔离 p1 的 [Pi 检查点故障验收](../../deploy/ack/PI-CHECKPOINT-POD-LOSS.md) 通过 `accept` 的
+独立于 1.0 的 p1 [Pi 检查点故障验收](../../deploy/ack/PI-CHECKPOINT-POD-LOSS.md) 通过 `accept` 的
 `pi_checkpoint_sample_sha256` 显式选择，仍使用 p1 原写入队列和身份。首次 attempt 的派发摘要须精确匹配
 受保护材料中的专用样本，且该次材料不能同时指定 `recheck`。配置包沿原运行编号、attempt、私有提交
 和摘要校验。专用样本只携带独立只读数据库 Secret 的 UID 和 resourceVersion，并将两项纳入派发摘要。
@@ -999,9 +999,9 @@ OIDC 样本可来自所选槽位的受保护配置。缺 Task 输入、OIDC 样�
 在同一 TLS 连接上按服务 DNS 完成 `verify-full` 后使用专用角色做 SCRAM 认证。
 省略摘要时继续原四模板验收或原样本只读复核。
 
-维护者选择 `destroy` 并输入所选槽位名确认后，执行器按现场 namespace UID 销毁该槽位。
+`destroy` 和涉及删除数据的 `replace` 须先有[用户明确确认](../../AGENTS.md#何时停下来问人)。输入槽位名只确认 `destroy` 的目标，执行器按已核实的 namespace UID 销毁。
 
-`status` 根据 `slot` 读取 p1–p5 中选定的槽位，默认 p1。查询身份缺少所选槽位的读取权限时报告失败。p1–p5 共用受保护的部署、验收与销毁入口。所选命令需要的槽位配置、身份权限、Registry、证书、OIDC 或业务材料缺失时，工作流报告该槽位未就绪。配置投递和读取核对所选槽位、运行编号、attempt、私有提交和归档摘要。槽位 namespace 不存在时返回
+`status` 根据 `slot` 读取 p1–p5 中选定的槽位，默认 p1。查询身份缺少所选槽位的读取权限时报告失败。p1–p5 共用工作流定义，各槽位的操作范围和许可独立核实。所选命令需要的槽位配置、身份权限、Registry、证书、OIDC 或业务材料缺失时，工作流报告该槽位未就绪。配置投递和读取核对所选槽位、运行编号、attempt、私有提交和归档摘要。槽位 namespace 不存在时返回
 `empty`；部署完成后返回占用分支名的 SHA-256 指纹、source SHA、提交与来源部署运行链接、Helm revision、
 创建时间和控制器的就绪副本数。维护者可用 `printf '%s' "$branch" | shasum -a 256` 核对分支。
 部署写入期间、最新 Helm 尝试未完成或槽位初始化中返回 `incomplete`，销毁中的 namespace 返回 `terminating`。

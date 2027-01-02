@@ -2,14 +2,15 @@
 
 ## 状态
 
-已接受工程实施范围，归属 [#508](https://github.com/AgoraIO-Extensions/agent-infra/issues/508)。
+保留“压缩和回答都使用本次有效选择”的授权约束。下述受控补丁与维护计划属于
+[#508](https://github.com/AgoraIO-Extensions/agent-infra/issues/508) 的历史方案，已由[官方发行物规则](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1011-codex-上游原生补丁与执行屏障)取代。
 本差额已完成独立架构、安全、维护及产品一致性评审；真实模型兼容性、原生产物和
 完整模型切换仍须按下述验证要求验收。
 
 ## 决策
 
 固定 Codex 的模型切换前置压缩会选择上一模型 A，而本次 Execution 已冻结并只授权 B。
-采用在原生调用点显式选择 B 的受控补丁，使模型切换所需 local pre-turn compaction 和
+原方案采用在原生调用点显式选择 B 的受控补丁，使模型切换所需 local pre-turn compaction 和
 后续回答遵循同一本次有效选择，保留原 Session 和原生压缩算法。范围包括
 CompHashChanged 与 ModelDownshift；仅处理其中一路不能算完整修复。具体契约只在
 [工程 Spec 10.8](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#108-codex-原生模型传输边界)和
@@ -29,7 +30,7 @@ B 能处理原 Session 历史与窗口差异。
 
 ## 维护与退出
 
-沿 Codex Driver 与模板的现有维护归属、同一 primary Issue 和实现 PR 交付。
+原补丁方案拟沿 Codex Driver 与模板的维护归属、同一 primary Issue 和实现 PR 交付。
 原生 source/patch/tree、产物、安装校验、许可与安全更新仍遵循
 [工程 Spec 10.11](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1011-codex-上游原生补丁与执行屏障)。
 升级时重验两类调用点、profile/窗口、历史和恢复算法及当前选择约束；上游具备满足这些

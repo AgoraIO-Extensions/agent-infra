@@ -1,8 +1,9 @@
 # ACK 部署前提与历史 E2E 记录（脱敏）
 
-本文保留早期 ACK 试部署记录及仍适用的配置前提；历史状态不代表当前集群或新版本已验收。
-新部署、搬迁和清空后重建以[ACK 重部署工作流](./ACK-REDEPLOY-WORKFLOW.md)及其
-`run-capsule.ts` / `redeploy.sh` 入口为准，每轮重新核对 source/image/config 和真实业务证据。
+本文保留早期 ACK 试部署的版本、配置与实测范围。下文的 LDAP、chart 路径和操作命令均对应当时环境。
+现行入口按[目标与授权](../README.md)选择，身份配置见[OIDC](../local/oidc-identity.md)。
+只有获准的空环境重建才使用[重建工作流](ACK-REDEPLOY-WORKFLOW.md)。
+
 真实 LB IP、企微 Corp ID、镜像
 digest、Secret 名和集群细节属于部署机器状态，只允许出现在仓库外的 private env/values；
 仓库内 chart 和脚本使用占位符，`deploy.sh` 会拒绝未替换的占位值。不要把真实值补回本文件。

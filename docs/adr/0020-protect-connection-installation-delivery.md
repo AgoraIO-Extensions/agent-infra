@@ -2,9 +2,9 @@
 
 ## 状态
 
-架构修订候选，primary 为 [#1442](https://github.com/AgoraIO-Extensions/agent-infra/issues/1442)，
+原设计已随 [#1449](https://github.com/AgoraIO-Extensions/agent-infra/pull/1449) 合入，归属 [#1442](https://github.com/AgoraIO-Extensions/agent-infra/issues/1442)，
 客户端与真实安装验证沿 [#851](https://github.com/AgoraIO-Extensions/agent-infra/issues/851)。
-先评审并合入正式合同，再实现实际接收者。本决策不批准真实 Token 启用，不修改独立
+受保护文件供应见[接收器](../../apps/agent-runtime-host/README.md#来源与格式)。本决策不批准真实 Token 启用，不修改独立
 Connection 的签发、产品、部署或 tickets，不签收真实保护或 Provider conformance。
 
 ## 决策

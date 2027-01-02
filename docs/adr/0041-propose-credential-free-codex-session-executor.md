@@ -2,7 +2,10 @@
 
 ## 状态
 
-架构方案已按 #4085 评审合入，关联 #3054；独立部署模式默认关闭，实际启用与目标环境验收另行完成。
+原提案已随 [#4085](https://github.com/AgoraIO-Extensions/agent-infra/pull/4085) 合入，关联 #3054。
+[独立 executor 在 M1 不启用](https://github.com/AgoraIO-Extensions/agent-infra/issues/4274#issuecomment-7077340226)，
+[专项已停止](https://github.com/AgoraIO-Extensions/agent-infra/issues/4374#issuecomment-7912188611)。
+下文保留方案和验收顺序，尚未验证的项目不据此判定通过。
 完整执行边界以[工程 Spec §11.2.1](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1121-codex-session-独立-executor提案)
 为准，协议接线见 [Runtime HLD §10.3](../architecture/HLD-agent-runtime-M1.md#103-codex-session-独立-executor-提案)。
 本模式适用独立部署门禁，现有 Provider sandbox 和凭据保护见工程 Spec §11.2。

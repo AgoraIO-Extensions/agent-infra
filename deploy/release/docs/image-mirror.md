@@ -53,10 +53,10 @@ runner 不挂载集群凭据。该组上线前，触发的运行会排队等待 
 
 正式发布与手动补同步写到 `<前缀>/<name>:sha256-<digest>`。预览来源回执标明槽位时，
 十个发布镜像写到同一项目的 `<前缀>/preview/<slot>/<name>:sha256-<digest>`。
-父部署、构建与镜像同步回执绑定同一槽位。受保护 Prepare 作业从部署仓库读取所选槽位的发布镜像前缀，
+父部署、构建与镜像同步回执绑定同一槽位。[发布前缀](../../ack/preview-registry-target.ts)按[对应槽位的输入来源](../../../docs/architecture/SPEC-ai-native-development-workflow.md#104-标准镜像同步)核对。
 同步作业检查同一次来源运行的授权回执及前缀指纹。按运行号补同步时，历史无槽位回执使用原仓库，已有 p1 专仓回执使用 p1 专仓。
 复制前已存在且字节一致的记为 present，复制后回读字节并核对
-digest，不一致记为失败。重复运行是幂等的。Summary 和 `mirror-receipt-<attempt>` artifact 记录来源模式枚举以及每个镜像的结果和耗时。来源地址和凭据只由受保护步骤使用。
+digest，不一致记为失败。复制已存在的相同内容具有幂等性。受理未知时只核原操作，不据此追加派发。Summary 和 `mirror-receipt-<attempt>` artifact 记录来源模式枚举以及每个镜像的结果和耗时。来源地址和凭据只由受保护步骤使用。
 
 ## 时间预算
 
@@ -105,7 +105,8 @@ registry_target 10 分钟、build 45 分钟，另有 10 分钟供排队以及 5 
 镜像是否复制成功以目标 manifest 的原始字节核对及正式回执为准。
 预览发布仍使用对应成功作业、producer attempt 和完整十镜像回执确认同步。回执缺失或镜像结果不完整时无法确认成功。
 
-修改复制诊断时，使用正式固定版本的 `crane` 运行合成 Registry 回归。测试只访问临时回环端口。
+修改复制诊断时，使用[发布镜像核定](../../deploy-runner/check-archive.sh)的 `crane` 0.22.1 运行合成 Registry 回归。
+测试只访问临时回环端口。未传入 `MIRROR_TEST_CRANE` 时，依赖真实客户端的用例会跳过。
 
 ```sh
 MIRROR_TEST_CRANE=/absolute/path/to/crane node --test tests/image-mirror-crane.test.mjs
@@ -131,8 +132,8 @@ Summary 和 `mirror-source-check-<attempt>` 仅记录执行与来源运行标识
 `incomplete`，未读完整的响应完整性为 `unknown`。复制完成、部署和恢复继续以正常镜像同步回执为准。
 核查记录的是当次来源情况。发布 Worker 依据当次回执判断原发布链可继续的步骤，同一错误码连续失败两次后保持停止。
 
-固定版 crane 的合成 Registry 测试独立复核 OCI manifest 和 blob 的 GET 路径。
+固定版 crane 的合成 Registry 测试分别核对 OCI manifest 与 blob 的 GET 路径和供层复用。
 
 ```sh
-MIRROR_TEST_CRANE=/absolute/path/to/crane node --test tests/image-mirror-source-check.test.mjs
+MIRROR_TEST_CRANE=/absolute/path/to/crane node --test tests/image-mirror-source-check.test.mjs tests/image-mirror-layer-reuse.test.mjs
 ```

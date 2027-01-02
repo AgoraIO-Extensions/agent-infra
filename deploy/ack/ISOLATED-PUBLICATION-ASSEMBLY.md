@@ -1,7 +1,7 @@
 # 原 SIG Core 安装的首次目录发布装配
 
-固定目标为 `ack-community-m1-4405` 中的 Helm release `ack4519-d215`。本入口从仍为
-deployed 的 r29 开始，在同一 release 写入 r30。应用镜像沿正式
+固定目标为 `ack-community-m1-4405` 中的 Helm release `ack4519-d215`。本入口只适用于
+r29 仍为 `deployed`、未出现后继修订且有独立授权的首次装配，目标是在同一 release 写入 r30。应用镜像沿正式
 [822f676d 发布的 amd64 制品](https://github.com/AgoraIO-Extensions/agent-infra/actions/runs/46335169574)。
 新基线保留原 Codex 和 `publicationIds: {}`，将已经在 Worker 生效的 RuntimeHost digest
 写入 Helm values。首次装配沿用保留的配置和持久资源。API/Worker 切换有就绪读回，
@@ -41,8 +41,8 @@ deployed 的 r29 开始，在同一 release 写入 r30。应用镜像沿正式
 发布者开窗前确认没有其他原安装的 Helm 或管理写手，保留 r29 及更早历史，
 持续核对无 r30 后继直到获准 apply。原维护身份继续执行自己的入口。
 
-为该 Environment 的专用 ACK 主体限定权限。现有 plan-only 权限用于读取；本合同和守卫
-独立评审合入后，由发布者在专用短时窗口设置下表权限。集群读取限于原 namespace、
+为该 Environment 的专用 ACK 主体限定权限。既有 plan-only 权限用于读取。核对已合入的守卫后，
+原发布者仅在批准的专用短时窗口设置下表权限。集群读取限于原 namespace、
 `kube-system`、API discovery 和原 release 清单中的具名 admission 对象。namespace 内
 读取绑定的私有供给、原 C1 PVC、原 release 清单和新建目标。就绪读回只对三个具名
 Deployment 使用 `list`/`watch`，以 `metadata.name` 为选择器。写前用同一专用身份调用

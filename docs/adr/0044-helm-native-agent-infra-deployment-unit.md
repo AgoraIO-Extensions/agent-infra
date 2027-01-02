@@ -1,11 +1,12 @@
 # ADR-0044：采用 Helm-native `agent-infra` 部署单元
 
-- 状态：Proposed（随部署单元变更文档 PR 评审）
+- 原提案已随 [#4195](https://github.com/AgoraIO-Extensions/agent-infra/pull/4195) 合入。下文的旧 lane 指 `agent-infra-d-ws-1103`，仅记录当时的切换与回退设计。
+  [平台上线试点](../architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)在已有 `agent-infra` 原地升级，不复用本篇的换域、空库或下线窗口。
 - 日期：2026-11-18
 
 ## 背景
 
-现有生产 lane 使用 namespace/release `agent-infra-d-ws-1103`。Platform API/Worker 的配置模块由 Helm 外的
+提案时生产 lane 使用 namespace/release `agent-infra-d-ws-1103`。Platform API/Worker 的配置模块由 Helm 外的
 发布脚本创建或替换，多个 bootstrap、preflight、runtime-inputs 和发布脚本分别维护自己的边界；部分入口还会
 通过 `--no-hooks`、`--post-renderer` 或 release 内对象重建来完成定向变更。这种链路无法把配置 Secret、迁移
 hooks、镜像来源、release revision 和回滚统一绑定，也不适合建立一条可重复的正式生产 lane。
@@ -16,8 +17,7 @@ hooks、镜像来源、release revision 和回滚统一绑定，也不适合建�
 Helm 仓库的 `docs/superpowers/specs/2026-11-17-agent-infra-helm-native-lane-design.md` 记录了新 lane 的
 只读核查和演练结论：正式 namespace/release 均为 `agent-infra`，chart 接管 API/Worker 配置 Secret，
 部署命令使用 `helm upgrade --install --atomic --wait` 并保持 hooks；用户选择 A1，不迁移旧 lane 数据，
-旧 lane 停用后保留 3–7 天。当前不可变 source pointer 是 Helm 仓库
-私有 Helm 部署仓库 的 commit
+旧 lane 停用后保留 3–7 天。原私有 Helm 部署仓库的固定提交为
 `c3156272c7aaa09d8896e7f2b71046a6d68d95e1`（PR #169 merge），文件
 `docs/superpowers/specs/2026-11-17-agent-infra-helm-native-lane-design.md`，Git blob
 `542c4389ee6a2b35093d58707422b52ca0b7c522`，文件 SHA-256
@@ -64,11 +64,13 @@ Helm 仓库的 `docs/superpowers/specs/2026-11-17-agent-infra-helm-native-lane-d
 
 ## 待确认项
 
+以下是原切换方案当时的待确认项。不能作为现有部署的授权、验收或下线依据。
+
 - Helm-native lane 的最终 values、source lock、镜像 Digest、namespace bootstrap-id、ClusterIssuer/Ingress 参数和
   Connection consumer 登记，均以 Helm owner 的当前 plan/CAS 和现场回读为准。
 - 旧 lane 保留窗口的确切天数（3–7 天内）及最终下线 owner 由部署负责人在切换验收后确认。
 
-关联事实源：Helm 私有 Helm 部署仓库 commit
+关联事实源为私有 Helm 部署仓库提交
 `c3156272c7aaa09d8896e7f2b71046a6d68d95e1` 中的
 `docs/superpowers/specs/2026-11-17-agent-infra-helm-native-lane-design.md`（blob
 `542c4389ee6a2b35093d58707422b52ca0b7c522`，SHA-256

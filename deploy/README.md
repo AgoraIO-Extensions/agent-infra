@@ -1,11 +1,27 @@
 # Kubernetes 交付拓扑
 
-[`ack/redeploy.sh`](ack/redeploy.sh) 提供 ACK 空环境重建入口，串联镜像校验、ACK preflight、
-Helm rollout、四模板真实 Runtime preflight、API Agent 创建及浏览器和自有入口检查。
-环境输入与回执保存在仓库外。每次真实上线验收须回读本轮源码、镜像、配置及业务结果。
-[ACK 重部署工作流](ack/ACK-REDEPLOY-WORKFLOW.md) · [历次演练与实测范围](ack/ACK-REDEPLOY-LESSONS.md)
+先按[部署目标与授权](../docs/architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)选入口。
+[发布 Worker](../.agents/skills/release/SKILL.md)沿原派单和授权操作。独立[验收 Worker](../.agents/skills/acceptance/SKILL.md)仅在指定环境核对、
+执行获准的业务验收，集群只读。下文的安装、写入与回滚命令不授予操作权限。
 
-M1 Platform 的 Kubernetes 配置由 `deploy/helm/agent-infra` 管理，遵循以下边界。
+| 目标 | 入口与适用范围 |
+| --- | --- |
+| 1.0 单账号上线 | [试点执行器](ack/runners/PILOT-EXECUTOR.md)在现有生产安装上升级，使用[固定配置](ack/runners/PILOT-INPUT.md)中的私有 chart 和 values。[正式采用 Codex](../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#codex-的-paseo-发布与预览)另核真实 Web 新会话。 |
+| 预览 | [普通预览](ack/PREVIEW-INPUT-INSTALLATION.md)、[访问](ack/PREVIEW-PLATFORM-ACCESS.md)与[非 Git 材料](ack/PREVIEW-DEPLOY-MATERIALS.md)。[p3](../docs/agents/development-harness.md#p3-单次发布的双侧核对)沿用原安装和单次授权。 |
+| 安装与维护 | [Runner 与安装权限](ack/runners/README.md)、[首装材料](ack/INSTALLATION-MATERIAL.md)、[挂载与启动检查](ack/DEPLOYMENT-STARTUP-GATE.md)、[镜像预热](ack/PREWARM-ROLLOUT-CACHES.md)、[下载服务](helm/download-channel/README.md) |
+| 观测 | [平台观测](observability/README.md)、[ACK 监控安装](ack/observability/README.md)、[测试](../tests/observability/README.md) |
+| 本地与 CI | [本地整装](local/E2E-HARNESS.md)、[独立拓扑测试](#kind-拓扑验证)、[自有入口镜像提升](release/docs/signed-own-entry-promotion.md) |
+
+## 其他环境与历史记录
+
+- [旧生产执行器](ack/PRODUCTION-DEPLOY.md)、[生产模板预检](ack/PRODUCTION-TEMPLATE-PREFLIGHT.md)与[手工操作](ack/MANUAL-DEPLOY-OPS.md)仅供原链查阅。旧链暂停期间不据此恢复。
+- [`ack/redeploy.sh`](ack/redeploy.sh) 用于另行获准的 ACK 空环境重建演练。它有自己的多模板探测和写入范围，
+  不能用于现有安装升级。见[重建工作流](ack/ACK-REDEPLOY-WORKFLOW.md)、[演练记录](ack/ACK-REDEPLOY-LESSONS.md)与[原隔离安装证书维护](ack/ISOLATED-DIRECTORY-TLS.md)。
+- [Pi 浏览器专项](ack/PI-BROWSER-REPORT.md)和[已停止的独立 executor 专项](ack/SESSION-EXECUTOR-ACCEPTANCE.md)保留原验证边界。
+
+## 通用 Helm chart
+
+以下说明[仓库内通用 chart](helm/agent-infra/)的输入和 Kubernetes 拓扑。不同入口按[实际渲染来源](ack/CHART-RENDERING.md)核对。
 
 - `platform-worker` 始终部署在 Workload Plane，并只获得 release namespace 内的 RBAC。
 - Web 与 `platform-api` 分别选择 `external` 或 `in-cluster`，两者不获得 Kubernetes API 凭证。
@@ -37,7 +53,7 @@ Ingress。真实 Agent Workload 的创建、停止、升级、回滚和失败恢
 KubernetesRuntimeAdapter 调谐；镜像发布与 release/rollback 校验属于
 [#334](https://github.com/AgoraIO-Extensions/agent-infra/issues/334)。
 
-目录服务由 [#889](https://github.com/AgoraIO-Extensions/agent-infra/issues/889) 独立交付。
+以下是[目录服务](../packages/enterprise-directory/README.md)默认企微来源的通用 chart 示例。
 启用 Helm 部署时，设置 `enterpriseDirectorySync.enabled=true`、`platformApi.placement=in-cluster`、
 真实 Corp ID、不可变目录镜像
 Digest、已存在的独立运行数据库角色 `runtimeDatabaseRole`，并预先创建 values 中引用的五个 Secret：目录运行 DB URL、独立 migration DB URL、
@@ -49,9 +65,8 @@ Digest、已存在的独立运行数据库角色 `runtimeDatabaseRole`，并预�
 根 Compose 的 `enterprise-directory` profile 需要在受控 env file 中提供
 `DIRECTORY_DATABASE_URL`、`DIRECTORY_MIGRATION_DATABASE_URL`、`DIRECTORY_RUNTIME_DATABASE_ROLE`、`DIRECTORY_ROOT_DEPARTMENT_ID`、
 `WECOM_CORP_ID`，以及 `DIRECTORY_READ_TOKEN_PATH`、`DIRECTORY_CORP_SECRET_PATH`、
-`DIRECTORY_TLS_CERT_PATH`、`DIRECTORY_TLS_KEY_PATH` 指向本机受控文件。运行入口是
-`docker compose --env-file <private-env-file> --profile enterprise-directory up -d enterprise-directory-sync`；
-它等待 PostgreSQL 健康和独立目录 migration 成功，再启动 HTTPS 服务。空环境仅可用于
+`DIRECTORY_TLS_CERT_PATH`、`DIRECTORY_TLS_KEY_PATH` 指向本机受控文件。[本地整装](local/E2E-HARNESS.md)负责选择环境和启动顺序。独立 Compose 配置中的 `enterprise-directory-sync` 服务
+等待 PostgreSQL 健康和独立目录 migration 成功，再启动 HTTPS 服务。空环境仅可用于
 `docker compose --profile enterprise-directory config --quiet` 的结构检查，不能作为业务运行证据。
 
 ## Helm 检查
@@ -68,7 +83,7 @@ deploy/kind/topology.sh render
 
 ## 不可变镜像与 release 检查
 
-从 clean Git commit 构建部署镜像并生成 image manifest：
+以下是**有推送权限的镜像发布作业**在干净提交上生成 image manifest 的示例，会写入 Registry。普通文档与本地开发验证跳过此命令。
 
 ```bash
 IMAGE_REPOSITORY_PREFIX=registry.example/agent-infra \
@@ -89,7 +104,7 @@ Registry Digest 作为 image manifest 的权威引用；必须显式提供通用
 `IMAGE_REPOSITORY_PREFIX`，`PLATFORM` 也可设为 `linux/arm64`。仅本机测试 Registry 可设置
 `IMAGE_REGISTRY_INSECURE=true`，生产 Registry 必须使用 HTTPS。
 
-RuntimeHost 镜像额外通过[Codex Pilot 原生 HTTP/SSE probe](runtime/README.md#镜像验证)，
+RuntimeHost 镜像额外通过[原 Codex Native HTTP/SSE probe](runtime/README.md#镜像验证)，
 对应证据与 image manifest 使用相同 commit 和镜像 Digest。
 
 自定义 Agent 的推荐父镜像使用同一入口的 `--custom-base-image` 模式独立构建、扫描、发布和
@@ -117,7 +132,9 @@ Connection Host 供应迁移 0091 和手工安装描述符迁移 0093 在应用�
 包括旧版应用解绑时遗漏的记录。完成本地封闭和受保护 Host 清理后，再恢复受影响供应。
 远端结果遵循原安装对账合同。
 
-## kind 拓扑验证
+## 部署模块
+
+[Platform API](platform-api/README.md) 和 [Platform Worker](platform-worker/README.md) 分别说明进程输入与装配。
 
 ### 单 Agent 标准模板发布
 
@@ -169,8 +186,7 @@ HTTP `202` 表示新配置修订已提交。发布响应丢失时，向
 `POST /internal/ops/standard-template-releases/{releaseId}/result` 提交原幂等键及原请求正文。当前仍具资格的操作者可用 `200` 查回原配置修订。`404`
 表示当前未能查得可见的已提交记录，仍须沿原记录核实。查询只读。Workload 验证、提升和任务恢复
 由 Worker 后续完成。仓库测试使用真实 HTTP/PostgreSQL 和受控身份、Registry transport；
-真实账号、Registry、Workload 与首通联合验收仍由
-[#192](https://github.com/AgoraIO-Extensions/agent-infra/issues/192) 跟进。
+现场结果只适用于本次发布目标。另见[单 Agent 发布操作](ack/SINGLE-AGENT-RELEASE.md)。
 
 ACK 的单 Agent 发布预检可使用 `node deploy/ack/template-validation.mjs`
 的 `<expectations-file> --single-agent <template-id> <validation-context-file>` 参数。
@@ -185,8 +201,7 @@ ACK 的单 Agent 发布预检可使用 `node deploy/ack/template-validation.mjs`
 部署只提供一次性的系统接入配置（Helm `connectionConsumer.inline` 或 external
 ConfigMap，渲染为 `AGENT_INFRA_CONNECTION_SYSTEM_ACCESS`）：Connection origin、
 `mcpPath`、`audience`、出站策略、OAuth `issuer` 与回调地址及其审批来源。它不包含
-`consumerId`、单个 Agent 的条目或任何凭据。逐 Agent 的 Consumer 只来自 Owner 在 Platform
-的关联（[工程 Spec §13.5.7](../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#1357-agent-关联与-oauth-安装准备)）。
+`consumerId`、单个 Agent 的条目或任何凭据。按需启用后才为该 Agent 关联专用 Consumer。自动登记和 Owner 手工关联均不代替实际使用者授权（[工程 Spec §13.5.7](../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#1357-agent-关联与-oauth-安装准备)）。
 
 系统接入只有在同时提供显式审批时才启用：`AGENT_INFRA_CONNECTION_SYSTEM_ACCESS_APPROVAL`
 （Helm inline 的 `approval`，external 时为 `approvalConfigMapKey` 指向的同一 ConfigMap 键）
@@ -209,7 +224,12 @@ Platform API 的受信 `configuration.mjs` 可导出非敏感 `connectionInstall
 与 `/{authorizationId}` 均使用 POST 和当前员工浏览器身份；三者均须 exact Origin、
 `X-Platform-CSRF: 1` 和同源 Fetch Metadata，API/application credential 被拒绝。
 
-本接收片仅支持原用户仍有权使用的 processing V4 Web Execution 与 ready Sandbox/Pod。
+[安装请求](../apps/platform-api/src/http/connection-installation-routes.ts)区分两种绑定。
+[原静态配置](../packages/platform-store/src/connection-installation.ts)要求原用户仍有权使用的 processing V4 Web Execution。
+[会话内按需安装](../packages/platform-store/src/connection-manual-installations.ts)可在原执行结束后使用原会话，
+仍须核对当前用户、授权、原 Web 执行、Host 会话、代次、可用的 Agent 关联和 ready Sandbox 等条件。
+不能为授权而重放业务任务。两条路径均遵循[授权边界](../docs/prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth)。
+
 Platform DB 保存原执行绑定、短期非敏感确认与命令事实，confirm 保留原 confirmationRevision，
 status 只读这些平台事实；它不表示 Connection 授权、token 可用或 MCP 安装已发布。
 code、verifier、Token、Consumer secret 与 Runtime URL 不能作为浏览器命令字段。
@@ -275,7 +295,7 @@ signal，并把它传给数据库、网络和其他异步装配操作；取消�
 Secret decryptor、资源和网络 Profile，
 以及 RuntimeHost Client 的核心与 capability 探测。探测必须绑定传入的 Agent、
 Workload revision 和固定 Service origin；`platform-adapter` 的核心探测必须满足
-[Runtime HLD](../docs/architecture/HLD-agent-runtime-M1.md#4-runtime-manifest)。
+[Runtime 契约](../packages/contracts/src/runtime/)。
 Worker 不从 API RPC 获取期望状态，也不加载 Runtime Driver。
 
 受保护 Connection 安装的 Worker 接线由同一受信 `configuration.mjs` 可选导出
@@ -325,7 +345,7 @@ UNKNOWN、错主体或实例、供应漂移均不回退；该路径不自动登�
 省略该字段时沿用全局 `policy.imageRepository` 以兼容旧部署。支持标准 Agent 时还须装配 `modelCatalog` 和 `modelAccess`。升级已有部署包时需一起
 补齐此字段，缺失会在 Worker 打开 Store 前拒绝启动。仅支持自定义 Agent 的部署包传入空
 数组；标准 Agent 不会从模板名称或模型 ID 推断协议。绑定契约见
-[Runtime HLD §3.1](../docs/architecture/HLD-agent-runtime-M1.md#31-标准-runtime)。
+[标准模板模型绑定](../packages/model-catalog/src/projection.ts)和[通道选择](platform-worker/README.md#session-runtime-driver)。
 
 迁移 `0012` 保存每个 Agent 的调谐进度、候选与已验证修订。Worker 在 Agent 行锁内
 执行一个可重入步骤；多个 Worker 使用 `SKIP LOCKED` 处理不同 Agent。停止和停用
@@ -333,9 +353,12 @@ UNKNOWN、错主体或实例、供应漂移均不回退；该路径不自动登�
 运行期候选失败则把已验证配置作为新的 Workload revision 调谐。新建失败清理完成后
 才记录创建失败。Secret 明文只在 Worker 解密和 Kubernetes Secret 写入期间存在。
 
-Agent 默认拒绝全部 egress，Profile 不接受 Owner 提交的任意网络规则。这里的 Workload 调谐
-范围限于既有受控出站路径，直接 DNS 和可选代理均未开放。外部模型与 Connection 出站能力须
-通过实际部署的业务验证。
+出网默认拒绝。只按受信部署配置放行[会话出网](../docs/development/session-sandbox-egress.md)和
+[模板原生网络](platform-worker/README.md#标准模板原生通用出网)。Owner 不能提交任意网络规则。模型和 Connection 分别验明实际可达性与隔离。
+
+## kind 拓扑验证
+
+以下为独立的 CI 测试，会创建和删除集群资源。先核对目标和归属，与[固定本地环境](local/E2E-HARNESS.md)分开。
 
 独立的生命周期与网络测试使用 kind v0.30.0、Kubernetes v1.33.4 和 Calico v3.30.3：
 

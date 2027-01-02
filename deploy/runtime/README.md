@@ -1,9 +1,14 @@
 # Codex Pilot 运行装配
 
-本入口消费部署已批准的 Agent active 配置，遵循
-[Runtime HLD §3.1](../../docs/architecture/HLD-agent-runtime-M1.md#31-标准-runtime)
-与[工程 Spec §10.7](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#107-标准模板模型配置)。
-它不读取 Platform DB、ModelCatalog、Connection credential 或部署解密 keyring。
+标题中的 Codex Pilot 是原镜像名称。[单账号上线试点](../../docs/architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)使用独立入口。
+[1.0](../../docs/prd/PRD-agent-platform-M1.md#4-标准模板)只支持通过 Paseo 发布的 Codex。先核对[实际运行通道](../../packages/agent-runtime/README.md)。
+下文保留原 Native、直连适配、其他模板和多镜像套件的装配说明。它们不增加 1.0 的联调、预检、排障或验收任务。
+
+[固定 Skill 与镜像安装](skills/README.md) · [Codex 上游接口与回调版本](vendor/codex/README.md)
+
+模型输入遵循[工程 Spec §10.7](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#107-标准模板模型配置)。
+Host 不读 Platform DB、ModelCatalog 或部署解密 keyring。启用 Connection 时，只有[受保护客户端](../../apps/agent-runtime-host/README.md)
+可按安装读取调用凭据，Provider 原始凭据留在 Connection。
 
 ## 固定镜像
 
@@ -31,13 +36,13 @@ Codex 只用进程内目录、不向模型端点请求 `/models`。Owner 选择�
 在启动 Node 前拒绝 `LD_*`、`DYLD_*` 及 Node preload/诊断环境变量，将 core dump 的软、硬上限
 均设为零，并传入 `--disable-sigusr1`。所有 Driver 装配在读取私有配置前复验实际进程保护；直接运行
 `node dist/index.mjs` 不能替代正式入口。生产入口固定使用 `/usr/local/bin/node` 和可信 `PATH`，
-不消费 Workload 提供的可执行路径。本地开发先构建，再用 `pnpm dev` 显式传入当前 pnpm 的
-Node 绝对路径（`--dev <path>`）；需要自动构建时另开
-`pnpm build --watch`。Worker 同样在创建 Workload 前拒绝上述 loader 环境或 Secret 名称。
+不消费 Workload 提供的可执行路径。在仓库根目录先执行 `pnpm --filter @agent-infra/agent-runtime-host... build`，
+再用 `pnpm --filter @agent-infra/agent-runtime-host dev` 启动。[开发脚本](../../apps/agent-runtime-host/package.json)向启动器传入当前 Node 绝对路径。
+需要监听源码时另开 `pnpm --filter @agent-infra/agent-runtime-host build --watch`。Worker 同样在创建 Workload 前拒绝上述 loader 环境或 Secret 名称。
 
 ### p3 Paseo stdio 候选入口
 
-在已获准的四款 p3 新会话中，Host 用 `/opt/paseo/stdio/p3-launch.mjs` 的
+在获准的 p3 Codex 新会话中，Host 用 `/opt/paseo/stdio/p3-launch.mjs` 的
 `preparePaseoP3StdioLaunch` 在独占的 Session Pod 挂载中准备 `/run/paseo-stdio/p3.sock`，
 就绪后用 `paseoP3StdioDeclaration()` 在同一固定 Paseo SDK 会话中声明唯一服务。
 镜像内的固定启动命令清空进程环境、固定 cwd，再进入只转发字节的 relay。Host 以实际运行
@@ -45,43 +50,29 @@ Node 绝对路径（`--dev <path>`）；需要自动构建时另开
 执行、调用与原操作。业务凭据和授权由 Host 的原客户端处理。撤回、失联或 p3 字节通道
 任一方向到达 EOF 时，结束本次接入及 relay。等待返回的 `closed` 后再按新的原许可准备新一轮。
 
-Codex 与 Claude 使用 SDK 的精确工具 `toolPolicy`。Pi 用 `paseoP3PiToolEnvironment()` 将 Host 批准的别名
-作为同一 SDK 会话的 `env` 传给固定选择扩展。OpenCode 的原生配置只开放 Host 精确批准的工具并逐次申请许可，
-SDK 会话逐项拒绝内置工具。原强证明入口和独立反例按规格单独记录。
-正式镜像逐模板复验固定发行版、目录、真实工具帧、应答及撤回。
-[工程 Spec §13.5.4](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-四款候选的通道核验)
+Codex 使用 SDK 的精确工具 `toolPolicy`。按[通道核验](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-codex-候选的通道核验)
+核实原许可、固定发行版、目录、真实工具帧、应答及撤回。其余 Provider 的扩展和工具限制只用于维护已有绑定。
 
 ## 自动发布
 
-`Publish images` 的 tag push、smoke dispatch 和 full release dispatch 发布以下五个镜像到
-`ghcr.io/agoraio-extensions/agent-infra/`，每个镜像以固定 `main` Tag 合并
-`linux/amd64` 与 `linux/arm64`：
+[Publish images](../../.github/workflows/publish-images.yml) 当前生成 `linux/amd64` 镜像。
+[索引发布器](../release/publish-image-indexes.mjs)只接受该架构的唯一 manifest，并回读比对原 digest。
+普通 `main` push 不触发这条发布链。
 
-- `agent-runtime-codex`
-- `agent-runtime-claude`
-- `agent-runtime-opencode`
-- `agent-runtime-pi`
-- `custom-agent-base`
+| 入口 | 索引标签 | 发布内容 |
+| --- | --- | --- |
+| `v*` tag push | 对应 Git tag | 基础设施与 Platform 两组 |
+| `full_release=true` | `release-<source_sha>` | 固定完整源码 SHA，在同一 run 与 attempt 核对两组回执 |
+| 单独 `smoke=true` | `smoke-<run_id>-<attempt>` | 只发布基础设施组，不能作完整发布回执 |
 
-四模板使用同一 Dockerfile 的同名 target，共用经过验证的 RuntimeHost 安装层；模板产物标签
-只标识构建用途，不提供默认 Driver，不替代部署 Registry 的模板、Digest、Driver 与协议绑定。
-`custom-agent-base` 是[自定义父镜像](../images/custom-agent-base/README.md)，不包含 RuntimeHost。
+基础设施组包括 RuntimeHost、Codex、Claude、OpenCode、Pi、[自定义父镜像](../images/custom-agent-base/README.md)、
+Agents Anywhere Adapter 和隔离接收端。Platform 组包括 Web、API、Worker 和目录同步。
+当前工作流在构建与索引阶段绑定多个镜像。保留共享来源、安装和隔离检查，遇到额外业务前置交回原开发处理。
+具体环境从部署回执确定所用子集。
 
-full release dispatch 接收一个精确的 `source_sha`，并使用 `release-<source_sha>` Tag；两个架构的
-中间 Tag 分别为对应的 `release-<source_sha>-linux-amd64`、`release-<source_sha>-linux-arm64`。
-索引从本次构建回执里的不可变 Digest 合并并回读，构建来源仍保存在 OCI revision label 与
-Actions 回执中。GHCR 可保留旧的无 Tag 版本；固定 Tag 不等于删除历史 Digest。模板目录及部署
-继续保存经过原有准入的不可变 Digest，不直接跟随 Tag。
-
-Web、Platform API、Worker、目录同步镜像只在 `v*` Tag 或 full release dispatch 时发布。
-full release 的 Platform 与 standard/runtime 镜像、两组 index 和 receipts 属于同一 source-bound
-workflow run；普通 `main` push 不会重复构建 standard 镜像。
-例如推送 Git Tag `v1.2.3` 时，五个模板/base 镜像的版本引用均为 `:v1.2.3`；
-后续 `main` 或 `v1.2.4` 发布不覆盖 `:v1.2.3`。稳定 Git Tag（`vMAJOR.MINOR.PATCH`）
-的所有版本索引校验通过后，将 `:latest` 更新到同一索引 Digest 并回读比对；例如稳定版本
-`v1.2.4` 成功发布后，`:latest` 与 `:v1.2.4` 指向相同 Digest。main 和 `v1.2.4-rc.1`
-等预发布 Tag 不更新 `latest`。实际部署选择版本并固定其 Digest。
-发布镜像不登记模板、不提升 readiness，也不代替各模板的真实模型或部署验收。
+稳定版本 `vMAJOR.MINOR.PATCH` 的版本索引通过后才提升 `latest` 并回读。
+预发布、smoke 和按 SHA 的发布不提升 `latest`。实际部署固定不可变 digest。
+镜像发布不登记模板、不提升 readiness，也不代表业务通过。
 
 ## 镜像安装层重复构建验证
 
@@ -99,7 +90,7 @@ BUILDX_BUILDER=your-owned-builder PLATFORM=linux/amd64 \
   node --test --test-concurrency=1 tests/image-installation-reproducibility.test.mjs
 ```
 
-`PLATFORM=linux/arm64` 验证另一架构。需要构建代理时显式设置
+`PLATFORM=linux/arm64` 可独立验证另一架构的构建，不产生工作流发布回执。需要构建代理时显式设置
 `IMAGE_RELEASE_TEST_BUILD_PROXY`；需要缩小反馈范围时用 `IMAGE_RELEASE_TEST_IMAGES` 选择
 `agent-runtime-host,platform-api,platform-worker,enterprise-directory-sync,web,custom-agent-base`
 中的镜像。未声明 context 时普通测试跳过该集成检查，实际发布的双构建门禁继续保留。
@@ -109,7 +100,9 @@ BUILDX_BUILDER=your-owned-builder PLATFORM=linux/amd64 \
 正式单账号的传输选择、存量核查和退出范围见 [Codex 单账号采用与旧路径盘点](CODEX-PASEO.md)。
 
 以下 `AGENT_INFRA_*` 输入只能由受信部署装配。Owner 与 HTTP 请求不能选择 Driver、原生路径、
-endpoint 或 credential。`AGENT_INFRA_RUNTIME_DRIVER=codex` 是固定模板绑定；`fake` 仅用于独立测试。
+endpoint 或 credential。`AGENT_INFRA_RUNTIME_DRIVER=codex` 只指定 Driver，`fake` 仅用于独立测试。
+Paseo 使用 `AGENT_INFRA_RUNTIME_TRANSPORT=paseo-sdk-pod` 和核准的会话绑定。
+[p3 使用普通 V4 模型投影](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)，不要把下文的原生 V2 示例用作 p3 输入。
 Linux Codex Native 须显式选择已准入的执行边界，适用模式以
 [工程 Spec §11.2](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#112-adapter-部署与-registry-边界)
 为准；模式、专属资源或 Worker 签名绑定缺失时拒绝启动。
@@ -118,12 +111,12 @@ Linux Codex Native 须显式选择已准入的执行边界，适用模式以
 | --- | --- |
 | `AGENT_INFRA_RUNTIME_AGENT_ID` | 当前 Agent ID；Grant 必须绑定该 Agent |
 | `AGENT_INFRA_RUNTIME_DATA_DIR` | 当前 Agent PVC 的绝对挂载路径，镜像默认为 `/var/lib/agent-runtime` |
-| `AGENT_INFRA_RUNTIME_TRANSPORT` | 正式单账号 Codex 由 Worker 投影 `paseo-sdk-pod`。旧会话保留原传输 |
-| `AGENT_INFRA_RUNTIME_MODEL_CONFIG` | SDK 使用 V4 的无凭据模型投影。下文 schemaVersion 2 示例用于旧路径 |
-| `AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_*` | 旧配置按保留名称引用。正式 SDK 的 Key 按原 Execution 和版本交付 |
+| `AGENT_INFRA_RUNTIME_TRANSPORT` | 正式单账号采用后，Worker 为新 Codex 会话投影 `paseo-sdk-pod`。旧会话按原绑定恢复 |
+| `AGENT_INFRA_RUNTIME_MODEL_CONFIG` | 按实际 Driver 和通道解析。单账号 SDK 使用无凭据的 V4 模型投影，原 Native V2 示例见下文 |
+| `AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_*` | 仅旧 V2/V3 配置按模型选项引用。V4 不注入这组变量，Relay Key [按 Execution 绑定](../../docs/adr/0016-bind-relay-key-to-execution.md#决策) |
 | `AGENT_INFRA_RUNTIME_WORKER_ID` | 受信 Worker 身份；Codex 必填，或由下述 readiness binding 提供 |
 | `AGENT_INFRA_RUNTIME_READINESS_BINDING` | 可选的 `WorkloadReadinessBindingV1` JSON，精确绑定 Worker、Agent、revision、fence 与镜像 Digest |
-| `AGENT_INFRA_RUNTIME_ISOLATION_MODE` | Linux Codex Native 必填。标准专属 Pod 使用 Worker 签发、Host 校验的 `container-boundary` 与 Provider `workspace-write`；独立业务 Session 的 `session-executor` 使用 §11.2.1 的独立签名和启动准入。SDK Pod 使用自身的签名作用域。 |
+| `AGENT_INFRA_RUNTIME_ISOLATION_MODE` | Linux Codex Native 必填。标准专属 Pod 使用 Worker 签发、Host 校验的 `container-boundary` 与 Provider `workspace-write`；[独立 executor 方案已停止](../../docs/adr/0041-propose-credential-free-codex-session-executor.md#状态)。SDK Pod 使用自身的签名作用域。 |
 | `AGENT_INFRA_RUNTIME_SERVICE_TOKEN` | Worker 到 RuntimeHost 的服务认证凭证 |
 | `AGENT_INFRA_RUNTIME_GRANT_KEY_ID` | 已批准的 Grant 签名公钥标识 |
 | `AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY` | Ed25519 PEM 公钥 |
@@ -138,7 +131,7 @@ worker ID 和 key ID 可组成固定 assembly 时才会装配；缺失、依赖�
 无法确认时保持 `503 unavailable`。如果显式部署模块存在，它必须通过同一 Host/Worker
 contract 返回 assembly；模块失败不会回退到未验证的请求字段。
 
-模型配置结构示例，不包含凭证：
+原 Codex Native V2 的模型配置示例，不含凭据。
 
 ```json
 {
@@ -249,14 +242,16 @@ Platform 文件 fixture 按 Platform API 合同核对路径、认证与请求形
 镜像依次验证四个 Driver。evidence 的 `fileBridgeOrigin` 记录角色、origin、各 Driver 的检查，以及
 镜像内 Codex release pin 与 RuntimeHost 入口摘要。
 
-已发布的不可变镜像可以不重建而单独取得资格，工具来源与镜像来源分别证明：
+已发布的不可变镜像可以单独取得资格。`image_ref` 为获准的完整 GHCR 仓库和 `@sha256:` 摘要，
+`role` 按镜像取 `runtimeHost`、`codex`、`claude`、`opencode` 或 `pi`。`image_sha` 取镜像 OCI revision，
+`tool_sha` 取提供工具的已合入完整提交。先确认选定的 Docker context 和私有证据路径。
 
 ```bash
-docker pull --platform linux/amd64 <repository>@sha256:<digest>
-node deploy/release/runtime-probe.mjs --file-bridge-qualification \
-  --role <runtimeHost|codex|claude|opencode|pi> --image-source <镜像 OCI revision> \
-  --platform linux/amd64 --namespace <目标 namespace> \
-  <repository>@sha256:<digest> /private/file-bridge-evidence.json
+docker --context "$docker_context" pull --platform linux/amd64 "$image_ref"
+DOCKER_CONTEXT="$docker_context" node deploy/release/runtime-probe.mjs --file-bridge-qualification \
+  --role "$role" --image-source "$image_sha" \
+  --platform linux/amd64 --namespace "$namespace" \
+  "$image_ref" "$evidence_file"
 ```
 
 checkout 必须干净；镜像来源必须在该 checkout 的历史中，镜像内 Codex release pin 必须等于镜像来源提交
@@ -271,10 +266,10 @@ CLI，每次一个镜像与角色：
 
 ```bash
 gh workflow run qualify-runtime-file-bridge.yml --ref main \
-  -f tool_source_sha=<已合入 main 的 40-hex 提交> \
-  -f image=ghcr.io/agoraio-extensions/agent-infra/<repository>@sha256:<digest> \
-  -f image_source_sha=<镜像 OCI revision> \
-  -f role=<runtimeHost|codex|claude|opencode|pi> -f namespace=<目标 namespace>
+  -f tool_source_sha="$tool_sha" \
+  -f image="$image_ref" \
+  -f image_source_sha="$image_sha" \
+  -f role="$role" -f namespace="$namespace"
 ```
 
 - workflow 只在 `main` 上运行。输入在 checkout 前按固定格式校验，只经环境变量进入脚本，错误信息不回显
@@ -361,7 +356,7 @@ run/attempt、候选 digest、Browser 声明、V4 fingerprint 与专项回执，
 
 ## Claude Native 核心验收
 
-本节验证正式目录中的 Claude Native。具名 Paseo 预览按[四模板预览绑定](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#四模板-paseo-stdio-预览绑定)单独取证。
+本节保留原目录中 Claude Native 的兼容性验证。原 Paseo 候选另见[历史绑定](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#四模板-paseo-stdio-预览绑定)。
 
 Claude 静态绑定 `AGENT_INFRA_RUNTIME_DRIVER=claude`，只消费共享 Runtime 配置 V3 中
 `anthropic-messages-v1` 的 active 选项。目录明确 `bearer` 或 `api-key`；模型值使用实际
@@ -407,7 +402,7 @@ Digest、source label、non-root/只读根/可写挂载，以及同一镜像运�
 ## Generic ACP 与 OpenCode 核心验证
 
 本节仅验证原 OpenCode 直连 ACP 绑定。`acp` 是模板的 `driver` 字段值，不能据此推断 Provider。
-[Paseo stdio 预览](../../docs/architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)要求内置
+原 [Paseo stdio 候选](../../docs/architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)要求内置
 `opencode`，旧自定义 ACP 和直连 ACP 的结果不能用于验收该候选。
 
 直连路径通过 `AGENT_INFRA_RUNTIME_DRIVER=acp` 绑定，由 Generic ACP Driver 消费
@@ -453,8 +448,7 @@ OpenCode 真实模型验收须分别运行 `--negative-target workspace` 和
 
 ## Pi RPC 核心 Driver
 
-本节验证 Pi 直连 RPC。内置 Pi Provider 的实际命令与工具请求按
-[候选矩阵](../../docs/architecture/HLD-agent-runtime-M1.md#paseo-stdio-候选的命令与-skill)另验。
+本节保留 Pi 直连 RPC 验证。内置 Pi Provider 的命令与工具请求见原[候选矩阵](../../docs/architecture/HLD-agent-runtime-M1.md#paseo-stdio-候选的命令与-skill)。
 
 直连路径通过 `AGENT_INFRA_RUNTIME_DRIVER=pi` 绑定，消费与 Claude、Generic ACP 相同的
 Messages V3 配置。版本、源码和 CLI bundle 校验值以
@@ -489,13 +483,10 @@ CI 在固定 Linux 镜像中运行同一 conformance，并沿用 non-root、只�
 
 ### p3 具名预览
 
-仅 [#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 指定的四款新会话按
-[工程 Spec §13.5.4 的 p3 通道核验](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-四款候选的通道核验)
-接入。[#5957](https://github.com/AgoraIO-Extensions/agent-infra/issues/5957) 核对原生启动及工具请求的实际往返，
-[#5817](https://github.com/AgoraIO-Extensions/agent-infra/issues/5817) 在 Host 复核原授权与原操作。
-以下原路径的进程、双向句柄和启动门证明不作为本次 p3 前置，原证明仍记为未通过。
-按 [Runtime HLD §11.2.1](../../docs/architecture/HLD-agent-runtime-M1.md#1121-paseo-stdio-候选验证)
-分别记录组件、正式镜像和现场结果。声明存在、目录可见或组件测试通过均不能签收真实调用。
+[#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 只验证[上文的 Codex 通道](#p3-paseo-stdio-候选入口)。
+核对[原生启动、工具请求与实际往返](https://github.com/AgoraIO-Extensions/agent-infra/issues/5957)，
+[Host 复核原授权与原操作](https://github.com/AgoraIO-Extensions/agent-infra/issues/5817)。分别记录组件、镜像和现场结果。
+以下原方案的进程、双向句柄和启动门证明不作为 p3 前置，原证明仍记为未通过。
 
 ### 原启动证明路径
 
@@ -519,12 +510,12 @@ pidfd 终止已核实实例，原启动方负责回收子进程。当前普通 c
 
 ### 组件验证
 
-RuntimeHost 类型检查覆盖镜像控制组件的 TypeScript 源码。构建时使用锁定的 TypeScript
+以下是原多目标组件套件，只用于对照镜像内容和进程边界。RuntimeHost 类型检查覆盖镜像控制组件的 TypeScript 源码。构建时使用锁定的 TypeScript
 编译器生成运行文件，再按四个最终目标回读相同程序。取得同一架构下的本地镜像 ID 后执行：
 
 ```bash
 node deploy/runtime/paseo/verify-stdio-images.mjs \
-  <docker-context> <source-sha> <codex-iid> <claude-iid> <opencode-iid> <pi-iid>
+  "$docker_context" "$source_sha" "$codex_iid" "$claude_iid" "$opencode_iid" "$pi_iid"
 ```
 
 验证从各最终目标回读来源和摘要，在独立 Linux PID namespace 中以 UID/GID 1000、

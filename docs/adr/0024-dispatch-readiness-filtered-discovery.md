@@ -2,11 +2,11 @@
 
 ## 状态
 
-草案，待 [#2676](https://github.com/AgoraIO-Extensions/agent-infra/issues/2676) 评审后采纳；实现归属 [#2457](https://github.com/AgoraIO-Extensions/agent-infra/issues/2457)。
+[#2676](https://github.com/AgoraIO-Extensions/agent-infra/issues/2676) 的设计已随 [#2677](https://github.com/AgoraIO-Extensions/agent-infra/pull/2677) 合入。下文 SQL 和查询计划保留评审时的例子，实际[发现条件](../../packages/platform-store/src/conversation-dispatch-sql.ts)与[事务认领](../../packages/platform-store/src/conversation-dispatch-claim.ts)见 [#2457](https://github.com/AgoraIO-Extensions/agent-infra/issues/2457)。
 
 ## 背景
 
-Platform Worker 通过固定轮询发现到期的 Conversation outbox，再在数据库事务中重新取得 Agent、Conversation、Execution 和 outbox 锁并做权威准入。发现阶段目前只检查 outbox 的时间、租约和等待期限，因此 Session Sandbox 尚未就绪的业务任务、以及已停止 Agent 的无生命周期调谐条目，每个轮询周期都会进入一次 claim 事务。
+Platform Worker 通过固定轮询发现到期的 Conversation outbox，再在数据库事务中重新取得 Agent、Conversation、Execution 和 outbox 锁并做权威准入。原发现阶段只检查 outbox 的时间、租约和等待期限，因此 Session Sandbox 尚未就绪的业务任务、以及已停止 Agent 的无生命周期调谐条目，每个轮询周期都会进入一次 claim 事务。
 
 `busy` 已在 #2671 中改为 `waiting` 观测，但这只降低了错误日志噪声，不能减少重复锁事务。发现阶段可以过滤“当前已知不可能成功”的条目，但发现结果只是提示，不能替代 claim 中的授权、fence、租约和状态复核。
 

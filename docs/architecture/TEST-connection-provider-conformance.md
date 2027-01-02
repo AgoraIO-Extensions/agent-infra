@@ -1,13 +1,11 @@
 # Connection Provider 测试计划
 
-本文是 Provider catalog 的通用测试计划，测试范围按各 Provider 与 Action 的批准记录确定。
-现行 Connection 的独立身份、授权与执行边界见 [Connection M1 HLD §1](HLD-connection-M1.md#1-状态与权威)
-和[工程 Spec §13.4](SPEC-agent-infra-M1-engineering-architecture.md#134-实现与详细设计归属)。
+本文保留 Provider 测试方案。独立身份、授权与执行边界见 [Connection PRD](../prd/PRD-connection-M1.md#3-系统边界)
+及[工程 Spec §13](SPEC-agent-infra-M1-engineering-architecture.md#13-connection-架构)。区分以下范围。
 
-首个 GitHub Pilot 的 Provider 与 Action 范围按 [HLD §9](HLD-connection-M1.md#9-provider-pilot) 执行，
-验收和成功声明以 [Connection PRD §10](../prd/PRD-connection-M1.md#10-首个-github-pilot-验收)
-和 [HLD §13](HLD-connection-M1.md#13-pilot-验收与成功声明) 为准。下文的 GitHub Actions E2E
-记录通用计划中的一条生命周期测试入口，Pilot 仍须逐项取证。
+- [首个 GitHub Pilot](../prd/PRD-connection-M1.md#10-首个-github-pilot-验收)只验[三项获准 Action](../prd/PRD-connection-M1.md#5-provider-与-action)，包括真实创建 PR。
+- 本仓库的[独立工作流](#github-actions-e2e)验证测试仓库 Issue 与评论的生命周期。它不覆盖上述 PR 场景，也不扩大 Pilot 权限。
+- 下列覆盖率和分层测试是通用目标。实际运行以各 Provider 的批准范围和原生回执为准。
 
 ## 测试清单
 
@@ -48,8 +46,8 @@ project/repository、Jira project、Confluence space。优先使用独立 test t
 
 ### GitHub Actions E2E
 
-GitHub 的第一条真实闭环由 `Connection GitHub E2E` workflow 执行。它使用固定的生产 Connection
-MCP endpoint 和确定性 Action 序列，不运行 Codex 或其他模型。执行边界固定为：
+[Connection GitHub E2E](../../.github/workflows/connection-github-e2e.yml) 定时或手动触发，执行[固定用例](../../tests/github-connection-e2e.mjs)。
+它从 `CONNECTION_E2E_ENDPOINT` 读取受保护的 HTTPS `/mcp` 地址，使用确定性 Action 序列，不运行 Codex 或其他模型。执行边界固定为：
 
 - Provider Connection external account ID：`328682695`
 - owner：`AGORAconnectionE2E`
@@ -70,6 +68,8 @@ repository 删除、协作者变更、fork、workflow、merge 或 release mutati
 不能由 nightly 自动接受新版本。
 
 ## 测试层级与门禁
+
+下列是 Provider 侧的测试规划。本仓库 PR 门禁由[开发工作流](SPEC-ai-native-development-workflow.md#72-基础-gate)定义。
 
 - 每个 PR：UT、Adapter contract、PostgreSQL integration；不访问第三方站点。
 - 合并后：真实 Provider read smoke，只读取专用测试项目。

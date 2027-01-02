@@ -14,13 +14,13 @@ node scripts/dev-preflight.mjs worktree /absolute/path/to/worktree fix/3472-exam
 worktree `HEAD`。任一步失败都不能进入实现阶段。命令输出的 JSON 是本次开发的 provenance
 receipt，应和 Issue、branch、PR 一起保存；它不包含凭证或工作区正文。
 
-原生 worktree 工具创建后，必须立即执行：
+若已由原生工具按同一已回读的 SHA 创建 worktree，立即执行以下核对，无需再建一棵。
 
 ```bash
-node scripts/dev-preflight.mjs verify /absolute/path/to/worktree <source-sha>
+node scripts/dev-preflight.mjs verify /absolute/path/to/worktree "$source_sha"
 ```
 
-没有这个回读结果，不能声称 worktree 基于最新 main。
+`source_sha` 取创建前 fetch 后锁定的完整提交。`verify` 只比较所给 SHA 和 worktree HEAD，不会 fetch，也不校验目录是否干净。
 
 ## 验证计划
 
@@ -33,8 +33,10 @@ node scripts/dev-preflight.mjs plan
 `fullReason` 说明采用完整本地计划的原因，`gates` 列出 PR 仍需满足的门禁和评审要求。
 CI 的全量验证范围见[工作流 §2.1](../architecture/SPEC-ai-native-development-workflow.md#21-五项交付规则)。
 
-- 只改[受检文档](../../scripts/markdown-files.mjs)时，本地仅要求空白检查、Markdown lint 和链接检查，`skipped` 为空。
-  随运行时镜像安装的 Skill 文件还须验证镜像。
+- 只改[默认受检文档](../../scripts/markdown-files.mjs)且不含 `deploy/runtime/skills/` 时，本地仅要求空白、Markdown lint 和链接检查，`skipped` 为空。
+  [路径分类](../../scripts/validation-impact.mjs)将整个 `deploy/runtime/skills/` 视为运行时输入，即使只改其中的 README，也要按实际回执验证。
+- `apps/`、`packages/`、`tests/`、`scripts/`、`skills/` 下的说明不在默认 Markdown 扫描范围。它们仍按所在路径选择本地检查，
+  例如 `packages/` 触发完整本地计划。默认链接检查通过不能证明这些说明中的引用有效。
 - 只改能确定独立的工程检查及其测试时，执行 `pnpm check` 和 receipt 列出的 `node --test` 命令。
   [判定模块](../../scripts/validation-impact.mjs)检查脚本依赖，并沿引用关系收集受影响的测试。无法确定依赖或找不到测试时跑全量。
   `pnpm test:meta` 由 CI 运行，本地列入 `skipped`。
@@ -49,7 +51,7 @@ npx --yes --package=markdown-link-check@3.15.0 -c \
   "node .github/scripts/check-markdown-links.mjs \"\$(command -v markdown-link-check)\""
 ```
 
-预检和两项 Markdown 检查共用上述路径规则。链接检查验证本地目标。
+两项 Markdown 检查按默认范围选取文件。链接检查验证本地目标和 Markdown 锚点。
 其余检查按 receipt 使用仓库的 `pnpm` 脚本和 [CI 的工作流检查命令](../../.github/workflows/ci.yml)。
 
 `pnpm docker:build` 用于本地排查镜像问题。纯文档 receipt 省略该命令，其他 receipt 把它列为跳过项。
@@ -104,13 +106,17 @@ node scripts/dev-preflight.mjs plan   # 不再带 node 字段
 
 - 通过预检创建工作区，禁止强推。提交遵守 Conventional Commits。创建 PR 时用 `--body-file`，
   核对最新 main、冲突、落后提交数、Issue Gate、认领和 AC。仅维护者能加 `ci:skip`。
-- 合入前按[工作流 §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)确认同头检查与讨论。
-  [身份校验](../../scripts/checks/authority.mjs)核对本机原生聊天、线程、活动派单、有效 Issue 认领、
-  本仓 PR 和当前完整提交。只有获授权主会话可以按精确 head 合入或撤销既有自动合入。
+- 合入与撤销权限见[工作流 §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)。
+  [身份检查](../../scripts/checks/authority.mjs)复核本机原生线程、仓库实例、有效认领期和 PR 来源，拒绝 Worker。
+  普通主会话在原 Git 工作区执行。研发 Bot 可由原 Home 或完整群席进入本仓库执行合入，
+  主票与 PR 须指向同一在办 Item、原席和本代直接派单。原 Worker 正常完成不解除创建者的责任。
+  [Hook](../../scripts/checks/hook.mjs)核对 `refs/remotes/origin/<PR 来源分支>` 直接指向当前完整 head，
+  不能用主树 HEAD 或本地同名分支代替。受信检查不代办 PR-Agent、必需检查和讨论核实。
 - 一般部署写入限上线负责人原聊天派出的本机 `release-<tag>` Worker。业务 `accept` 限另派的
   `accept-<tag>` Worker。两者均核当前派单、创建人、工作区与实际原生绑定。身份、时效或唯一性不明就停。
-  原有只读操作仍开放。接收端的 `operation=status` 可查询，恢复和清理限发布 Worker。
-  P3 写入另受下文的许可、字节、时窗和独占预留约束。
+  旧生产有 `status`、`diff`、`verify`，预览只提供其中的 `status`。接收端的 `operation=status` 可查询，
+  恢复和清理限原发布 Worker。Hook 的命令分类不扩大[派单范围](../architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)。
+  p3 发布写入另受[专用入口](#p3-单次发布的双侧核对)限制。
 
 ## 工作区保护
 
@@ -132,81 +138,73 @@ node scripts/dev-preflight.mjs plan   # 不再带 node 字段
 ## 工程诊断
 
 PR Gate 的跳过理由见对应 GitHub Actions Summary。复现性质测试时，在对应提交使用
-`PROPERTY_SEED=<seed> node scripts/gate-properties.mjs full`，或用 `node tests/properties/run.mjs <样本文件>` 回放。
-用 `node deploy/release/queue-status.mjs <Actions 运行编号>` 核对单次运行及候选。
+`PROPERTY_SEED="$seed" node scripts/gate-properties.mjs full`，其中 `seed` 是原整数种子。已有样本用 `node tests/properties/run.mjs "$sample_file"` 回放。
+用 `node deploy/release/queue-status.mjs "$run_id"` 核对单次旧生产、卷维护或预览运行及候选。
 目标队列、生产纠正来源、实际部署与验收见[发布检查](../../.agents/skills/release/SKILL.md)。
 
 ### p3 单次发布的双侧核对
 
-[#6045](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045) 的软件先独立合入。原上线负责人核实受信主线入口已更新、原组只读准备已结束，
-再从原发布组创建唯一的本机 Codex 发布子 Worker，等待单独的许可 PR。原工作流、CI、队列、Environment、RBAC 和
-[发布回执](../../.agents/skills/release/SKILL.md)仍逐项核查。旧单、重试、续办及 #6047 的对照提示均无发布权。
+[原组的授权与现场范围](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810)、
+[迁移后执行版本和防重要求](https://github.com/AgoraIO-Extensions/agent-infra/issues/6202)分开核对。
+沿用原安装、应用、账户、已完成的准备和预留。核查派单不产生新的签发、投递或部署许可。
+原预留交接证据确实无法补齐时，只有独立证据同时排除已生效、迟到生效和重复投递，才可按原决定替代预留一次。
+新旧不可并用，不增加首投次数。不能证明时保留原号查效，不能将本机未发送视为远端未受理。
 
-1. 正式 Worker 在本仓工作树根目录用普通 Bash 工具单独执行一次 `true # agent-infra p3 6045 binding`。
-   原 PreToolUse 先判定，再在附加提示中给出 `p3 binding` 与指纹。Shell 自身不生成指纹。
-2. 上线负责人在原派单聊天中从受审主线根目录执行 `node deploy/ack/p3-caller.mjs --verify-source`。
-   [核对程序](../../deploy/ack/p3-caller.mjs)从本机 Orca 的 `status` 核实调用者，按 `worker-list`、`dispatch-show`、
-   `agent show`、`task-list` 和 `worker-show` 核对唯一在场位置、创建聊天、发布 Run、当前 Task 和 Dispatch。
-   派单方须是实际创建者，Worker 须是实际受派者。只读投影当前原生绑定的 `adopted_native_id` 并反查唯一聊天，
-   Worker 侧还须等于回调 `session_id`。终端创建回执中的 Orca 会话号不能填在线程位置。
-3. 指纹为以下有序数组经 `JSON.stringify` 后 UTF-8 字节的 SHA-256 小写十六进制，无尾换行。
-   依次取 `creator_orca_session_id`、`run_id`、`task_id`、`id`（Dispatch）、`assignee_orca_session_id`、
-   `adopted_native_id`、`worktreeId`、`assignee_handle`、`dispatched_at`（UTC 原串）。
-   双侧结果须相同。无提示、`unverified`、多项、缺页、超时或冲突均停止。仅共享指纹和核对结论。
-   原负责主会话用 `node --test tests/p3-release.test.mjs` 复算[合成向量和声明](../../tests/p3-release.test.mjs)。
-4. 原上线负责人核对原组、正式用途及[交接范围](https://github.com/AgoraIO-Extensions/agent-infra/issues/6030#issuecomment-7961847925)。
-   许可 PR 只首次添加 `.github/p3-release-6045.json`，按 [reviewedPermit](../../deploy/ack/p3-release.mjs) 的
-   `expected` 字段顺序用两空格缩进和一个尾换行，`bindingSha256` 取本次双侧实核值。走[同头核验与合入](../architecture/SPEC-ai-native-development-workflow.md#9-合并)。
-   每次从 GitHub 重新读取受保护 main 和唯一新增记录，核对合入 PR、受评 head 的 PR Gate 及同一文件 blob。
-   从首次合入时间和派单开始时间的较晚者起计 24 小时。删去记录即撤销，变更或恢复旧记录、任务结束、撤权或改绑均拒绝。
-5. 只在原受保护 `deploy-preview.yml` 的原生 API 入口按 [p3Request](../../deploy/ack/p3-release.mjs) 的固定参数逐步提交。
-   应用固定为 `510c6e9f731700ef4689ea7ead376f42ce6974b6`。仅 `deploy` 必填
-   [核定的 457 字节构建声明](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-7989977840)，按
-   `BrowserCapabilityDeclarationV1Schema` 解析后用 `JSON.stringify` 一次定序。核对原 Prepare、父运行、attempt、十镜像计划、
-   Pi、Claude、OpenCode 的声明摘要和实际镜像与修订。Codex 镜像省略摘要。[具名 Scope 与撤下](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md)独立核验。
-6. 每步独占预留在 `~/.local/state/dev-agents/agent-infra/p3-6045/`。只用原生响应的 `workflow_run_id` 定位同次运行，
-   按原队列与首次 attempt 回读成功后才继续。若进程中断、编号缺失或写入结果未知，保留预留，只对账，禁止重投或手填回执。
+1. 原发布 Worker 在工作树根目录单独执行 `true # agent-infra p3 6045 binding`。
+   指纹来自已加载的 PreToolUse 附加提示，Shell 本身不产生证明。
+2. 原派单方从受信主线执行 `node deploy/ack/p3-caller.mjs --verify-source`。
+   [双方](../../deploy/ack/p3-caller.mjs)分别核对创建者、Run、Task、Dispatch、实际执行者、原生线程、
+   工作区和派发时刻。不能拿 Orca 会话号代替原生线程。只交换指纹和结论，缺失、`unverified` 或不同即停。
+3. [发布程序](../../deploy/ack/p3-release.mjs)在本地受保护入口核对实际调用方、
+   [首装范围](../../deploy/ack/preview-p3-scope.ts)、受审与实合版本、时窗及原件。
+   `submit` 由程序独占预留、构造请求并保存原生答复。禁止直接派发 workflow、重定向补写回执或复用旧许可。
+   `received` 只表示收到运行编号。失答时 `reconcile` 核原编号或原步骤名。撤回时立即停新，
+   按[原运行取消与对账](../../deploy/ack/p3-cancel.mjs)核实撤回依据、已受理效果和终态，`cancel` 只接原运行号。
+   本机停派、远端取消完成和业务撤权分别确认。
 
 #### 原 p3 来源检查的下载失败接续
 
-[#6061](https://github.com/AgoraIO-Extensions/agent-infra/issues/6061) 仅适用于
-[51348330462/1](https://github.com/AgoraIO-Extensions/agent-infra/actions/runs/51348330462/attempts/1)。
-[重跑](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)沿用原派发提交与工作流，
-attempt 递增，无法通过[首次检查绑定](../../deploy/ack/preview-source-check.ts)。接续使用合入修复后的受保护 main，
-每笔运行仍用各自预留的执行头，应用版本、派单和许可沿用上文。最晚北京时间 2026-12-24 21:38:29 失效。
-
-1. 原发布组核对已加载的守卫、原许可、任务、队列和原件。原检查的 `.intent` 和 `.run` 只读保留。
-   守卫按原生运行及首次 attempt 核对原执行头、发起者、全部十项作业、来源准入成功及下载步骤失败，
-   核实安装、投递、检查、镜像和 Apply 均未执行。
-2. 仅此一次，原 `check-input-source` 请求的单一标准输出重定向只把末名换成
-   `check-input-source.51348330462-1.run`。守卫独占创建同干名 `.intent`，绑定原运行、attempt 和新派发头。
-   任一文件已存在、回读有冲突或结果未知时停止并对账。
-3. 新编号的首次 attempt 成功后，核对同次检查作业的 `PREVIEW_INPUT_SOURCE_CHECK_OK`、槽位、运行和 attempt。
-   原失败与新成功均须可回读，才按原顺序继续 `prepare-namespace` 和 `deploy`。后续每步重新核对，失败不追加接续。
+[#6061](https://github.com/AgoraIO-Extensions/agent-infra/issues/6061)只解释[原来源检查失败](https://github.com/AgoraIO-Extensions/agent-infra/actions/runs/51348330462/attempts/1)及一次接续。
+[受保护入口](../../deploy/ack/p3-release.mjs)把原检查、接续和空间准备作为历史配对核实。
+保留各自的意图、执行头和首次 attempt，不再执行该接续，也不能用[重跑](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)或空目录补齐原件。
+[交接](https://github.com/AgoraIO-Extensions/agent-infra/issues/6030#issuecomment-7961847925)、[构建声明](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-7989977840)、[旧顺序](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-7997074572)与[时限](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-7996992434)只供核对原记录。
 
 #### p3 逐版复用和撤下
 
-[核准的顺序和固定末名](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-7997074572)
-沿用上述任务、许可、截止和同一份构建声明。普通初装仍为 `deploy.run`。后续仅依次为
-`codex`、`withdraw-codex`、`claude`、`withdraw-claude`、`pi`、`withdraw-pi`、`opencode`、`withdraw-opencode`。
-每次仅用 `deploy.<前一成功部署运行号>-1.<阶段>.run` 及同干名独占预留。核对全部旧原件、首次 attempt、
-实际 Apply、安装版本和修订。名称只区分原件。其他普通配置改版和最终撤权另行逐版核准。
+[首装预检](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)只核 Codex 的普通 V4 路径。
+员工实登后按原申请核对本人及 Codex Agent 的付费用途。
+[原四模板计划](../../deploy/ack/ACCEPTANCE-COMMAND.md#p3-四模板付费用途准备与接续)不能用来准备单款。
+[普通配置差异](../../deploy/ack/PREVIEW-ORDINARY-DIFF.md)仅在确有需要时单独核准。
 
-**目前停在首款采用的来源更新及预留之前。** 当前可查的成功回执无法保证撤下时主线仍可选中原 Prepare，
-排队、原操作对账、回读和撤权也缺完整上界。安装者和守卫均拒绝新增采用，不能用手填数据或评论解除。
-原组核对[分段时间](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-7996992434)时，
-以停止新增业务并完成原操作对账和本款 Scope 到期两者的较晚者为撤下最早时刻。撤下及各项收尾必须严格早于
-各自外层截止。[时间计算](../../deploy/ack/preview-p3-sequence.ts)只用于排除不足的排程，不赋权。
+采用前核对同一 Prepare、Mirror、实际成功 Apply、安装、配置版本与剩余时间，
+按[授权的启用与撤下](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045)核实配套撤下依据及可执行的恢复路径。
+已采用后即使业务失败也须按授权撤下。沿原操作对账，独立核实原授权失效、新会话回退和末版临时权限收回，
+不再转入其他模板。原会话和未决记录保留。
+[现有阶段解析](../../deploy/ack/preview-p3-sequence.ts)保留多模板顺序。若程序要求额外阶段、旧签件或缺少单款收尾能力，
+先交原开发核实，不能手工改动阶段、预留或回执。
 
-- 原安装者沿[版本包流程](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md)保留普通原件，复算拟采用与专用撤下
-  两个不同版本并按[具名配置](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md#p3-具名-paseo-stdio-候选)分别渲染。
-  撤下用新版本移除选择，Claude 同时移除具名 Scope。来源更新和输入投递分别对账，已上传不等于已生效。
-- 受保护预检与投递对照前次目标绑定及配置包。后续只允许当前主线真实选择命中原 Prepare、attempt、
-  Registry 和十镜像，必须有匹配的自动 Mirror。原 PR Gate 与 Daily 准入逐次核，Daily 首 100 项之外、
-  过期或待完成均不补派、不等待。ensure 仅核现存目标摘要和平台。投递后任何不明只对账。
-- 原 writer 核实际安装、版本、修订、两角色与登记。已证采用后，业务失败也须按时撤下，仍需满足技术前提。
-  旧签发端退出、原 Host 集及失效终验均需证据，Claude 分别核两集合及组合。独立 Kiro 只在原产品入口核验
-  本人、旧会话和新会话回退。未核清不进下一款。
+## 本机状态与回执
+
+新任务的脱敏记录放在 `~/.local/state/agent-infra/records/`（目录 `0700`）。保留
+`dev-preflight` 的 `verify`、`plan` 输出时由调用方脱敏后写入，命令本身只输出回执。
+凭据仍在原受控位置，记录只引用路径。不要把临时构建、私有输入或用户正文放进记录目录。
+
+仅对新建的本机 [ACK 验收与 p3 申请计划](../../deploy/ack/ACCEPTANCE-COMMAND.md)、
+[透传该变量的模板预检](../../deploy/ack/TEMPLATE-PREFLIGHT-RUN.md)和
+[普通节点预热](../../deploy/ack/WARM-NODES.md)，在对应命令前设置
+`AGENT_INFRA_STATE_DIR="$HOME/.local/state/agent-infra/records"`，不全局导出。
+预热显式 `--receipt` 优先，选择该目录下未用过的文件。已开始的操作仍按原目录和编号对账。
+
+以下实现仍固定使用 `~/.local/state/dev-agents/agent-infra/` 下的原记录，不受该变量控制。
+
+| 读取或保留的状态 | 对应程序 |
+| --- | --- |
+| `p3-6045/` 的派发预留和原生回执 | [p3-release](../../deploy/ack/p3-release.mjs) |
+| `p3-6045-first-network/` 的共享记录，私有部分仍在原受控位置 | [preview-initial-network](../../deploy/ack/preview-initial-network.ts) |
+| `p3-6045-ordinary-<摘要>` 的装后独占记录 | [preview-p3-post-install](../../deploy/ack/preview-p3-post-install.ts) |
+| `blockers/deploy-production.json` 与同一旧根下的 `.blocker-deploy-production.lock/` | [production-correction](../../deploy/release/production-correction.ts) |
+
+保留预留和锁，不在旧目录另建任务状态。目录缺失或交接不明时先查原件，不能用空目录、软链接或新预留推定没有在途操作。
 
 ## 部署与镜像同步 runner 镜像
 
