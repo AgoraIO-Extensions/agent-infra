@@ -108,6 +108,7 @@ export interface ProductionPlatformApiInputV1
 	/** Trusted deployment-owned reserve policy; never populated from an HTTP request. */
 	readonly sessionSandboxReserves?: PlatformApiAssemblyInput["sessionSandboxReserves"];
 	readonly sdkSessionWriteApprovals?: readonly import("@agent-infra/model-catalog").SdkSessionWriteApprovalV1[];
+	readonly codexWorkspaceSummary?: PlatformApiAssemblyInput["codexWorkspaceSummary"];
 	readonly workspaceCheckpointProfile?: PlatformApiAssemblyInput["workspaceCheckpointProfile"];
 	readonly agentApiCreation?: {
 		readonly allowedPrincipals: NonNullable<
@@ -782,6 +783,7 @@ export function createProductionPlatformApiAssemblyInputV1(
 			? { connectionHistoricalRevocation }
 			: {}),
 		sdkSessionWriteApprovals: input.sdkSessionWriteApprovals,
+		codexWorkspaceSummary: input.codexWorkspaceSummary,
 		...(input.sessionSandboxReserves
 			? { sessionSandboxReserves: input.sessionSandboxReserves }
 			: {}),

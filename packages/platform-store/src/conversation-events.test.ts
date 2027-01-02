@@ -4,6 +4,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { RuntimeSkillEvidenceEventV1 } from "@agent-infra/contracts/runtime";
 import {
 	ConversationEventError,
 	type ConversationEventTransactionPortV1,
@@ -1876,57 +1877,34 @@ describe("PostgreSQL batched delta persistence (#3378)", () => {
 	});
 });
 
-it("commits private fixed Skill evidence with the original cursor, and refuses stale or conflicting writes", async () => {
-	const agentId = "agent_skill_event";
-	const actorId = "actor_skill_event";
+async function seedSkillExecution(
+	agentId: string,
+	actorId: string,
+	binding: Omit<RuntimeSkillEvidenceEventV1["payload"], "fact">,
+) {
 	const { conversationId, executionId } = await seedConversation(
 		agentId,
 		actorId,
 		"web",
 	);
 	const authorizationRevision = "authorization_event";
-	const sourceCommit = "a".repeat(40);
-	const binding = {
-		provider: "opencode" as const,
-		sourceCommit,
-		version: "1.0.0",
-		capabilityId: "fixed-skill",
-		directoryRevision: "fixed-directory",
-		packageDigest: "b".repeat(64),
-		manifestDigest: "c".repeat(64),
-		parametersDigest: "d".repeat(64),
-		operationRef: "skill-original",
-		attemptRef: "skill-attempt-1",
-	};
+	const keyId = `synthetic-${executionId}`;
 	const itemId = `conversation:native-capability:${executionId}`;
 	await client`insert into platform.agents(id, authorization_revision) values (${agentId}, ${authorizationRevision})`;
 	await client`insert into platform.relay_key_subjects(purpose, subject_id, last_version, current_version)
 		values ('personal', ${actorId}, 1, 1)`;
 	await client`insert into platform.relay_key_versions(purpose, subject_id, key_version, key_id, ciphertext)
-		values ('personal', ${actorId}, 1, 'synthetic-key', ${client.json({
+		values ('personal', ${actorId}, 1, ${keyId}, ${client.json({
 			purpose: "personal",
 			subjectId: actorId,
-			keyId: "synthetic-key",
+			keyId,
 			keyVersion: 1,
 		})})`;
 	await client`update platform.conversation_executions set runtime_submit_protocol='v4',
 		original_operation_digest=${"e".repeat(43)}, execution_source='web',
 		original_submit_host_session_ref='host-skill-fixture',
 		relay_key_purpose='personal', relay_key_subject_id=${actorId},
-		relay_key_id='synthetic-key', relay_key_version=1 where execution_id=${executionId}`;
-	await client`
-		insert into platform.conversation_audit_events
-			(id, conversation_id, execution_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
-		values (${`sandbox:${conversationId}`}, ${conversationId}, null, ${agentId}, ${actorId}, 'conversation.sandbox.allocated',
-			'trace-event', 'request-event', now(), ${client.json({
-				paseoStdioCandidate: {
-					provider: binding.provider,
-					sourceCommit,
-					sha256: "f".repeat(64),
-					validUntil: Date.now() + 60_000,
-				},
-			})})
-	`;
+		relay_key_id=${keyId}, relay_key_version=1 where execution_id=${executionId}`;
 	await client`
 		insert into platform.task_authorization_records(id, execution_id, boundary)
 		values (${`grant:${executionId}`}, ${executionId}, ${client.json({
@@ -1996,6 +1974,256 @@ it("commits private fixed Skill evidence with the original cursor, and refuses s
 			payload: { ...binding, fact: "native_accepted" as const },
 		},
 	};
+	return { write, accept };
+}
+
+const untrustedCodexSkill = {
+	provider: "codex",
+	sourceCommit: "a".repeat(40),
+	version: "0.1.0-candidate.1",
+	capabilityId: "1".repeat(64),
+	directoryRevision: "2".repeat(64),
+	parametersDigest: createHash("sha256").update("chosen.txt").digest("hex"),
+	packageDigest:
+		"1ab20d81137fec09e015d9eadf953b37f4514c3b2cc02ead0dd879e7c2a86889",
+	manifestDigest:
+		"9bbef33672b700f43a6e700263a51fef1a0d534d44bf9d4940af84006f37c2d0",
+	operationRef: "operation",
+	attemptRef: "original",
+} as const;
+
+it("keeps unanchored or historical facts out of an ordinary Codex Skill result", async () => {
+	const { write, accept } = await seedSkillExecution(
+		"codex-skill-agent",
+		"codex-skill-actor",
+		untrustedCodexSkill,
+	);
+	const { actorId, conversationId } = write;
+	const { executionId } = write.event;
+	const scope = { actorId, channelId: "web" };
+	const adapter = new PostgresConversationEventTransactionV1({ databaseUrl });
+	const reader = new PostgresConversationQueryV1({ databaseUrl });
+	const detail = () => reader.getExecution(scope, conversationId, executionId);
+	try {
+		expect(await adapter.supportsSkillEvidence()).toBe(true);
+		expect(await detail()).toMatchObject({
+			execution: {
+				executionId,
+				status: "unknown",
+				nativeInvocation: {
+					kind: "skill",
+					version: untrustedCodexSkill.version,
+				},
+			},
+		});
+		for (const changed of [
+			{ actorId: "other-actor" },
+			{ agentId: "other-agent" },
+			{ sessionGeneration: 2 },
+			{ executionDeliveryFence: 4 },
+		])
+			expect(await adapter.persistSkillEvidence({ ...write, ...changed })).toBe(
+				"stale",
+			);
+		for (const input of [write, accept, write])
+			await expect(adapter.persistSkillEvidence(input)).rejects.toMatchObject({
+				code: "unavailable",
+			});
+		expect(await detail()).not.toHaveProperty("skillEvidence");
+		expect(
+			await client`select skill_evidence, last_runtime_cursor from platform.conversation_executions where execution_id=${executionId}`,
+		).toEqual([{ skill_evidence: null, last_runtime_cursor: null }]);
+		expect(
+			await reader.getExecution(
+				{ ...scope, actorId: "other-actor" },
+				conversationId,
+				executionId,
+			),
+		).toBeUndefined();
+
+		// Restored rows are untrusted, even if all public selection fields happen to match.
+		for (const bytes of [
+			{ ...write.event, executionId: "previous-execution" },
+			{ ...write.event, payload: { ...write.event.payload, version: "0.0.1" } },
+			{
+				...write.event,
+				payload: { ...write.event.payload, parametersDigest: "5".repeat(64) },
+			},
+			write.event,
+		]) {
+			await client`update platform.conversation_executions set skill_evidence=${client.json({ bytes, native: accept.event })} where execution_id=${executionId}`;
+			expect(await detail()).not.toHaveProperty("skillEvidence");
+		}
+	} finally {
+		await Promise.all([adapter.close(), reader.close()]);
+	}
+});
+
+it("refreshes the original ordinary Codex Skill reply and tool result without another delivery", async () => {
+	const { write } = await seedSkillExecution(
+		"codex-result-agent",
+		"codex-result-actor",
+		untrustedCodexSkill,
+	);
+	const { agentId, actorId, conversationId, dispatchLease } = write;
+	const { executionId } = write.event;
+	const { capabilityId, directoryRevision, version } = untrustedCodexSkill;
+	await client`insert into platform.idempotency_records
+		(id,scope_type,scope_id,actor_id,command_type,idempotency_key,request_digest,status,result)
+		values (${`select-${executionId}`},'conversation',${conversationId},${actorId},'native-capability.invoke','selected',
+			${"d".repeat(64)},'completed',${client.json({
+				plan: {
+					conversationId,
+					executionId,
+					actorId,
+					agentId,
+					channelId: "web",
+					turnId: "turn_event",
+					outbox: { id: dispatchLease.itemId },
+					capability: {
+						id: capabilityId,
+						kind: "skill",
+						name: "workspace-summary",
+						directoryRevision,
+						source: { name: "fixed-deployment", version },
+					},
+				},
+			})})`;
+	await client`update platform.conversation_executions set model_configuration_revision=1, model_option_id='option-1',
+		reasoning_level='medium' where execution_id=${executionId}`;
+	await client`insert into platform.audit_events
+		(id,trace_id,actor_type,actor_id,action,target_type,target_id,outcome,request_id,agent_id,details)
+		values (${`admit-${executionId}`},'original-trace','user',${actorId},'task.authorization.accepted','execution',
+			${executionId},'succeeded','original-request',${agentId},${client.json({ authorizationRecordId: `grant:${executionId}` })})`;
+	const adapter = new PostgresConversationEventTransactionV1({ databaseUrl });
+	const reader = new PostgresConversationQueryV1({ databaseUrl });
+	const events = createConversationEventUseCaseV1({ transaction: adapter });
+	const input = (key: string) => ({
+		...eventInput(conversationId, executionId, key),
+		dispatchLease,
+	});
+	const model = {
+		kind: "model",
+		operationRef: "model",
+		attemptRef: "model-attempt",
+		model: {
+			configVersion: "revision-1",
+			modelOptionId: "option-1",
+			modelId: "model-1",
+			reasoningLevel: "medium",
+		},
+	} as const;
+	const tool = {
+		kind: "tool",
+		toolId: "workspace.read_text_file",
+		operationRef: "read",
+		attemptRef: "read-attempt",
+		parentOperationRef: model.operationRef,
+	} as const;
+	const operation = (fact: ConversationOperationFactV2) => ({
+		...input(`${fact.operationRef}-${fact.phase}`),
+		event: {
+			type: "execution.operation" as const,
+			schemaVersion: 2 as const,
+			fact,
+		},
+	});
+	const startedAt = "2026-09-04T00:00:00.000Z";
+	const finishedAt = "2026-09-04T00:00:01.000Z";
+	const result = operation({
+		...tool,
+		phase: "completed",
+		startedAt,
+		finishedAt,
+	});
+	try {
+		for (const command of [
+			operation({ ...model, phase: "intent" }),
+			operation({ ...model, phase: "started", startedAt }),
+			operation({ ...tool, phase: "intent" }),
+			operation({ ...tool, phase: "started", startedAt }),
+			result,
+			operation({ ...model, phase: "completed", startedAt, finishedAt }),
+			input("reply"),
+			{
+				...input("terminal"),
+				event: { type: "execution.status", status: "completed" },
+				transition: {
+					executionStatus: "completed",
+					conversationStatus: "ready",
+				},
+			} as const,
+		])
+			await expect(events.persist(command)).resolves.toMatchObject({
+				outcome: "accepted",
+			});
+		const detail = () =>
+			reader.getExecution(
+				{ actorId, channelId: "web" },
+				conversationId,
+				executionId,
+			);
+		const original = await detail();
+		expect(original?.execution).toMatchObject({
+			executionId,
+			status: "completed",
+			nativeInvocation: { kind: "skill", name: "workspace-summary", version },
+		});
+		expect(original?.events).toHaveLength(8);
+		expect(original?.events[4]).toMatchObject({
+			eventType: "execution.operation",
+			eventPayload: result.event.fact,
+		});
+		expect(original?.events[6]).toMatchObject({
+			eventType: "text.delta",
+			eventPayload: { text: "Hello" },
+		});
+		expect(original).not.toHaveProperty("skillEvidence");
+		await expect(events.persist(result)).resolves.toMatchObject({
+			outcome: "replayed",
+		});
+		await client`update platform.task_authorization_records set revoked_at=now() where execution_id=${executionId}`;
+		expect(await detail()).toEqual(original);
+		expect(
+			await client`select attempt_count from platform.outbox_items where id=${dispatchLease.itemId}`,
+		).toEqual([{ attempt_count: 1 }]);
+	} finally {
+		await Promise.all([adapter.close(), reader.close()]);
+	}
+});
+
+it("commits private fixed Skill evidence with the original cursor, and refuses stale or conflicting writes", async () => {
+	const agentId = "agent_skill_event";
+	const actorId = "actor_skill_event";
+	const sourceCommit = "a".repeat(40);
+	const binding = {
+		provider: "opencode" as const,
+		sourceCommit,
+		version: "1.0.0",
+		capabilityId: "fixed-skill",
+		directoryRevision: "fixed-directory",
+		packageDigest: "b".repeat(64),
+		manifestDigest: "c".repeat(64),
+		parametersDigest: "d".repeat(64),
+		operationRef: "skill-original",
+		attemptRef: "skill-attempt-1",
+	};
+	const { write, accept } = await seedSkillExecution(agentId, actorId, binding);
+	const { conversationId } = write;
+	const { executionId } = write.event;
+	await client`
+		insert into platform.conversation_audit_events
+			(id, conversation_id, execution_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
+		values (${`sandbox:${conversationId}`}, ${conversationId}, null, ${agentId}, ${actorId}, 'conversation.sandbox.allocated',
+			'trace-event', 'request-event', now(), ${client.json({
+				paseoStdioCandidate: {
+					provider: binding.provider,
+					sourceCommit,
+					sha256: "f".repeat(64),
+					validUntil: Date.now() + 60_000,
+				},
+			})})
+	`;
 	const scope = { actorId, channelId: "web" };
 	const adapter = new PostgresConversationEventTransactionV1({ databaseUrl });
 	const reader = new PostgresConversationQueryV1({ databaseUrl });
@@ -2065,6 +2293,42 @@ it("commits private fixed Skill evidence with the original cursor, and refuses s
 				executionId,
 			),
 		).toBeUndefined();
+		// Restored evidence must still match the original execution and authorization.
+		await client`update platform.conversation_executions
+			set skill_evidence=jsonb_set(skill_evidence,'{native,payload,attemptRef}','"older-attempt"')
+			where execution_id=${executionId}`;
+		expect(
+			await reader.getExecution(scope, conversationId, executionId),
+		).toMatchObject({
+			skillEvidence: {
+				byteVerification: { status: "verified" },
+				nativeAcceptance: {
+					status: "unverified",
+					reason: "NATIVE_ACCEPTANCE_UNCONFIRMED",
+				},
+			},
+		});
+		await client`update platform.task_authorization_records
+			set boundary=jsonb_set(boundary,'{principal,id}','"other-actor"') where execution_id=${executionId}`;
+		expect(
+			await reader.getExecution(scope, conversationId, executionId),
+		).not.toHaveProperty("skillEvidence");
+		await client`update platform.task_authorization_records
+			set boundary=jsonb_set(boundary,'{principal,id}',to_jsonb(${actorId}::text)) where execution_id=${executionId}`;
+		// An incomplete allocation cannot substantiate a receipt or hide the original business result.
+		const [audit] =
+			await client`select details from platform.conversation_audit_events where id=${`sandbox:${conversationId}`}`;
+		await client`update platform.conversation_audit_events set details=details #- '{paseoStdioCandidate,provider}'
+			where id=${`sandbox:${conversationId}`}`;
+		const incomplete = await reader.getExecution(
+			scope,
+			conversationId,
+			executionId,
+		);
+		expect(incomplete?.execution.executionId).toBe(executionId);
+		expect(incomplete).not.toHaveProperty("skillEvidence");
+		await client`update platform.conversation_audit_events set details=${client.json(audit?.details)}
+			where id=${`sandbox:${conversationId}`}`;
 		await client`update platform.task_authorization_records set revoked_at=now() where execution_id=${executionId}`;
 		expect(await adapter.persistSkillEvidence(accept)).toBe("stale");
 		expect(

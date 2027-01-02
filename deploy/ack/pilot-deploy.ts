@@ -12,7 +12,7 @@ import {
 } from "./pilot-bootstrap.ts";
 import { backupPilotMigrations, pilotMigrationTargets } from "./pilot-database.ts";
 import { requirePilotDispatch } from "./pilot-dispatch.ts";
-import { checkPilotImages } from "./pilot-images.ts";
+import { checkPilotImages, pilotCodexConfiguration, pilotSkillFile as skillFile } from "./pilot-images.ts";
 import { pilotDigest } from "./pilot-version.ts";
 import type { PilotRelease } from "./pilot-release.ts";
 
@@ -27,7 +27,40 @@ const name = "agent-infra";
 const renderer = fileURLToPath(new URL("./pilot-images.ts", import.meta.url));
 const timeout = ["--timeout", "15m"];
 
-export async function deployPilot({ app, chart, work, attempt, prefix, context, release, codex, evaluationRuntime, run }: Deployment) {
+// The protected publisher selects one source commit. The same package can appear in many publications.
+function workspaceSummaryApproval(input: Deployment, validation: string) {
+	const { app, context, release, codex, prefix, run } = input;
+	const { sha, releaseRun, attempt } = release.source;
+	const manifest = release.manifests["templates-amd64"];
+	const read = (path: string) => run("git", ["--no-replace-objects", "-C", app, "cat-file", "blob", `${sha}:deploy/runtime/skills/${path}`]);
+	try {
+		assert(context.namespace === name && context.sourceCommit === sha && /^[a-f0-9]{40}$/u.test(sha) &&
+			release.source.repository === "AgoraIO-Extensions/agent-infra" && manifest?.commitSha === sha &&
+			manifest.platform === "linux/amd64" && manifest.images.codex?.repository.endsWith("/agent-runtime-codex"));
+		const bytes = read("workspace-summary.manifest.json");
+		const descriptor = JSON.parse(bytes);
+		const entry = read("workspace-summary/SKILL.md");
+		const file = { path: "SKILL.md", sizeBytes: Buffer.byteLength(entry), sha256: pilotDigest(entry) };
+		const packageDigest = pilotDigest(JSON.stringify({ domain: "agent-infra.skill-package.v1", files: [[file.path, file.sizeBytes, file.sha256]] }) + "\n");
+		assert(descriptor.schemaVersion === 1 && descriptor.name === "workspace-summary" &&
+			descriptor.source.repository === release.source.repository && descriptor.source.path === "deploy/runtime/skills/workspace-summary" &&
+			descriptor.version === "0.1.0-candidate.1" && descriptor.runtime.kind === "codex" &&
+			descriptor.entryPath === "/opt/codex/agent-infra-skills/workspace-summary/SKILL.md" &&
+			descriptor.packageDigest.algorithm === "sha256-json-file-inventory-v1" && descriptor.packageDigest.sha256 === packageDigest);
+		assert.deepEqual(descriptor.files, [file]);
+		return Buffer.from(JSON.stringify({
+			schemaVersion: 1, target: context, publication: { tag: release.version, run: releaseRun, attempt },
+			binding: { driver: "codex", imageDigest: manifest.images.codex.digest, imageRepository: `${prefix}/agent-runtime-codex`,
+				protocol: "openai-responses-v1", templateId: "codex", transport: "paseo-sdk-pod" },
+			configurationRevision: codex.configurationRevision, validationSha256: pilotDigest(Buffer.from(validation, "base64")),
+			skill: { name: descriptor.name, purpose: "workspace.read_text_file", version: descriptor.version,
+				packageDigest, manifestDigest: pilotDigest(bytes) },
+		})).toString("base64");
+	} catch { throw new Error("PILOT_CODEX_SKILL_INVALID"); }
+}
+
+export async function deployPilot(input: Deployment) {
+	const { app, chart, work, attempt, prefix, context, release, codex, evaluationRuntime, run } = input;
 	const helm = (...args: string[]) => run("helm", [...args, "--namespace", context.namespace]);
 	const kubectl = (args: string[]) => run("kubectl", ["-n", context.namespace, ...args]);
 	const scripts = join(chart, "scripts");
@@ -50,10 +83,23 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 	const render = (pending: boolean) => {
 		const text = run("node", [join(scripts, "render-values.mjs"), ...selection,
 			...(pending ? ["--preflight-pending"] : [])], evaluationRuntime);
-		writeFileSync(valuesFile, text, { mode: 0o600 });
+		const values = JSON.parse(text);
+		const { api, worker } = values.configuration;
+		assert(!Object.hasOwn(api, skillFile) && !Object.hasOwn(worker, skillFile), "PILOT_CODEX_SKILL_INVALID");
+		// Add the same approval before Helm computes both immutable configuration names.
+		const validation = api["template-validation-codex.json"];
+		const approval = pending ? undefined : workspaceSummaryApproval(input, validation);
+		if (approval) {
+			api[skillFile] = approval;
+			worker[skillFile] = approval;
+		}
+		writeFileSync(valuesFile, JSON.stringify(values), { mode: 0o600 });
 		const docs = template("--is-upgrade", ...layers);
 		assert(docs.some(item => item.metadata?.annotations?.["helm.sh/hook"] === "test"), "PILOT_SMOKE_MISSING");
-		const { configuration } = JSON.parse(text);
+		const configuration = pilotCodexConfiguration(docs, release, prefix);
+		assert(configuration.api[skillFile] === approval && configuration.worker[skillFile] === approval &&
+			configuration.api["template-validation-codex.json"] === validation, "PILOT_CODEX_SKILL_INVALID");
+		assert(configuration.configurationRevision === codex.configurationRevision, "PILOT_CODEX_BINDING_INVALID");
 		const records = Object.keys(configuration.api).filter(file => file.startsWith("template-validation-"));
 		if (pending) {
 			assert(!records.length && !Object.hasOwn(configuration.worker, "execution-capacity-profiles.json"), "PILOT_PREVIOUS_ADOPTION");
@@ -63,20 +109,23 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 		for (const check of pilotMigrationTargets(docs, context.namespace)) check(kubectl);
 		return configuration;
 	};
-	const upgrade = () => helm("upgrade", "--install", ...guarded, name, chart, ...layers);
+	const upgrade = (mountedDigest: string) => helm("upgrade", "--install", ...guarded,
+		"--post-renderer-args", mountedDigest, name, chart, ...layers);
 
 	// Only upgrade the existing release. Database or namespace recovery is a separate operation.
-	render(true);
+	const pending = render(true);
 	backupPilotMigrations(app, attempt, kubectl);
 
 	console.info("PILOT_UPGRADE_STARTED");
-	upgrade();
+	upgrade(pending.mountedDigest);
 	// --atomic covers the first upgrade itself. Once it succeeds, a test or
 	// publication failure must restore the original catalog, not the pending one.
 	try {
 		const started = Date.now();
 		run("node", [join(scripts, "template-preflight.mjs"), ...selection]);
 		const configuration = render(false);
+		assert(configuration.bindings.releaseBindingSha256 === pending.bindings.releaseBindingSha256 &&
+			configuration.bindings.workerBindingSha256 === pending.bindings.workerBindingSha256, "PILOT_CODEX_BINDING_INVALID");
 		const decode = (data: string) => JSON.parse(Buffer.from(data, "base64").toString("utf8"));
 		const { parseAdoptedTemplateValidationV2 } = await import(pathToFileURL(join(app, "packages/model-catalog/dist/index.mjs")).href);
 		const validation = decode(configuration.api["template-validation-codex.json"]);
@@ -89,8 +138,9 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 			capacity.sourceSha === context.sourceCommit && Array.isArray(capacity.profiles) && capacity.profiles.length &&
 			capacity.profiles.every((profile: { imageDigest: string }) => profile.imageDigest === candidate.imageDigest), "PILOT_ADOPTION_INVALID");
 		// Publishing the content-addressed API and Worker Secrets rolls the catalog out.
-		upgrade();
+		upgrade(configuration.mountedDigest);
 		helm("test", name, ...timeout);
+		return configuration.bindings;
 	} catch (error) {
 		console.error("PILOT_RESTORE_STARTED");
 		helm("rollback", name, previous, "--wait", ...timeout);
@@ -143,7 +193,9 @@ async function runPilot() {
 				return execFileSync(command, args, {
 					input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
 					timeout: timeoutMs,
-					env: command === "kubectl" && args[1] === readerConfig ?
+					env: command === "git" ? { PATH: env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+						GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_GRAFT_FILE: "/dev/null", GIT_TERMINAL_PROMPT: "0" } :
+						command === "kubectl" && args[1] === readerConfig ?
 						{ PATH: env.PATH, HOME: env.HOME, KUBECTL_KUBERC: "false" } : clientEnv,
 				});
 			} catch (error) {
@@ -184,7 +236,8 @@ async function runPilot() {
 		console.info("PILOT_INPUT_VERIFIED");
 		clientEnv.AGENT_INFRA_RELAY_KEY_FILE = relayFile;
 		clientEnv.PILOT_REGISTRY = inputs.prefix;
-		await deployPilot({ app, chart, work, attempt, release, run, ...inputs });
+		const bindings = await deployPilot({ app, chart, work, attempt, release, run, ...inputs });
+		console.info("PILOT_CODEX_BINDINGS_VERIFIED", JSON.stringify(bindings));
 	} finally {
 		rmSync(work, { recursive: true, force: true });
 	}

@@ -448,6 +448,51 @@ it.each(["matching", "failed", "foreign-call", "missing-output"] as const)(
 	},
 );
 
+it("requires the pinned built-in Codex on the formal Session socket before creating or resuming an agent", async () => {
+	for (const advertised of [
+		{ source: "custom" as const },
+		{ source: "builtin" as const, version: "0.17.3" },
+		{ source: "builtin" as const, anotherProviderEnabled: true },
+		{ source: "builtin" as const },
+	]) {
+		const server = await sdkServer(
+			"codex",
+			undefined,
+			options.model,
+			advertised,
+		);
+		const transport = new PaseoTransport({
+			...options,
+			url: undefined,
+			socketPath: server.socketPath,
+			thinkingOptionId: "high",
+			pilotCodexSession: true,
+		});
+		const id = randomUUID();
+		try {
+			if (
+				advertised.source === "builtin" &&
+				!advertised.version &&
+				!advertised.anotherProviderEnabled
+			) {
+				await transport.ensureAgent(id);
+				expect(server.agent.id).toBe(id);
+			} else {
+				await expect(transport.ensureAgent(id)).rejects.toThrow("unavailable");
+				expect(server.agent.id).toBe("");
+				expect(
+					server.requests.some(
+						({ type }) => type === "send_agent_message_request",
+					),
+				).toBe(false);
+			}
+		} finally {
+			await transport.close();
+			server.close();
+		}
+	}
+});
+
 it("keeps candidate Codex compact discoverable without accepting the SDK's ambiguous terminal", async () => {
 	const server = await sdkServer("codex", undefined, options.model, {
 		source: "builtin",

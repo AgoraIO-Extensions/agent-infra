@@ -16,7 +16,7 @@ import type {
 	PaseoCodexSkillSelection,
 	PaseoCodexSkillSource,
 } from "./paseo-codex-compaction.js";
-import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
+import type { PaseoSessionSkill } from "./paseo-fixed-skill-invocation.js";
 import type {
 	PaseoSkillObservation,
 	PaseoSkillParameter,
@@ -40,7 +40,7 @@ type SessionInput = {
 	session: NativeSessionOptions;
 	model: string;
 	stdioCandidate?: boolean;
-	paseoFixedSkill?: PaseoFixedSkillInstallation;
+	paseoFixedSkill?: PaseoSessionSkill;
 	observeCodexSkillCatalog?: (
 		thread: string,
 		source: PaseoCodexSkillSource,
@@ -403,7 +403,7 @@ export async function openPaseoNativeSession({
 		else if (cancellation === "interrupted") throw unknown();
 	}
 	const codexCompact =
-		stdioCandidate && beginModelExecution && observeCodexCompaction
+		beginModelExecution && observeCodexCompaction
 			? ({
 					codexCompactObserved: true,
 					async compact(commandSession, authority, onSubmit, command) {
@@ -616,7 +616,8 @@ export async function openPaseoNativeSession({
 			return exits;
 		},
 		...codexCompact,
-		...(compactProvider || (beginModelExecution && !stdioCandidate)
+		...(compactProvider ||
+		(beginModelExecution && !stdioCandidate && !observeCodexCompaction)
 			? ({
 					async compact(commandSession, authority, onSubmit, command) {
 						const signal = AbortSignal.any([
@@ -1021,7 +1022,8 @@ export async function openPaseoNativeSession({
 				!messageId ||
 				typeof prompt !== "string" ||
 				(skill
-					? !stdioCandidate ||
+					? (!stdioCandidate &&
+							(!paseoFixedSkill || !("revalidate" in paseoFixedSkill))) ||
 						!thread ||
 						!observeCodexSkill ||
 						!beginModelExecution ||
@@ -1267,6 +1269,11 @@ export async function openPaseoNativeSession({
 					)
 						throw unknown();
 					await revalidate();
+					if (
+						fixedSkill.parameter !== "format=brief" &&
+						fixedSkill.parameter !== "format=bullets"
+					)
+						throw unknown();
 					providerWitness = await observeProviderSkill(
 						providerSession.sessionId,
 						fixedSkill.parameter,

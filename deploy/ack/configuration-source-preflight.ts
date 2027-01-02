@@ -72,8 +72,12 @@ const immutableDigest = /^sha256:[a-f0-9]{64}$/u;
 type WorkerTemplateBinding = {
 	templateId: string; imageDigest: string; imageRepository: string; driver: string; protocol: string; transport?: string;
 };
+type ReleaseTemplateBinding = Omit<WorkerTemplateBinding, "imageRepository"> & {
+	imageRepository?: string; configurationRevision: string;
+};
 type CodexBindingInspection =
 	| { fields: "transport"; inspect: (imageDigest: string, transport: string | undefined) => void }
+	| { fields: "release"; inspect: (binding: ReleaseTemplateBinding) => void }
 	| { fields: "complete"; inspect: (binding: WorkerTemplateBinding) => void };
 
 /** Read the actual consumer's literal bindings without executing deployment configuration. */
@@ -311,6 +315,22 @@ function templateDigests(configuration: string, component: "api" | "worker",
 				assert(ts.isStringLiteralLike(value), invalid);
 				return value.text;
 			};
+			if (codexBindingInspection.fields === "release") {
+				const model = resolve(initializer(property(binding, "modelBinding", true)), locals);
+				const repository = property(model, "imageRepository", true, false);
+				assert(ts.isObjectLiteralExpression(model) && model.properties.length === (repository ? 6 : 5) &&
+					readText(property(model, "templateId", true)) === template.text &&
+					readText(property(model, "imageDigest", true)) === digest.text, invalid);
+				codexBindingInspection.inspect({
+					templateId: template.text, imageDigest: digest.text,
+					configurationRevision: readText(property(binding, "configurationRevision", true)),
+					driver: readText(property(model, "driver", true)),
+					protocol: readText(property(model, "protocol", true)),
+					transport: readText(property(model, "transport", true)),
+					...(repository && { imageRepository: readText(repository) }),
+				});
+				continue;
+			}
 			const transportField = property(binding, "transport", true, false);
 			const transport = transportField && readText(transportField);
 			if (codexBindingInspection.fields === "transport") {
@@ -355,6 +375,14 @@ export function readCodexWorkerTemplateBindings(configuration: string) {
 	const bindings: WorkerTemplateBinding[] = [];
 	templateDigests(configuration, "worker", { fields: "complete", inspect: binding => bindings.push(binding) });
 	return bindings;
+}
+
+/** Read the current API template, including the nested binding used for readiness. */
+export function readCodexReleaseTemplateBinding(configuration: string) {
+	const bindings: ReleaseTemplateBinding[] = [];
+	templateDigests(configuration, "api", { fields: "release", inspect: binding => bindings.push(binding) });
+	assert(bindings.length === 1, "CONFIG_TEMPLATE_DIGEST_MISMATCH");
+	return bindings[0]!;
 }
 
 /** Change only the checked module's Codex digest and the two readiness bindings. */

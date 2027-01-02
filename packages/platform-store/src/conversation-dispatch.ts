@@ -28,6 +28,7 @@ import {
 	type TaskUserDirectoryV1,
 	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
+import { readCodexWorkspaceSummaryAllocation } from "./codex-workspace-summary.js";
 import {
 	archiveIntentAuthorityCurrent,
 	archiveRecoveryOperation,
@@ -136,9 +137,7 @@ import {
 	recordUnsavedWorkspaceDetail,
 	workspaceCheckpointAllowsHostTerminal,
 } from "./workspace-checkpoint-dispatch.js";
-
 import { retireUnsentWorkspaceCheckpoint } from "./workspace-checkpoint-store.js";
-
 export interface PostgresConversationDispatchOptionsV1 {
 	/** This Worker has the signed V2 transport and can process an already written archive round. */
 	readonly archiveReadinessVersion?: 2;
@@ -842,6 +841,25 @@ export class PostgresConversationDispatchStoreV1
 							}
 						: {}),
 				};
+				const sandbox = runtimeState.sandboxResource;
+				if (
+					sandbox?.policy?.namespace === "agent-infra" &&
+					!sandbox.paseoStdioCandidate &&
+					claim.operation === "conversation.native-capability.invoke.v1" &&
+					claim.nativeCapability?.capabilityKind === "skill"
+				) {
+					const original = await readCodexWorkspaceSummaryAllocation(
+						transaction,
+						claim.conversationId,
+						claim.agentId,
+						claim.executionId,
+					);
+					if (original)
+						runtimeState.sandboxResource = {
+							...sandbox,
+							codexWorkspaceSummaryRef: original.reference,
+						};
+				}
 				// Status, event and ACK sends use this final read after route waits.
 				if (
 					claim.archiveRecovery &&

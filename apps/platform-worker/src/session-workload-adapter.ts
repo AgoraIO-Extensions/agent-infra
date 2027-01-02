@@ -1619,6 +1619,21 @@ function renderSessionSandboxResourcesV1(
 		const { paseoStdioCandidate } = RuntimeModelConfigurationV4Schema.parse(
 			JSON.parse(runtime.modelConfiguration),
 		);
+		if (allocation.namespace === "agent-infra" && provider === "codex") {
+			if (
+				allocation.desiredState === "running" &&
+				(paseoStdioCandidate || !runtime.archiveReadinessWorkloadRevision)
+			)
+				throw new WorkloadKubernetesError("policy");
+			// Use the Pod's actual namespace. The Host checks the projected image
+			// against the existing workload binding before opening the SDK.
+			pod.spec.containers[0]?.env?.push({
+				name: "AGENT_INFRA_RUNTIME_NAMESPACE",
+				valueFrom: {
+					fieldRef: { apiVersion: "v1", fieldPath: "metadata.namespace" },
+				},
+			});
+		}
 		companion = addPiCompanion(
 			pod.spec,
 			"workspace",

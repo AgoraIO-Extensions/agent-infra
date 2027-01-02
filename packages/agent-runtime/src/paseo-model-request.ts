@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { MessagesToolUse } from "./claude-messages-stream.js";
 import type { RuntimeExternalActionAuthorizer } from "./driver.js";
 import type {
+	RuntimeMessagesPurpose,
+	RuntimeMessagesRequest,
 	RuntimeMessagesTransportDiagnostic,
-	RuntimeMessagesTransportOptions,
 } from "./messages-model-transport.js";
 import type { PaseoCompletedModelToolUse } from "./paseo-connection-turn.js";
 import type { NativeSessionOptions } from "./session-runtime-driver.js";
@@ -28,7 +29,9 @@ export function paseoModelRequest(
 	onEndTurn: () => void,
 	onUnknown: (diagnostic?: RuntimeMessagesTransportDiagnostic) => Promise<void>,
 	onCompleteToolUse?: (value: PaseoCompletedModelToolUse) => void,
-): NonNullable<RuntimeMessagesTransportOptions["openRequest"]> {
+): (
+	purpose: RuntimeMessagesPurpose,
+) => Promise<RuntimeMessagesRequest & { readonly operationRef: string }> {
 	const observe =
 		onCompleteToolUse ?? session.paseoConnectionTurn?.modelCompleted;
 	return async (purpose) => {
@@ -45,6 +48,7 @@ export function paseoModelRequest(
 		let revalidate: (() => void) | undefined;
 		let startedAt: number | undefined;
 		return {
+			operationRef,
 			...(purpose === "main" &&
 				observe && {
 					completeToolUse: (calls: readonly MessagesToolUse[]) =>

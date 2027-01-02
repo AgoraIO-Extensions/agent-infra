@@ -380,7 +380,7 @@ export function projectDiscoveredPaseoCommands(input: {
 	const discoveredCommands = directory.commands
 		.map(record)
 		.filter((row) =>
-			input.stdioCandidate
+			input.stdioCandidate || input.codexCompactObserved
 				? row.kind === "command" && row.name !== "goal"
 				: row.kind !== "skill",
 		)

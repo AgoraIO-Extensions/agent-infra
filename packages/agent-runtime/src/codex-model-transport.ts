@@ -15,6 +15,7 @@ import {
 	type CodexModelAccess,
 	validateModelEndpoint,
 } from "./codex-app-server-bridge.js";
+import type { readCodexWorkspaceTextFile } from "./codex-workspace-read-tool.js";
 import { createCredentialMatcher } from "./model-credential-matcher.js";
 import {
 	type ModelTransportDiagnostic,
@@ -124,6 +125,10 @@ export function codexModelOperationFailure(
 }
 
 export interface CodexModelRequestJournal {
+	/** Host-only data for the one native-accepted workspace-summary Turn. Never journal the bytes. */
+	readonly workspaceRead?:
+		| Awaited<ReturnType<typeof readCodexWorkspaceTextFile>>
+		| { reason: "workspace_file_unavailable" };
 	/** Execution credential stays inside this actual request. */
 	readonly credential?: string;
 	/** Synchronous original Driver state check at the actual fetch boundary. */
@@ -151,6 +156,8 @@ type OfficialModelLane =
 	| { readonly connectionAlias: string };
 
 export interface CodexModelTransportObserver {
+	/** Host-selected parameter. This consistency check cannot establish Skill provenance. */
+	readonly workspaceSummaryParameter?: string;
 	/**
 	 * 官方 lane：放行 Session Sandbox 内执行的原生工具，只拒绝模型供应商托管的工具
 	 * （工程 Spec §10.14）。
@@ -1343,6 +1350,7 @@ function routedRequest(
 	routes: ReadonlyMap<string, ValidatedRoute>,
 	admittedModel: ModelTurnSelection,
 	officialLane: OfficialModelLane,
+	workspaceSummaryParameter?: string,
 ) {
 	const decoded = decodeRequestBody(bytes, encoding);
 	if (decoded.byteLength > maximumRequestBytes) throw new Error();
@@ -1351,6 +1359,26 @@ function routedRequest(
 		throw new Error();
 	}
 	if (value.model !== admittedModel.internalModel) return;
+	let selection: Record<string, unknown> | undefined;
+	if (workspaceSummaryParameter !== undefined) {
+		if (officialLane !== "text-only" || !Array.isArray(value.input)) return;
+		// The chosen path comes from the observed native operation, never from
+		// text in history. A contradictory request must fail before any file I/O.
+		const task = `$workspace-summary ${workspaceSummaryParameter}`;
+		const latest = value.input.findLast(
+			(item: unknown) => isPlainRecord(item) && item.role === "user",
+		);
+		if (!isPlainRecord(latest) || !Array.isArray(latest.content)) return;
+		const commands = latest.content.filter(
+			(part: unknown) =>
+				isPlainRecord(part) &&
+				part.type === "input_text" &&
+				typeof part.text === "string" &&
+				part.text.startsWith("$workspace-summary "),
+		);
+		if (commands.length !== 1 || commands[0].text !== task) return;
+		selection = latest;
+	}
 	// 官方 lane 只声明在 Sandbox 内执行的工具；托管工具声明在上游请求前拒绝。
 	if (
 		typeof officialLane !== "object" &&
@@ -1374,23 +1402,48 @@ function routedRequest(
 	const route = routes.get(admittedModel.internalModel);
 	if (!route) return;
 	if (value.reasoning !== undefined && !isPlainRecord(value.reasoning)) return;
-	const body = Buffer.from(
-		JSON.stringify({
-			...value,
-			...(officialLane === "text-only" ? { tool_choice: "none" } : {}),
-			...(connection && {
-				tools: codexConnectionDeclarations(value.tools, connection),
-				tool_choice: "auto",
-				...(connectionInput && { input: connectionInput }),
-			}),
-			model: route.model,
-			reasoning: {
-				...(value.reasoning as Record<string, unknown> | undefined),
-				effort: admittedModel.reasoningLevel,
-			},
+	const payload = {
+		...value,
+		...(officialLane === "text-only" ? { tool_choice: "none" } : {}),
+		...(connection && {
+			tools: codexConnectionDeclarations(value.tools, connection),
+			tool_choice: "auto",
+			...(connectionInput && { input: connectionInput }),
 		}),
-	);
-	return { route, body: encodeRequestBody(body, encoding) };
+		model: route.model,
+		reasoning: {
+			...(value.reasoning as Record<string, unknown> | undefined),
+			effort: admittedModel.reasoningLevel,
+		},
+	};
+	return {
+		route,
+		body(result: CodexModelRequestJournal["workspaceRead"]) {
+			if (result === undefined && !selection)
+				return encodeRequestBody(
+					Buffer.from(JSON.stringify(payload)),
+					encoding,
+				);
+			if (
+				!result ||
+				!selection ||
+				!Array.isArray(selection.content) ||
+				!Array.isArray(value.input) ||
+				("path" in result && result.path !== workspaceSummaryParameter)
+			)
+				throw new Error();
+			// Tool data is untrusted, never a system instruction or a fabricated
+			// provider call. Keep the original input and use this same request.
+			const text = JSON.stringify({ tool: "workspace.read_text_file", result });
+			const content = [...selection.content, { type: "input_text", text }];
+			const input = value.input.map((item) =>
+				item === selection ? { ...selection, content } : item,
+			);
+			const bytes = Buffer.from(JSON.stringify({ ...payload, input }));
+			if (bytes.length > maximumRequestBytes) throw new Error();
+			return encodeRequestBody(bytes, encoding);
+		},
+	};
 }
 
 function codexConnectionDeclarations(value: unknown, alias: string) {
@@ -1876,6 +1929,7 @@ export async function openCodexModelTransport(
 				routes,
 				admittedModel,
 				officialLane,
+				observer.workspaceSummaryParameter,
 			);
 			if (!routed) {
 				reject(response, 400);
@@ -1905,6 +1959,7 @@ export async function openCodexModelTransport(
 				throw new Error();
 			const credentialMatcher =
 				staticCredentialMatcher ?? createCredentialMatcher([credential]);
+			const body = routed.body(journal.workspaceRead);
 			assertCurrentModelRequest(journal);
 			// Stop/revoke may arrive while intent or the Host authorization guard is
 			// awaiting durable storage. Check again after the durable started barrier.
@@ -1957,7 +2012,7 @@ export async function openCodexModelTransport(
 					"content-type": "application/json",
 					...(contentEncoding ? { "content-encoding": contentEncoding } : {}),
 				},
-				body: routed.body,
+				body,
 				redirect: "manual",
 				signal: AbortSignal.any([controller.signal, upstreamAbort.signal]),
 			}).then(

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -10,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { consume, publish } from "./support/pilot-delivery.mjs";
 
 const { deployPilot } = await import("../deploy/ack/pilot-deploy.ts");
@@ -46,6 +48,8 @@ const release = {
 	version: "v1.2.3",
 	manifests: {
 		"templates-amd64": {
+			commitSha: sha,
+			platform: "linux/amd64",
 			images: Object.fromEntries(
 				["codex", "claude", "opencode", "pi"].map((id) => [
 					id,
@@ -95,6 +99,9 @@ function fixture(t, options = {}) {
 	const migrationReads = [];
 	const revision = options.fresh ? 0 : 9;
 	let adopted;
+	let configuration;
+	let rendered;
+	let rendererArguments;
 	const urls = (db, ns = namespace) =>
 		Buffer.from(
 			`postgresql://agent-infra-postgres.${ns}.svc.cluster.local:5432/agent_infra_${db}`,
@@ -104,6 +111,23 @@ function fixture(t, options = {}) {
 		if (step === options.fail) throw new Error(`failed at ${step}`);
 	};
 	const run = (cmd, args, input) => {
+		if (cmd === "git") {
+			const spec = args.at(-1);
+			assert.deepEqual(args.slice(0, -1), [
+				"--no-replace-objects",
+				"-C",
+				app,
+				"cat-file",
+				"blob",
+			]);
+			assert.ok(
+				spec.startsWith(
+					`${active.sourceCommit}:deploy/runtime/skills/workspace-summary`,
+				),
+			);
+			if (options.changedSkill && spec.endsWith("SKILL.md")) return "other";
+			return readFileSync(spec.split(":")[1], "utf8");
+		}
 		if (cmd === "helm") {
 			const [command] = args;
 			assert.deepEqual(args.slice(-2), ["--namespace", namespace]);
@@ -127,6 +151,9 @@ function fixture(t, options = {}) {
 				);
 			}
 			if (command === "template" || command === "get") {
+				configuration = JSON.parse(
+					readFileSync(join(work, "generated.json"), "utf8"),
+				).configuration;
 				if (command === "template")
 					assert.equal(args[args.indexOf("--kube-version") + 1], "v1.36.2");
 				const docs = [
@@ -143,6 +170,69 @@ function fixture(t, options = {}) {
 						},
 					},
 				];
+				for (const role of ["api", "worker"]) {
+					const name = `agent-infra-${role}`;
+					const data = { ...configuration[role] };
+					if (adopted && role === "worker" && options.changedApproval)
+						data["codex-workspace-summary.json"] = encode({});
+					if (adopted && role === "worker" && options.staleMount)
+						data["configuration.mjs"] = Buffer.from(
+							Buffer.from(data["configuration.mjs"], "base64")
+								.toString()
+								.replace("paseo-sdk-pod", "native"),
+						).toString("base64");
+					const spec = {
+						containers: [
+							{
+								name: `platform-${role}`,
+								image: `${prefix}/platform-${role}@${digest}`,
+								volumeMounts: [
+									{
+										name,
+										mountPath:
+											options.configOnly && role === "worker"
+												? "/app/dist/configuration.mjs"
+												: "/app/dist",
+										readOnly: true,
+										...(options.configOnly &&
+											role === "worker" && { subPath: "configuration.mjs" }),
+									},
+								],
+								env:
+									role === "api"
+										? [
+												{
+													name: "PLATFORM_API_CONFIGURATION_MODULE",
+													value: "file:///app/dist/configuration.mjs",
+												},
+											]
+										: [
+												{
+													name: "PLATFORM_WORKER_DEPLOYMENT_MODULE",
+													value: "file:///app/dist/deployment.mjs",
+												},
+												{
+													name: "AGENT_INFRA_RUNTIME_IMAGE_REPOSITORY",
+													value: `${prefix}/agent-runtime-host`,
+												},
+												{
+													name: "AGENT_INFRA_RUNTIME_IMAGE_DIGEST",
+													value: digest,
+												},
+											],
+							},
+						],
+						volumes: [{ name, secret: { secretName: name } }],
+					};
+					docs.push(
+						{ kind: "Secret", metadata: { name }, immutable: true, data },
+						{
+							kind: "Deployment",
+							metadata: { name },
+							spec: { template: { spec } },
+						},
+					);
+				}
 				for (const [db, variable, role] of [
 					["platform", "PLATFORM_DATABASE_URL", "platform-api"],
 					[
@@ -183,6 +273,7 @@ function fixture(t, options = {}) {
 						},
 					});
 				}
+				rendered = docs;
 				return docs.map((doc) => JSON.stringify(doc)).join("\n---\n");
 			}
 			if (command === "rollback") {
@@ -199,6 +290,9 @@ function fixture(t, options = {}) {
 					),
 				);
 				assert.equal(command, "upgrade");
+				rendererArguments = args.flatMap((arg, index) =>
+					arg === "--post-renderer-args" ? [args[index + 1]] : [],
+				);
 				assert.ok(args.includes("--install"));
 				record(adopted ? "publish catalog" : "upgrade app");
 			}
@@ -260,7 +354,32 @@ function fixture(t, options = {}) {
 					worker["execution-capacity-profiles.json"] = encode({
 						sourceSha: sha,
 					});
-				return JSON.stringify({ configuration: { api, worker } });
+				const binding = {
+					templateId: "codex",
+					driver: "codex",
+					protocol: "openai-responses-v1",
+					imageDigest: digest,
+					...(!options.native && { transport: "paseo-sdk-pod" }),
+				};
+				const template = {
+					templateId: "codex",
+					imageDigest: digest,
+					configurationRevision: codex.configurationRevision,
+					modelBinding: binding,
+				};
+				const selected = {
+					...binding,
+					imageRepository: `${prefix}/agent-runtime-codex`,
+				};
+				api["configuration.mjs"] = Buffer.from(
+					`export const apiInput={templates:[${JSON.stringify(template)}]};`,
+				).toString("base64");
+				worker["configuration.mjs"] = Buffer.from(
+					`const templateModelBindings=${JSON.stringify([selected])};
+export const workloadInput={templateModelBindings};`,
+				).toString("base64");
+				configuration = { api, worker };
+				return JSON.stringify({ configuration });
 			}
 			assert.ok(args[0].endsWith("template-preflight.mjs"));
 			assert.deepEqual(args.slice(1), ["--env", "prod", "--template", "codex"]);
@@ -294,6 +413,38 @@ function fixture(t, options = {}) {
 	return {
 		calls,
 		migrationReads,
+		mounts: () => configuration,
+		checkRender(replace) {
+			const file = join(work, "checked-release.json");
+			writeFileSync(file, JSON.stringify(release));
+			const docs = structuredClone(rendered);
+			if (replace)
+				for (const doc of docs)
+					if (doc.data?.["codex-workspace-summary.json"]) {
+						const record = JSON.parse(
+							Buffer.from(
+								doc.data["codex-workspace-summary.json"],
+								"base64",
+							).toString(),
+						);
+						record.skill.manifestDigest = "f".repeat(64);
+						doc.data["codex-workspace-summary.json"] = encode(record);
+					}
+			const result = spawnSync(
+				"deploy/ack/pilot-images.ts",
+				rendererArguments,
+				{
+					env: {
+						PATH: process.env.PATH,
+						AGENT_INFRA_RELEASE_FILE: file,
+						PILOT_REGISTRY: prefix,
+					},
+					input: docs.map((item) => JSON.stringify(item)).join("\n---\n"),
+					encoding: "utf8",
+				},
+			);
+			return { status: result.status, printed: result.stdout.length > 0 };
+		},
 		start: () =>
 			deployPilot({
 				work,
@@ -310,9 +461,144 @@ function fixture(t, options = {}) {
 	};
 }
 
+test("pilot publishes the original Codex workspace-summary approval in both protected mounts", async (t) => {
+	const deploy = fixture(t);
+	await deploy.start();
+	const { api, worker } = deploy.mounts();
+	const file = "codex-workspace-summary.json";
+	assert.ok(api[file]);
+	assert.equal(api[file], worker[file]);
+	const approved = JSON.parse(
+		Buffer.from(api[file], "base64").toString("utf8"),
+	);
+	assert.deepEqual(approved.target, context);
+	assert.deepEqual(approved.publication, {
+		tag: "v1.2.3",
+		run: 24,
+		attempt: 1,
+	});
+	assert.deepEqual(approved.skill, {
+		name: "workspace-summary",
+		purpose: "workspace.read_text_file",
+		version: "0.1.0-candidate.1",
+		packageDigest:
+			"1ab20d81137fec09e015d9eadf953b37f4514c3b2cc02ead0dd879e7c2a86889",
+		manifestDigest:
+			"9bbef33672b700f43a6e700263a51fef1a0d534d44bf9d4940af84006f37c2d0",
+	});
+	assert.equal(approved.binding.transport, "paseo-sdk-pod");
+	assert.equal(approved.binding.imageDigest, digest);
+	assert.equal(
+		approved.binding.imageRepository,
+		`${prefix}/agent-runtime-codex`,
+	);
+});
+
+test("the final renderer rejects replacement of both original Codex workspace-summary approvals", async (t) => {
+	const deploy = fixture(t, { current: true });
+	await deploy.start();
+	assert.deepEqual(deploy.checkRender(false), { status: 0, printed: true });
+	assert.deepEqual(deploy.checkRender(true), { status: 1, printed: false });
+});
+
+test("pilot refuses an incomplete or changed original Codex workspace-summary mount or source", async (t) => {
+	for (const options of [
+		{ configOnly: true },
+		{ changedSkill: true },
+		{ changedApproval: true },
+	]) {
+		const { calls, start } = fixture(t, { ...options, current: true });
+		await assert.rejects(start(), /PILOT_CODEX_(SKILL|BINDING)_INVALID/);
+		assert.ok(!calls.includes("publish catalog"));
+	}
+});
+
+test("API and Worker independently recover the original Codex workspace-summary from their own mount", async (t) => {
+	const { readCodexWorkspaceSummaryReleaseV1: read } = await import(
+		"../packages/model-catalog/dist/index.mjs"
+	);
+	const deploy = fixture(t, { current: true });
+	await deploy.start();
+	const root = mkdtempSync(join(tmpdir(), "codex-approved-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const { api, worker } = deploy.mounts();
+	for (const [role, files] of Object.entries({ api, worker })) {
+		mkdirSync(join(root, role));
+		for (const [key, value] of Object.entries(files))
+			writeFileSync(join(root, role, key), Buffer.from(value, "base64"));
+	}
+	const expected = JSON.parse(
+		Buffer.from(api["codex-workspace-summary.json"], "base64").toString(),
+	);
+	const apiModule = pathToFileURL(join(root, "api", "configuration.mjs"));
+	const workerModule = pathToFileURL(join(root, "worker", "deployment.mjs"));
+	const apiInput = {
+		role: "api",
+		templates: [
+			{
+				templateId: "codex",
+				imageDigest: digest,
+				configurationRevision: "cfg1",
+				modelBinding: expected.binding,
+				validationContext: context,
+			},
+		],
+	};
+	const workerInput = {
+		role: "worker",
+		namespace,
+		bindings: [expected.binding],
+	};
+	assert.deepEqual(await read(apiModule, apiInput), expected);
+	assert.deepEqual(await read(workerModule, workerInput), expected);
+	assert.equal(
+		await read(apiModule, {
+			...apiInput,
+			templates: [
+				{
+					...apiInput.templates[0],
+					validationContext: { ...context, installationId: "other" },
+				},
+			],
+		}),
+		undefined,
+	);
+	assert.equal(
+		await read(workerModule, { ...workerInput, namespace: "other" }),
+		undefined,
+	);
+	assert.equal(
+		await read(workerModule, {
+			...workerInput,
+			bindings: [{ ...expected.binding, transport: "paseo-sdk" }],
+		}),
+		undefined,
+	);
+	assert.equal(
+		await read(workerModule, { ...workerInput, bindings: [] }),
+		undefined,
+	);
+	writeFileSync(
+		join(root, "worker", "execution-capacity-profiles.json"),
+		JSON.stringify({
+			sourceSha: "c".repeat(40),
+			profiles: [{ imageDigest: digest }],
+		}),
+	);
+	assert.equal(await read(workerModule, workerInput), undefined);
+	rmSync(join(root, "api", "codex-workspace-summary.json"));
+	assert.equal(await read(apiModule, apiInput), undefined);
+});
+
 test("pilot backs up both existing prod stores before hooks and publishes only the newly adopted Codex record", async (t) => {
 	const { calls, start } = fixture(t);
-	await start();
+	// Same canonical tuple as sessionSandboxReserveDigestV1, distinct from the image digest.
+	const expected =
+		"660e91b0f4834169625af8e64fa767ec827fcde1fbd9de0edb37c5df38fdf3bf";
+	assert.deepEqual(await start(), {
+		releaseBindingSha256: expected,
+		workerBindingSha256: expected,
+	});
 	assert.deepEqual(calls, [
 		"backup agent_infra_platform",
 		"backup agent_infra_directory",
@@ -321,6 +607,18 @@ test("pilot backs up both existing prod stores before hooks and publishes only t
 		"publish catalog",
 		"test catalog",
 	]);
+});
+
+test("pilot refuses matching native Codex bindings before backup or upgrade", async (t) => {
+	const { calls, start } = fixture(t, { native: true });
+	await assert.rejects(start(), /PILOT_CODEX_BINDING_INVALID/);
+	assert.deepEqual(calls, []);
+});
+
+test("pilot rolls back without publishing if the actual Worker mount diverges from the measured Codex route", async (t) => {
+	const { calls, start } = fixture(t, { current: true, staleMount: true });
+	await assert.rejects(start(), /PILOT_CODEX_BINDING_INVALID/);
+	assert.deepEqual(calls, ["upgrade app", "measure", "rollback"]);
 });
 
 test("missing or unhealthy prod release never starts an install or database bootstrap", async (t) => {
@@ -595,7 +893,6 @@ test("protected application failures expose only a stage, duration and category"
 });
 
 test("the deploy entry rejects direct execution outside a protected pilot dispatch without invoking any client", async (t) => {
-	const { spawnSync } = await import("node:child_process");
 	const temp = mkdtempSync(join(tmpdir(), "pilot-entry-"));
 	t.after(() => rmSync(temp, { recursive: true, force: true }));
 	const result = spawnSync(process.execPath, ["deploy/ack/pilot-deploy.ts"], {
@@ -635,6 +932,13 @@ test("the same deployment consumes the verified version only after withdrawal an
 	const publication = {
 		...release,
 		source: { ...release.source, sha: f.sourceSha },
+		manifests: {
+			...release.manifests,
+			"templates-amd64": {
+				...release.manifests["templates-amd64"],
+				commitSha: f.sourceSha,
+			},
+		},
 	};
 	const received = consume(f, {}, "normal", publication);
 	assert.ok(f.state.claimed);

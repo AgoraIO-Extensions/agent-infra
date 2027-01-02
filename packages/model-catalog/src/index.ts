@@ -44,6 +44,7 @@ export {
 export * from "./browser-release-adoption.js";
 export * from "./catalog.js";
 export * from "./claude-paseo-candidate.js";
+export * from "./codex-workspace-summary.js";
 export {
 	type EvaluationModelScoreV1,
 	EvaluationModelScoringErrorV1,

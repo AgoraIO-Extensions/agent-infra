@@ -11,6 +11,10 @@ import type {
 	PaseoCodexSkillModelPermit,
 } from "./paseo-codex-compaction.js";
 import {
+	type PaseoWorkspaceSummary,
+	readPaseoWorkspaceSummary,
+} from "./paseo-codex-workspace.js";
+import {
 	createPaseoModelAuthorizer,
 	paseoModelRequest,
 } from "./paseo-model-request.js";
@@ -28,6 +32,7 @@ export interface PaseoCodexRuntimeOption {
 }
 
 export interface PaseoCodexRuntimeOptions {
+	readonly workspaceSummary?: PaseoWorkspaceSummary;
 	readonly textOnly?: boolean;
 	readonly deploymentSkillScope?: string;
 	readonly skillDirectory?: RuntimeFilesystemSkillDirectoryV1;
@@ -74,6 +79,7 @@ export function configurePaseoCodex(
 		prepareSession: async (session, startup) => {
 			const scopedSkill = Boolean(session.paseoCodexSkill && !options.textOnly);
 			const textOnly = scopedSkill || options.textOnly;
+			let workspaceReadClaimed = false;
 			let submission:
 				| {
 						session: typeof session;
@@ -112,6 +118,10 @@ export function configurePaseoCodex(
 					},
 				],
 				{
+					...(session.paseoCodexSkill?.workspaceSummary && {
+						workspaceSummaryParameter:
+							session.paseoCodexSkill.selection.parameter,
+					}),
 					officialLane: session.paseoConnectionAlias
 						? { connectionAlias: session.paseoConnectionAlias }
 						: textOnly
@@ -143,6 +153,18 @@ export function configurePaseoCodex(
 								throw new CodexModelTurnBindingMismatch();
 							nativePermit.assertCurrent();
 						}
+						const readSummary = source.paseoCodexSkill?.workspaceSummary;
+						if (readSummary) {
+							// Claim before yielding. A second model request cannot read or
+							// deliver the same file again, even while the first ACK is pending.
+							if (
+								!original.skillPermit ||
+								!options.workspaceSummary ||
+								workspaceReadClaimed
+							)
+								throw new CodexModelTurnBindingMismatch();
+							workspaceReadClaimed = true;
+						}
 						startup.clearModelConfirmation();
 						if (!original.compactPermit) await source.admit();
 						assertSubmitted();
@@ -158,21 +180,40 @@ export function configurePaseoCodex(
 						assertSubmitted();
 						const request = await openRequest(source)("main");
 						let credential: string | undefined;
+						let workspace:
+							| Awaited<ReturnType<typeof readPaseoWorkspaceSummary>>
+							| undefined;
 						const assertCurrent = () => {
 							assertSubmitted();
 							nativePermit?.assertCurrent();
 							request.revalidate?.();
+							workspace?.check();
 						};
 						try {
 							assertSubmitted();
 							credential = await request.resolveCredential?.();
 							assertCurrent();
+							if (readSummary && options.workspaceSummary) {
+								workspace = await readPaseoWorkspaceSummary(
+									source,
+									options.workspaceSummary,
+									request.operationRef,
+									signal,
+									assertCurrent,
+								);
+								assertCurrent();
+							}
 						} catch (error) {
-							await request.receipt?.("failed", false);
+							try {
+								await request.receipt?.("failed", false);
+							} finally {
+								if (readSummary) await startup.loseModelStream(source);
+							}
 							throw error;
 						}
 						return {
 							credential,
+							...(workspace && { workspaceRead: workspace.result }),
 							assertCurrent,
 							...(request.completeToolUse && {
 								completeToolUse: (

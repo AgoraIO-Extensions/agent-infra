@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
-import { types } from "node:util";
+import { isDeepStrictEqual, types } from "node:util";
 import {
 	type NativeInvocationProjectionV1,
 	NativeInvocationProjectionV1Schema,
@@ -34,6 +34,7 @@ import {
 	type TaskPrincipalV1,
 	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
+import { matchesOriginalSkillEvidence } from "./codex-workspace-summary.js";
 import { exactRecord } from "./conversation-execution-common.js";
 import { readRecentPersonalConversations } from "./conversation-recent-query.js";
 import {
@@ -316,6 +317,7 @@ export type ConversationReplayResultV1 =
 	  };
 
 export interface PostgresConversationQueryOptionsV1 {
+	readonly codexWorkspaceSummary?: import("@agent-infra/model-catalog").CodexWorkspaceSummaryReleaseV1;
 	readonly evaluationCurrent?: (
 		scope: ConversationQueryScopeV1,
 		conversationId: string,
@@ -1152,6 +1154,70 @@ async function readExecutions(
 	return rows.map(execution);
 }
 
+/** Only project private facts from the original admission. A journal may survive a restore. */
+async function readSkillEvidence(
+	transaction: postgres.TransactionSql,
+	scope: ConversationQueryScopeV1,
+	execution: ConversationQueryExecutionV1,
+	release: PostgresConversationQueryOptionsV1["codexWorkspaceSummary"],
+): Promise<SkillEvidenceProjectionV1 | undefined> {
+	const { agentId, conversationId, executionId } = execution;
+	if (!agentId || execution.nativeInvocation?.kind !== "skill") return;
+	const [row] = await transaction<{ skill_evidence: unknown }[]>`
+		select e.skill_evidence from platform.conversation_executions e
+		join platform.outbox_items o on o.id = 'conversation:native-capability:' || e.execution_id
+			and o.operation = 'conversation.native-capability.invoke.v1'
+			and o.payload->>'capabilityId' = e.skill_evidence #>> '{bytes,payload,capabilityId}'
+			and o.payload->>'directoryRevision' = e.skill_evidence #>> '{bytes,payload,directoryRevision}'
+			and o.payload->>'parametersDigest' = e.skill_evidence #>> '{bytes,payload,parametersDigest}'
+		join platform.task_authorization_records t on t.execution_id = e.execution_id and t.revoked_at is null
+			and t.boundary #>> '{principal,id}' = e.actor_id
+			and t.boundary #>> '{principal,kind}' = 'user'
+			and t.boundary->>'agentId' = e.agent_id and t.boundary->>'channelId' = e.channel_id
+			and t.boundary->>'agentAuthorizationRevision' = e.authorization_revision
+		where e.conversation_id = ${conversationId} and e.execution_id = ${executionId}
+			and e.runtime_submit_protocol = 'v4' and e.channel_id = 'web' and e.principal_type = 'user'
+			and e.actor_id = ${scope.actorId} and e.channel_id = ${scope.channelId}
+			and e.principal_type = ${scope.principal?.kind ?? "user"}
+			and not exists (select 1 from platform.platform_user_disables d where d.user_id=e.actor_id)
+	`;
+	const journal = RuntimeSkillEvidenceJournalV1Schema.safeParse(
+		row?.skill_evidence,
+	);
+	if (!journal.success) return;
+	const { bytes, native } = journal.data;
+	const { fact, ...binding } = bytes.payload;
+	if (
+		bytes.executionId !== executionId ||
+		fact !== "bytes_verified" ||
+		binding.version !== execution.nativeInvocation.version
+	)
+		return;
+	// The optional receipt cannot make an independently authorized result unreadable.
+	if (
+		!(await matchesOriginalSkillEvidence(
+			transaction,
+			conversationId,
+			agentId,
+			executionId,
+			binding,
+			release,
+		).catch(() => false))
+	)
+		return;
+	const accepted =
+		native?.executionId === executionId &&
+		native.adapterEventKey !== bytes.adapterEventKey &&
+		native.cursor !== bytes.cursor &&
+		isDeepStrictEqual(native.payload, { ...binding, fact: "native_accepted" });
+	return {
+		byteVerification: { status: "verified" },
+		nativeAcceptance: accepted
+			? { status: "verified" }
+			: { status: "unverified", reason: "NATIVE_ACCEPTANCE_UNCONFIRMED" },
+	};
+}
+
 async function readEvents(
 	database: Database,
 	conversationId: string,
@@ -1597,6 +1663,7 @@ export async function readPlatformQueueResourceSnapshot(
 
 export class PostgresConversationQueryV1 {
 	readonly #evaluationCurrent: PostgresConversationQueryOptionsV1["evaluationCurrent"];
+	readonly #codexWorkspaceSummary: PostgresConversationQueryOptionsV1["codexWorkspaceSummary"];
 	readonly #client: ReturnType<typeof postgres>;
 	readonly #replayWindow: number;
 	readonly #replayWindowMs: number;
@@ -1604,6 +1671,7 @@ export class PostgresConversationQueryV1 {
 	readonly #eventWindowMaxEvents: number;
 
 	constructor(options: PostgresConversationQueryOptionsV1) {
+		this.#codexWorkspaceSummary = options.codexWorkspaceSummary;
 		this.#evaluationCurrent = options.evaluationCurrent;
 		try {
 			if (
@@ -2811,34 +2879,16 @@ export class PostgresConversationQueryV1 {
 					readEvents(transaction, conversationId, { executionId }),
 				]);
 				if (!executionItem) return undefined;
-				if (executionItem.nativeInvocation?.kind !== "skill")
-					return { execution: executionItem, events };
-				const [row] = await transaction<{ skill_evidence: unknown }[]>`
-					select e.skill_evidence from platform.conversation_executions e
-					where e.conversation_id = ${conversationId} and e.execution_id = ${executionId}
-						and e.actor_id = ${readScope.actorId} and e.channel_id = ${readScope.channelId}
-						and e.principal_type = ${readScope.principal?.kind ?? "user"}
-						and not exists (select 1 from platform.platform_user_disables d where d.user_id=e.actor_id)
-						and not exists (select 1 from platform.task_authorization_records t
-							where t.execution_id=e.execution_id and t.revoked_at is not null)
-				`;
-				const evidence = RuntimeSkillEvidenceJournalV1Schema.safeParse(
-					row?.skill_evidence,
+				const skillEvidence = await readSkillEvidence(
+					transaction,
+					readScope,
+					executionItem,
+					this.#codexWorkspaceSummary,
 				);
 				return {
 					execution: executionItem,
 					events,
-					...(evidence.success && {
-						skillEvidence: {
-							byteVerification: { status: "verified" as const },
-							nativeAcceptance: evidence.data.native
-								? { status: "verified" as const }
-								: {
-										status: "unverified" as const,
-										reason: "NATIVE_ACCEPTANCE_UNCONFIRMED" as const,
-									},
-						},
-					}),
+					...(skillEvidence && { skillEvidence }),
 				};
 			});
 		} catch (error) {

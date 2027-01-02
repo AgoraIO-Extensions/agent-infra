@@ -37,6 +37,7 @@ type CodexThreadBinding = {
 
 export type PaseoTransportOptions = {
 	codexThread?: CodexThreadBinding;
+	pilotCodexSession?: true;
 	nativeSession?: PaseoProviderSessionBinding;
 	stdioCandidate?: { validUntil: number };
 	paseoConnection?: {
@@ -125,6 +126,7 @@ export class PaseoTransport {
 	private expectedThread: string | undefined;
 	private expectedNativeSession: string | undefined;
 	private readonly stdioCandidate;
+	private readonly requireBuiltin: boolean;
 	private readonly paseoConnection;
 	private verifiedCandidate: Promise<void> | undefined;
 	private readonly api;
@@ -143,6 +145,7 @@ export class PaseoTransport {
 		cwd,
 		password,
 		codexThread,
+		pilotCodexSession,
 		nativeSession,
 		stdioCandidate,
 		paseoConnection,
@@ -153,6 +156,8 @@ export class PaseoTransport {
 			!model.trim() ||
 			!isAbsolute(cwd) ||
 			(stdioCandidate && !socketPath) ||
+			(pilotCodexSession &&
+				(template !== "codex" || !socketPath || stdioCandidate)) ||
 			(paseoConnection &&
 				(!stdioCandidate ||
 					!paseoPodConnectionAlias.test(paseoConnection.alias)))
@@ -160,6 +165,7 @@ export class PaseoTransport {
 			throw new PaseoTransportError("binding_mismatch");
 		}
 		this.stdioCandidate = stdioCandidate;
+		this.requireBuiltin = Boolean(stdioCandidate || pilotCodexSession);
 		this.paseoConnection = paseoConnection && structuredClone(paseoConnection);
 		this.provider =
 			this.stdioCandidate && template === "opencode"
@@ -199,7 +205,7 @@ export class PaseoTransport {
 	async probe() {
 		await this.connect();
 		if (
-			this.stdioCandidate &&
+			this.requireBuiltin &&
 			this.daemon.getLastServerInfoMessage()?.version !== "0.17.4"
 		)
 			return false;
@@ -218,7 +224,7 @@ export class PaseoTransport {
 				!entry ||
 				entry.enabled === false ||
 				(this.provider === providers.opencode && entry.source !== "custom") ||
-				(this.stdioCandidate &&
+				(this.requireBuiltin &&
 					(selected.length !== 1 ||
 						entry.source !== "builtin" ||
 						entry.enabled !== true ||
@@ -245,8 +251,8 @@ export class PaseoTransport {
 	}
 
 	private async verifyCandidateProvider() {
-		if (!this.stdioCandidate) return;
-		// A candidate client only connects to its private, non-reconnecting daemon.
+		if (!this.requireBuiltin) return;
+		// This client only connects to its private, non-reconnecting daemon.
 		this.verifiedCandidate ??= this.probe().then((ready) => {
 			if (!ready) throw new PaseoTransportError("unavailable");
 		});
@@ -456,7 +462,7 @@ export class PaseoTransport {
 			this.assertEffectivePermissions(existing);
 			return;
 		}
-		if (!this.stdioCandidate && !(await this.probe()))
+		if (!this.requireBuiltin && !(await this.probe()))
 			throw new PaseoTransportError("unavailable");
 		this.assertCandidateCurrent();
 		const handle = await safe(

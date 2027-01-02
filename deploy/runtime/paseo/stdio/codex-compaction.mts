@@ -66,8 +66,16 @@ const rpc = (value: unknown): RpcId | undefined =>
 		? value
 		: id(value);
 
-export function createCodexCompactionObserver(publish: (event: Event) => void, cwd?: string) {
+export function createCodexCompactionObserver(publish: (event: Event) => void, cwd?: string, pilotSkill?: "workspace-summary" | "none") {
 	const processes = new Set<ProcessState>();
+	const selectedSource = (source: SkillSource) => pilotSkill === undefined
+		? id(source.name) && source.path === `/opt/agent-infra-paseo-skills/${source.name}/SKILL.md`
+		: pilotSkill === "workspace-summary" && source.name === pilotSkill &&
+			source.path === "/opt/codex/agent-infra-skills/workspace-summary/SKILL.md";
+	const validParameter = (value: string) => pilotSkill === undefined
+		? /^format=(brief|bullets)$/.test(value)
+		: !!value && Buffer.byteLength(JSON.stringify(value)) <= 192 && !/[\\:\p{Cc}]/u.test(value) &&
+			value.split("/").every(part => part !== "" && part !== "." && part !== "..");
 	let pending: Pending | undefined;
 	let skill: PendingSkill | undefined;
 	let catalog: { token: string; process: ProcessState; source: SkillSource; request?: RpcId } | undefined;
@@ -352,7 +360,7 @@ export function createCodexCompactionObserver(publish: (event: Event) => void, c
 			const candidates = [...processes].filter((process) => process.usable && !process.active.has(thread) && process.threads.has(thread));
 			const process = candidates[0];
 			if (!id(token) || !id(thread) || !cwd || pending || skill || catalog || candidates.length !== 1 || !process ||
-				!id(source.name) || source.path !== `/opt/agent-infra-paseo-skills/${source.name}/SKILL.md`) {
+				!selectedSource(source)) {
 				publish({ type: "unavailable", token });
 				return;
 			}
@@ -367,9 +375,7 @@ export function createCodexCompactionObserver(publish: (event: Event) => void, c
 				process.active.has(thread) ||
 				[...process.requests.values()].some((entry) => entry.method === "turn/start" && entry.thread === thread) ||
 				(expiresAt !== undefined && (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now())) ||
-				(selection !== undefined && (!cwd || !id(selection.name) ||
-					selection.path !== `/opt/agent-infra-paseo-skills/${selection.name}/SKILL.md` ||
-					!/^format=(brief|bullets)$/.test(selection.parameter)))
+				(selection !== undefined && (!cwd || !selectedSource(selection) || !validParameter(selection.parameter)))
 			) {
 				publish({ type: "unavailable", token });
 				return;

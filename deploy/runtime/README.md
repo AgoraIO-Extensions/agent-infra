@@ -97,6 +97,8 @@ BUILDX_BUILDER=your-owned-builder PLATFORM=linux/amd64 \
 
 ## 部署输入
 
+正式单账号的传输选择、存量核查和退出范围见 [Codex 单账号采用与旧路径盘点](CODEX-PASEO.md)。
+
 以下 `AGENT_INFRA_*` 输入只能由受信部署装配。Owner 与 HTTP 请求不能选择 Driver、原生路径、
 endpoint 或 credential。`AGENT_INFRA_RUNTIME_DRIVER=codex` 只指定 Driver，`fake` 仅用于独立测试。
 Paseo 使用 `AGENT_INFRA_RUNTIME_TRANSPORT=paseo-sdk-pod` 和核准的会话绑定。
@@ -109,7 +111,8 @@ Linux Codex Native 须显式选择已准入的执行边界，适用模式以
 | --- | --- |
 | `AGENT_INFRA_RUNTIME_AGENT_ID` | 当前 Agent ID；Grant 必须绑定该 Agent |
 | `AGENT_INFRA_RUNTIME_DATA_DIR` | 当前 Agent PVC 的绝对挂载路径，镜像默认为 `/var/lib/agent-runtime` |
-| `AGENT_INFRA_RUNTIME_MODEL_CONFIG` | 按实际 Driver 和通道解析的配置，原 Native V2 示例见下文 |
+| `AGENT_INFRA_RUNTIME_TRANSPORT` | 正式单账号采用后，Worker 为新 Codex 会话投影 `paseo-sdk-pod`。旧会话按原绑定恢复 |
+| `AGENT_INFRA_RUNTIME_MODEL_CONFIG` | 按实际 Driver 和通道解析。单账号 SDK 使用无凭据的 V4 模型投影，原 Native V2 示例见下文 |
 | `AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_*` | 仅旧 V2/V3 配置按模型选项引用。V4 不注入这组变量，Relay Key [按 Execution 绑定](../../docs/adr/0016-bind-relay-key-to-execution.md#决策) |
 | `AGENT_INFRA_RUNTIME_WORKER_ID` | 受信 Worker 身份；Codex 必填，或由下述 readiness binding 提供 |
 | `AGENT_INFRA_RUNTIME_READINESS_BINDING` | 可选的 `WorkloadReadinessBindingV1` JSON，精确绑定 Worker、Agent、revision、fence 与镜像 Digest |

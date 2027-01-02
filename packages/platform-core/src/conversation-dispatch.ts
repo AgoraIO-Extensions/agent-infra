@@ -95,6 +95,8 @@ export {
 	type DispatchConversationCommandV1,
 } from "./conversation-dispatch-types.js";
 
+export { isNativeTerminalControlDrain };
+
 /** A reliable business terminal still owns its original event/ACK control work.
  * Adapters must additionally validate the persisted original binding and lease. */
 export function isConversationTerminalControlDrainV1(

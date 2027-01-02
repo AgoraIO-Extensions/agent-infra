@@ -146,8 +146,8 @@ export async function assertCodexContainerBoundaryCredentialFilesAbsent(
 }
 
 /**
- * Worker-issued Session scope for a non-Codex Session Pod (Claude, OpenCode,
- * Pi). Returns the verified `agentId:sessionId` scope, or undefined when the Pod
+ * Worker-issued Session scope for SDK Codex, Claude, OpenCode and Pi.
+ * Returns the verified `agentId:sessionId` scope, or undefined when the Pod
  * carries none. A partial, malformed or forged input is a configuration error,
  * never a silently weaker scope.
  */

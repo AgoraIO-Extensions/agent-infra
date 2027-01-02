@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
 	mkdir,
 	mkdtemp,
+	readlink,
 	realpath,
 	rm,
 	symlink,
@@ -516,6 +517,36 @@ it("gives the formal Codex SDK its fixed model policy and published AGENTS.md fa
 	await symlink(join(root, "other"), entry);
 	expect(await pod.codexPodConfig(false, root)).not.toHaveProperty(
 		"project_doc_fallback_filenames",
+	);
+});
+
+it("withdraws only the image-pinned workspace-summary link from a reused formal Codex home", async () => {
+	const home = await realpath(await mkdtemp(join(tmpdir(), "codex-home-")));
+	roots.push(home);
+	const catalog = join(home, "requests");
+	const installed = join(home, ".agents", "skills", "workspace-summary");
+	const select = (enabled: boolean) =>
+		pod.selectCodexSkillRoot(home, undefined, catalog, enabled);
+	await select(true);
+	expect(await readlink(installed)).toBe(
+		"/opt/codex/agent-infra-skills/workspace-summary",
+	);
+	await select(false);
+	await expect(readlink(installed)).rejects.toMatchObject({ code: "ENOENT" });
+	await symlink(join(home, "other"), installed);
+	await expect(select(true)).rejects.toThrow(
+		"RUNTIME_NATIVE_SESSION_UNAVAILABLE",
+	);
+	await expect(select(false)).rejects.toThrow(
+		"RUNTIME_NATIVE_SESSION_UNAVAILABLE",
+	);
+	expect(await readlink(installed)).toBe(join(home, "other"));
+	await symlink(
+		join(home, "foreign-catalog"),
+		join(home, ".agents", "skills", "agent-infra-deployment"),
+	);
+	await expect(select(false)).rejects.toThrow(
+		"RUNTIME_NATIVE_SESSION_UNAVAILABLE",
 	);
 });
 
