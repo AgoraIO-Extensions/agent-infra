@@ -1,6 +1,6 @@
 # Platform collector 局部验收
 
-本目录消费 #441 的既有遥测接口，仅用于受控本地或 hosted Linux 验收。生产告警规则及完整 AC-1–AC-9 仍待接收方验收，不能据此关闭 Issue。
+本目录验证[既有遥测接口](../../packages/observability/README.md)。[原交付 #441](https://github.com/AgoraIO-Extensions/agent-infra/issues/441)与[生产观测](../../deploy/observability/README.md)分别核对。
 
 ## 入口和归属
 
@@ -9,7 +9,7 @@
 - `deployment.ts`：仅提供受控数据库和合成身份。未使用的 admission 拒绝调用，不证明真实身份系统验收。
 - `alerts.ts:evaluateAlerts`：有限采样的受控告警规则，阈值由调用方传入；没有定时调度或第二套业务事实。输出由验收写入本地证据文件，不是生产通知通道。
 
-不修改 API/Worker 装配、Host/Driver、Task/Store、共享环境或公共依赖。完整 Worker dispatch、Runtime、模型/工具、Connection、SSE 及四模板验收均未覆盖。积压基准来自可抛弃数据库中的合成 outbox 行；API 的两个资源 gauge 由正式 API sampler 读取，Worker 周期资源 sampler 尚未由本验收接入。
+不修改 API/Worker 装配、Host/Driver、Task/Store、共享环境或公共依赖。完整 Worker dispatch、Runtime、模型/工具、Connection、SSE 及真实模板业务未在此覆盖。积压基准来自可抛弃数据库中的合成 outbox 行；API 的两个资源 gauge 由正式 API sampler 读取，Worker 周期资源 sampler 尚未由本验收接入。
 
 ## 运行
 
@@ -41,4 +41,4 @@ Collector 固定使用已有官方 `otel/opentelemetry-collector-contrib:0.133.0
 
 正式 API 的 outbox gauge 与受控真实 HTTP 查询失败 counter 分别触发持续积压和错误窗口；Collector 停止触发采集服务不可用。三者均由真实规则求值和 Alertmanager 投递 firing/resolved，接收器只保留固定 alertname/kind/status 与 payload hash，输出有界。采集服务告警不能据此判定 API/Runtime/Connection 的业务可用性。测试等待包含初次镜像准备，原业务与脱敏断言仍全部保留。
 
-阈值只来自本次 disposable backlog/error fixture；此后端不是生产部署选择、容量配置或真实运维通知验收。#441 AC1–9、真实 Codex 全链、四模板与其他 owner 的原义务继续开放。
+阈值只来自本次 disposable backlog/error fixture；此后端不是生产部署选择、容量配置或真实运维通知验收。[Codex 现场验收](../../docs/prd/PRD-agent-platform-M1.md#10-模板验收)另按实际部署版本取证。

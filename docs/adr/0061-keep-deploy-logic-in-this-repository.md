@@ -1,10 +1,10 @@
 # ADR-0061：agent-infra 的部署逻辑由本仓库提供
 
-> 保留部署逻辑归属与凭据边界。当前合入职责见[工作流 §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)。
-
-状态：工作流 Spec §10.3 随本变更评审；迁移见 [#5072](https://github.com/AgoraIO-Extensions/agent-infra/issues/5072)。
-本 ADR 取代 [ADR-0055](0055-deploy-production-from-an-in-cluster-runner.md#按-tag-部署与-chart-分工)「按 tag 部署与 chart 分工」一节中的部署仓库分工。
-本决定适用于 agent-infra 自身的生产与预览部署及私有 helm 仓库的 `agent-infra/` 目录。
+[整批迁移计划已取消](https://github.com/AgoraIO-Extensions/agent-infra/issues/5072#issuecomment-7917863400)。
+已合入部分随原链保留。试点使用既有生产安装和核准的私有 chart、values，
+按[部署目标与授权](../architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)执行。
+下文保留原 [#5072](https://github.com/AgoraIO-Extensions/agent-infra/issues/5072) 对
+[ADR-0055](0055-deploy-production-from-an-in-cluster-runner.md#按-tag-部署与-chart-分工) 的修订及取舍，不能据此删除私有入口或 chart。
 Agents Anywhere 的 HCI 供应方部署职责见[工程 Spec §21.2.2](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
 「执行提交」（执行器运行所在受保护 main 提交的部署逻辑，部署仓库 main 只作数据输入）已被
 [ADR-0065](0065-deploy-pins-the-app-executor-and-plan-inputs.md) 部分取代：`deploy`、`diff`、`verify`、`accept`
@@ -18,14 +18,14 @@ ADR-0055 规定 agent-infra 的部署仓库目录只提供环境配置、私有�
 测试失败要靠人工运行才能发现（[#5043](https://github.com/AgoraIO-Extensions/agent-infra/issues/5043)）。执行器、
 chart 与部署逻辑的版本对应也只能靠测试夹具和文档维持。
 
-决定把 agent-infra 的部署逻辑迁入本仓库。`deploy.sh` 的各命令与 `scripts/*.mjs` 改写为 TypeScript，连同测试并入 `deploy/ack/`，
+原计划把 agent-infra 的部署逻辑迁入本仓库。`deploy.sh` 的各命令与 `scripts/*.mjs` 改写为 TypeScript，连同测试并入 `deploy/ack/`，
 `verify-source.mjs` 与 `scripts/vendor/` 不迁移；
 runner 与监控的通用安装逻辑一并迁入，并删除部署仓库 `agent-infra/` 目录自带的 chart。
 该目录只保存环境数据、密钥，以及两类**环境适配代码**：员工目录源，以及 API 与 Worker 的环境配置模块。
 这两类代码对接公司内部系统和账号，本身就是环境
 配置。迁入的代码不写环境取值，一律从部署仓库读取，预览槽位 p1–p5 都能配置；执行器自身的凭据位置、身份与
 生产目标校验仍固定在受保护代码中。执行器运行所在受保护 main 提交的
-部署逻辑（所用提交的选择已由 ADR-0065 部分取代，见状态说明），部署仓库 main 只作数据输入。分批、冻结、兼容与直接删除的规则见
+部署逻辑（所用提交的选择已由 ADR-0065 部分取代，见状态说明），部署仓库 main 只作数据输入。后续仓库分工见
 [工作流 Spec §10.3](../architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)。
 
 ## Considered Options
@@ -37,11 +37,10 @@ runner 与监控的通用安装逻辑一并迁入，并删除部署仓库 `agent
 
 ## Consequences
 
-部署逻辑的修改走本仓库 PR。按[工作流 Spec §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)，
-按当前工作流核对检查、讨论与合入权限。合入后这些代码何时带着生产凭据运行，按
-[ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md) 的生效规则：编排、预检账本、门禁与回执自合入后的下一次派发起运行新代码，部署已发布 tag 也一样，部署仓库私有入口自行从 App 源检出加载的门禁除外；chart、预检 Pod 渲染与 `template-validation.mjs` 取所选 App 源提交，其修复随包含它的新 tag 生效。
-本仓库的代码与 Actions 日志公开，所以环境取值、内部域名与员工目录源都不进入本仓库，部署入口的原始输出继续只写入
-集群内日志。生产与 p1 只渲染本仓库的 chart，回滚使用 Helm 存储的 manifest，删除部署仓库自带的 chart 不影响二者。
+原计划把通用逻辑的修改和测试集中到本仓库。代码与 Actions 日志公开，环境取值、内部域名和员工目录源
+保留在部署仓库，原始输出留在受控环境中。原方案以生产与 p1 均渲染本仓库 chart、
+回滚使用 Helm 存储的 manifest 为删除私有 chart 的前提。
 
-迁移期间，尚未迁移的命令仍由部署仓库提供，但 `deploy.sh` 与 `scripts/` 不再增加功能，生产发版必需的缺陷修复除外。迁移完成后，执行器只执行部署仓库中的两类环境适配
-代码，再往部署仓库加脚本也不会被调用；执行器的目录检查见 §10.3。
+原迁移期只接受发版必需的私有脚本修复，目标是最终只执行员工目录源及 API、Worker 两类环境适配代码。
+该目标未整体实施。核对历史运行时须区分派单提交、App 模块与实际采用的私有输入，
+参见 [ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md) 及[工作流 §10.3](../architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)。

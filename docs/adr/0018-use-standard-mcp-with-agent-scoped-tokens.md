@@ -2,9 +2,8 @@
 
 ## 状态
 
-修订候选，primary 为 [#1378](https://github.com/AgoraIO-Extensions/agent-infra/issues/1378)。
-两份 PRD、工程 Spec 和两份 HLD 按共同版本接受消费方与 Connection 契约原 owner 评审，
-并遵守现有合入门禁；本地文档提交不批准客户端运行，也不证明部署镜像与源码已匹配。
+[原设计 #1378](https://github.com/AgoraIO-Extensions/agent-infra/issues/1378) 已随 [#1381](https://github.com/AgoraIO-Extensions/agent-infra/pull/1381) 合入。
+登记方式与安装时机以后续[按需关联](0040-auto-register-connection-agents-for-oauth.md)为准。合入不代表客户端获准运行。
 
 ## 决策
 
@@ -14,7 +13,7 @@ Platform 使用 Connection 的既有标准 MCP/OAuth 或获准 PAT，按原用�
 [ADR 0040](0040-auto-register-connection-agents-for-oauth.md)。完整消费合同由
 [Platform PRD §9](../prd/PRD-agent-platform-M1.md#9-connection-集成)、
 [工程 Spec §13.5.3](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1353-secretref权威与交付边界)
-及两份 HLD 定义，本 ADR 不单独覆盖上级要求。
+与 [Connection PRD](../prd/PRD-connection-M1.md#6-principalconsumer-与授权)界定。
 
 统一要求私有 FD3、native callback 或 DPoP 会把普通客户端接入绑定到额外原生协议和安装
 证明，扩大维护与兼容成本。因此优先验证固定官方 Runtime 可提供的标准客户端；sender

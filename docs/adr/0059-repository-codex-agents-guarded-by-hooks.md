@@ -8,7 +8,7 @@
 
 当时实测全局 full-access 会使角色文件里的沙箱设置无法限制写入，
 且 Codex 只加载受信任主仓库的项目 Hook。于是用户级 PreToolUse 调用主仓库的命令检查，
-按角色限制部署、合入和撤销自动合入。这些角色现已撤销，当前合入职责见
+按角色限制部署、合入和撤销自动合入。[职责调整](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)与[仓库调度退役](https://github.com/AgoraIO-Extensions/agent-infra/issues/6186)后，当前合入职责见
 [工作流 Spec §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)。
 
 按命令匹配的 hook 只能防止误操作，刻意改写的等价命令可以绕过它（实测中被拒绝的 `rm -f` 被模型

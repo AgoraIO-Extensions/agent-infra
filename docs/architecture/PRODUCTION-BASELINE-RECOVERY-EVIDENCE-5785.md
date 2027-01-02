@@ -1,6 +1,6 @@
 # 生产恢复证据核对
 
-本页记录 #5785 的离线证据和接续条件。发布约束见 [工程 Spec §10.4.4](SPEC-agent-infra-M1-engineering-architecture.md#1044-旧生产-apply-的效果与终态) 和 [#5758 确认设计](PRODUCTION-BASELINE-CONFIRMATION-5758.md)。当前资料不足以进行生产消费。
+本页记录 #5785 所涉旧生产链的离线证据和当时的接续条件。历史约束见 [工程 Spec §10.4.4](SPEC-agent-infra-M1-engineering-architecture.md#1044-旧生产-apply-的效果与终态) 和 [#5758 确认设计](PRODUCTION-BASELINE-CONFIRMATION-5758.md)。原材料不足以进行生产消费。[旧链暂停](SPEC-ai-native-development-workflow.md#部署目标与授权)期间不执行下列恢复步骤。
 
 ## 原生 Actions 时间线
 

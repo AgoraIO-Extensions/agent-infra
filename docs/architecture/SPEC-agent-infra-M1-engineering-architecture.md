@@ -3,12 +3,19 @@
 | 项目 | 内容 |
 | --- | --- |
 | 状态 | 已冻结（2026-12-21，留档 tag [`docs-freeze-2026-12-21`](https://github.com/AgoraIO-Extensions/agent-infra/tree/docs-freeze-2026-12-21)）。只在改变 [AGENTS.md](../../AGENTS.md#engineering-baseline) 列出的六类边界时修改；其余小节只作参考，与代码不一致时以代码和主 Issue 的 `AC-N` 为准 |
-| 版本 | v0.2 |
-| 日期 | 2026-09-13 |
+| 初稿 | v0.2，2026-09-13。各项修订以 Git 历史为准 |
 | 适用范围 | Agent 平台 M1、Connection M1 |
 | 关联 PRD | [企业级 Agent 平台 M1 产品需求](../prd/PRD-agent-platform-M1.md)、[Connection M1 产品需求](../prd/PRD-connection-M1.md) |
 
 ## 1. 文档目的
+
+按[文档依据](../../AGENTS.md#source-of-truth)使用本文。下文的 HLD 引用只帮助定位原设计和验证案例，
+不要求同步维护冻结稿。Runtime 接口参照[版本化契约](../../packages/contracts/src/runtime/)，
+Connection 授权以[产品要求](../prd/PRD-connection-M1.md#6-principalconsumer-与授权)和[第 13 节](#13-connection-架构)为准。
+交付与环境选择见[工作流](SPEC-ai-native-development-workflow.md#部署目标与授权)。
+
+[1.0 模板范围](../prd/PRD-agent-platform-M1.md#4-标准模板)只包括[经 Paseo 发布的 Codex](#codex-的-paseo-发布与预览)。
+其他模板的协议、版本和验收案例供维护既有实现和核查历史，不为本次交付追加前置条件。
 
 本文定义 agent-infra M1 的工程实现基线，供前端、后端、运维和安全相关成员评审。它回答以下问题：
 
@@ -69,7 +76,7 @@ web-deploy: docker
 server-deploy: docker
 ```
 
-选择 `auth=none` 是为了不引入第二套框架认证协议。仓库提供第一方 OIDC IdentityAdapter，Platform Core 仍只消费可信 IdentityContext，其他部署可替换 Adapter。独立 Connection 按其 HLD 登录，不复用 Platform 浏览器会话。选择 `api=none` 是为了避免同时维护 tRPC/oRPC 与 OpenAPI 两套契约；M1 的浏览器接口、内部接口和 Agent Runtime Contract 统一以 HTTP/OpenAPI 为主，SSE 事件单独定义 Schema。
+选择 `auth=none` 是为了不引入第二套框架认证协议。仓库提供第一方 OIDC IdentityAdapter，Platform Core 仍只消费可信 IdentityContext，其他部署可替换 Adapter。Connection 按[独立身份规则](../prd/PRD-connection-M1.md#6-principalconsumer-与授权)登录，不复用 Platform 浏览器会话。选择 `api=none` 是为了避免同时维护 tRPC/oRPC 与 OpenAPI 两套契约；M1 的浏览器接口、内部接口和 Agent Runtime Contract 统一以 HTTP/OpenAPI 为主，SSE 事件单独定义 Schema。
 
 脚手架版本固定为 `create-better-t-stack@3.38.1`。生成依赖作为项目初始化基线；生成后代码归本项目维护，不通过重复运行脚手架升级项目，也不在初始化过程中主动升级生成依赖。
 
@@ -83,7 +90,7 @@ server-deploy: docker
 6. **M1 不预建扩展基础设施。** PostgreSQL 足以支持当前事务、outbox、任务认领和事件回放；不预先引入 Redis、Kafka、NATS 或 Temporal。
 7. **主体隔离由服务端决定。** 用户与应用均使用可信主体上下文；浏览器、Agent、模型和 API 调用方提交的身份、组织或关联字段不能成为授权依据。
 8. **部署能力通过 Port 接入。** 身份、OCI Registry、模型端点、Kubernetes 和对象存储的具体产品属于部署环境，领域模块只依赖稳定 Adapter 契约。
-9. **只冻结跨模块契约。** Wire Schema、数据权威、事务和安全不变量属于 Architecture Baseline；数据库表、UI 结构和 Adapter 内部算法可以在模块内演进。
+9. **跨模块约束。** [工程基线](../../AGENTS.md#engineering-baseline)列出改变前需先更新本文的六类边界。模块内部实现在这些边界和安全要求内演进。
 
 ## 4. 系统结构
 
@@ -132,18 +139,18 @@ flowchart LR
 | `connection-web` | 独立 Connection 中文 SPA、登录和 OAuth/Grant 管理入口 | 否 |
 | `platform-api` | 可信用户/应用接入、Agent 与任务 API、权限、业务状态/outbox/审计事务、SSE、企微配置与回调、Eval 管理和查询；部署位置无关 | 否 |
 | `platform-worker` | Kubernetes Workload Plane 中的 Workload 调谐、模板升级、outbox 认领、有界任务投递、RuntimeHost Client、企微长连接与回复、Eval 执行/评分工作项 | 否 |
-| `enterprise-directory-sync` | 每日同步企微员工和部门，原子发布完整、带版本与有效期的目录快照；通过内网受控接口供 Platform 查询 | 否 |
+| `enterprise-directory-sync` | 每日同步企业目录中的员工和部门，原子发布完整、带版本与有效期的目录快照；通过内网受控接口供 Platform 查询 | 否 |
 | `connection-api` | 独立登录与客户端身份、MCP/API、Provider/Action、OAuth、Grant、凭证、外部执行、恢复和审计 | 否 |
 | `agent pod` | 标准模板与 `platform-adapter` 按 Session-owned Sandbox 运行 RuntimeHost/Driver；`self-managed` 保持自有服务边界 | 仅保存所属运行实例的自有数据 |
 | `platform database` | Agent、Owner、范围、管理员手动禁用、应用/API 凭证及授权、个人和 Agent 默认 Relay Key 密文、审批、配置、会话、执行、Eval、反馈和平台审计 | 是 |
-| `directory snapshot database` | 企微员工与部门的已确认完整快照、同步版本和有效期；不是网页登录身份或 Platform 授权权威 | 是，仅对目录快照 |
+| `directory snapshot database` | 企业员工与部门的已确认完整快照、同步版本和有效期；不是网页登录身份或 Platform 授权权威 | 是，仅对目录快照 |
 | `connection database` | 独立身份与客户端授权、Grant、Provider/Action、外部账号、加密凭证、OAuth 状态、调用/效果和审计 | 是 |
 
 `platform-api` 与 `platform-worker` 使用同一平台领域模块，分别部署，通过 Platform DB 状态与
 outbox 协作。直接调用限于 [§9.3.1 原生元数据读取](#931-原生元数据读取授权) 和
 [§10.4 具名候选完成事实读取及在途协调](#具名-claude-paseo-浏览器隔离候选)。
 Web 和 `platform-api` 的部署位置不受 Kubernetes Workload Plane 限制。只有
-`platform-worker` 获得目标 Kubernetes namespace 的 API 权限。Connection 使用独立数据库
+`platform-worker` 获得工作负载调谐所需的 namespace 权限。[运维只读例外](../adr/0043-bounded-operations-cluster-reads.md)不能扩大写权。Connection 使用独立数据库
 和数据库账号，两个数据库可以位于同一 PostgreSQL 集群，禁止跨库直接读写。
 
 ### 4.1.1 正式 Helm-native 部署单元
@@ -153,25 +160,13 @@ Web 和 `platform-api` 的部署位置不受 Kubernetes Workload Plane 限制。
 变更随 chart values/私有输入进入同一 release 记录，应用不再依赖 Helm 外的脚本对配置 Secret 做原地替换。
 数据库和 Directory 的迁移由同一 release 的启用 hooks 按既定顺序执行。
 
-该部署单元的常规安装和升级唯一使用 `helm upgrade --install agent-infra ... --namespace agent-infra --atomic --wait`，
-保持 Platform 与 Directory 的迁移 hooks 开启。禁止通过 `--post-renderer`、`--reuse-values`、临时 `--set`
-或对 release 对象执行 `kubectl patch/replace` 绕过 chart。生产切换前使用独立验收 host，切换到
-生产 host 必须是具名 owner 窗口中的显式步骤，且以当前 cluster/namespace/release/source/CAS 回读为准。
+常规安装和升级使用 `helm upgrade --install`、`--atomic` 和 `--wait`，保持迁移 hooks 开启。
+禁止借 `--post-renderer`、`--reuse-values`、临时 `--set` 或 `kubectl patch/replace` 绕过 chart。
+[试点执行器](../../deploy/ack/pilot-deploy.ts)在已有安装上使用核准的私有 chart、固定开关和[镜像校验及替换程序](../../deploy/ack/pilot-images.ts)。
+升级失败和后续验证失败按该入口的不同恢复路径核实，Helm rollback 不回滚数据库内容。
 
-本部署单元与旧的 `agent-infra-d-ws-1103` lane 并行存在一段受控窗口。用户已确定 A1：切换不迁移旧 lane 的
-数据库、Agent、Session、消息、快照或 PVC；用户在新 lane 重新登录并重新创建资源。旧 lane 停用后保留 3–7 天，
-再由单独的下线决定处理，旧 namespace 的清理不属于新 lane 的升级或 rollback。Helm rollback 只恢复
-`agent-infra` release 自身的 revision、配置 Secret 和迁移状态，不接管、删除或回写旧 lane 的数据。
-
-本节的 Helm-native 事实源为 Helm 仓库
-私有 Helm 部署仓库 的 commit
-`c3156272c7aaa09d8896e7f2b71046a6d68d95e1`（PR #169 merge），文件
-`docs/superpowers/specs/2026-11-17-agent-infra-helm-native-lane-design.md`，blob
-`542c4389ee6a2b35093d58707422b52ca0b7c522`，文件 SHA-256
-`b93af1da087d977436ec0a7add30742b17e6dcf2a8d4658e2115c0d1ee5ed174`。设计文档第 1、2、3、6、7、10 节支持
-本节的 namespace/release、Secret、hooks、命令、A1 和保留窗口事实；旧脚本的 `--no-hooks`/`--post-renderer`
-实例可在同一 commit 的 `agent-infra-ack/scripts/publish-platform-code.mts:1067-1074,1154,1324,1351,1399`
-及 `publish-api-resources.mts:741,856,920` 回读。
+原 `agent-infra-d-ws-1103` 到 `agent-infra` 的 A1 切换、临时验收 host、数据不迁移和保留窗口
+属于[当时的部署单元变更](../adr/0044-helm-native-agent-infra-deployment-unit.md)。原决定和私有设计版本在该记录中保留，不适用于现有安装的原地升级。
 
 原生元数据的 API→Worker 读取投递和 Host→Worker→原 API 实例的在线确认只使用
 [§9.3.1 的 `native_metadata_read`](#931-原生元数据读取授权) 规定的受认证内部 HTTP。
@@ -194,58 +189,22 @@ metadata 读取不写任务、恢复、fence 或 Key 状态，也不新增持久
 
 ### 4.2 不拆分的部署单元
 
-M1 不单独部署审批、企微渠道、审计、附件、任务调度、Eval 或模型配置微服务。这些能力作为平台领域模块存在，由 `platform-api` 或 `platform-worker` 调用。企微目录每日同步有独立的数据来源与快照完整性职责，因此使用上表的独立服务；它不处理机器人会话或 Agent 任务。
+M1 不单独部署审批、企微渠道、审计、附件、任务调度、Eval 或模型配置微服务。这些能力作为平台领域模块存在，由 `platform-api` 或 `platform-worker` 调用。企业目录每日同步有独立的数据来源与快照完整性职责，因此使用上表的独立服务；它不处理机器人会话或 Agent 任务。
 
 ## 5. 单仓库结构
 
 Connection 服务源码已迁至独立私有仓库 `AI/agora-connector`。本仓库保留 Agent 平台及其
 Connection consumer 集成、共享 Wire 契约和部署配置，不再构建或启动 Connection 服务。
 Connection 的身份、授权、数据和独立部署边界保持不变，其服务端实现与发布由独立仓库维护。
-下图只列本仓库维护的模块；其他章节中的 Connection 服务职责仍描述跨系统契约。
+本仓库的实际目录可从以下入口查到。跨系统职责见[第 13 节](#13-connection-架构)。
 
-```text
-agent-infra/
-  apps/
-    web/                     React SPA
-    platform-api/            Hono HTTP API、SSE、企微和查询入口
-    platform-worker/         调谐、outbox、RuntimeHost Client、投递和 Eval 工作项
-    enterprise-directory-sync/  企微目录同步服务入口
-    agent-runtime-host/      Agent Pod 内的薄 RuntimeHost 进程入口
-  packages/
-    platform-core/           单一深 Platform 领域 Module、Use Case 与 Port
-    contracts/               Wire-only OpenAPI、内部 HTTP、SSE 与 RuntimeHost Schema
-    platform-store/          用例级事务 Port 的 Drizzle/PostgreSQL Adapter
-    identity/                Platform IdentityAdapter、IdentityContext 与测试 Fake
-    enterprise-directory/    企微快照、完整性与内网读取契约
-    enterprise-directory-store/  目录快照的 Drizzle/PostgreSQL Adapter
-    image-registry/          ImageRegistryAdapter、OCI Digest/Manifest 与测试 Fake
-    secret-store/            版本化 AEAD 密文、DEK 封装与密钥轮换
-    model-catalog/           ModelCatalogAdapter 与模型端点政策
-    agent-runtime/           RuntimeHost 深 Module、固定 Driver 和 Conversation Contract
-    kubernetes-runtime/      KubernetesRuntimeAdapter 与部署路由 Adapter
-    observability/           Trace、Metric、日志和关联 ID
-    test-support/            Fake Adapter、fixture 和契约测试工具
-  migrations/
-    platform/
-    enterprise-directory/
-  deploy/
-    helm/
-    environments/
-  tests/
-    contract/
-    integration/
-    e2e/
-    load/
-  docs/
-    prd/
-      PRD-agent-platform-M1.md
-      PRD-connection-M1.md
-    architecture/
-      SPEC-agent-infra-M1-engineering-architecture.md
-      HLD-agent-runtime-M1.md
-  AGENTS.md
-  README.md
-```
+| 位置 | 主要内容 |
+| --- | --- |
+| [apps](../../apps/) | [Web](../../apps/web/)、[Platform API](../../apps/platform-api/)、[Platform Worker](../../apps/platform-worker/)、[目录同步](../../apps/enterprise-directory-sync/)、[RuntimeHost](../../apps/agent-runtime-host/)、[Agents Anywhere Adapter](../../apps/agents-anywhere-adapter/README.md) |
+| [packages](../../packages/) | [契约](../../packages/contracts/)、[领域用例](../../packages/platform-core/)、[持久化](../../packages/platform-store/)、[Runtime](../../packages/agent-runtime/)、[身份](../../packages/identity/)及其他共享模块 |
+| [migrations](../../migrations/) | [平台](../../migrations/platform/)和[企业目录](../../migrations/enterprise-directory/)各自的迁移 |
+| [deploy](../../deploy/README.md) | 组件装配、镜像、本地环境、集群和发布工具 |
+| [tests](../../tests/) | 跨模块验证、[本地 E2E](../../tests/local-real-e2e/README.md)、[性质测试](../../tests/properties/)及受控样本。模块测试也随源码维护。 |
 
 `apps/*` 只负责进程启动、依赖装配和协议接入。领域规则不能直接写在 Hono 路由、React 页面或 Drizzle 查询中。`packages` 不设置无边界的 `shared-utils`；只有被多个明确调用方复用且接口稳定的能力才进入公共 package。
 
@@ -267,7 +226,7 @@ agent-infra/
 
 ### 6.2 Connection 模块
 
-Connection 在自己的 Core/Store/API/Web 中负责客户端身份、Provider/Action、外部账号与凭证、授权、执行、恢复和审计。Platform 只消费独立入口与真实调用的关联信息，不维护这些模块的目录、状态或授权投影。内部模块和 wire contract 由 [Connection M1 HLD](HLD-connection-M1.md) 维护，系统边界见第 13 节。
+Connection 在自己的 Core/Store/API/Web 中负责客户端身份、Provider/Action、外部账号与凭证、授权、执行、恢复和审计。Platform 只消费独立入口与真实调用的关联信息，不维护这些模块的目录、状态或授权投影。服务端实现和发布契约由独立仓库维护。[Connection M1 HLD](HLD-connection-M1.md)记录设计背景，系统边界见第 13 节。
 
 ### 6.3 Adapter 接口
 
@@ -282,7 +241,7 @@ Connection 在自己的 Core/Store/API/Web 中负责客户端身份、Provider/A
 - KubernetesRuntimeAdapter 与部署访问路由。
 - 对象存储。
 - 部署加密公钥与 Worker-only 解密 keyring；Secret 密文、DEK 封装、轮换和候选激活由项目实现。
-- 四个标准模板共用的 Paseo SDK 会话、过渡期的原有 Driver 和自定义 Agent 所需的 Generic ACP。
+- Codex 使用的共用 Paseo SDK 会话、兼容已有绑定的 Driver 和自定义 Agent 所需的 Generic ACP。
 - worker 侧 RuntimeHost Client 与 Agent Pod 内 RuntimeHost/Driver。
 - 企微机器人与企微应用。
 - OpenConnector Provider/Action 执行。
@@ -302,7 +261,7 @@ API 从受信模板目录、Worker 从已验证修订和部署认可的当前或
 
 API 和 Worker 可与节点共用已有的 Harbor 只读账号。该账号可获得当前项目内所有仓库的 pull 权限。
 节点通过 Kubernetes imagePullSecret 拉取镜像。部署通过独立的应用 Secret 向 API 和 Worker 提供只读凭据。
-该 Secret 仅挂载到这两个服务，供其核验部署登记的 Codex、Claude、OpenCode、Pi 模板仓库及获准 Digest。
+该 Secret 仅挂载到这两个服务，供其核验部署登记的模板仓库及获准 Digest。共享仓库清单不决定本次业务预检范围。
 Session Pod 仅通过 imagePullSecrets 引用节点拉取凭据。应用凭据不进入 Agent 配置、Session Sandbox、
 浏览器、模型、日志、错误、审计或发布回执。镜像同步的推送身份只供同步流程使用。
 共用账号时，Harbor 使用同一主体记录拉取操作。轮换密码时须同步更新节点和应用 Secret，撤销账号会同时影响两端。
@@ -457,7 +416,7 @@ M1 不引入 tRPC/oRPC/ConnectRPC。
 - Agent 详情投影 `GET /api/v2/agents/{agentId}/detail` 为每个 Owner 返回服务端当次解析的有效状态，可见性与 `GET /api/v2/agents/{agentId}` 相同，不可见与不存在不可区分；`AgentProjectionV2`、列表和命令响应保持不变。第一方 IdentityAdapter 逐个 Owner 按上述当前事实判定：完整权威目录确认该员工已离开为 `departed`；员工已确认停用或 Platform 管理员禁用为 `disabled`；员工身份、禁用记录与适用的目录快照均确认有效才为 `active`；任一依赖失败、快照缺失或过期、邮箱关联无法核实时为 `unavailable`。单个 Owner 的状态不使整个投影失败，也不以默认值、旧缓存或调用方字段补齐；未提供该能力的 IdentityAdapter 只返回 `unavailable`。状态只用于展示，不替代 9.2 的授权检查。
 - IdentityAdapter 确认账号禁用时，平台为该用户全部仍活跃的 Execution 幂等创建平台来源的停止工作项；若平台确认用户失去某个 Agent 的可用范围或某个渠道的权限，则只处理服务端保存的 Agent 或渠道授权上下文受该撤权事实影响的活跃 Execution。该控制操作不借用已撤权用户的调用权限。具体投递和竞态规则见 [Agent Runtime M1 HLD](HLD-agent-runtime-M1.md#81-消息与命令幂等)。
 
-Connection 不消费 Platform 浏览器会话或 Platform API 凭证；其独立登录、OAuth 客户端身份、授权及复核机制由 [Connection M1 HLD](HLD-connection-M1.md) 定义。
+Connection 不消费 Platform 浏览器会话或 Platform API 凭证；其独立登录、OAuth 客户端身份与授权见 [Connection PRD](../prd/PRD-connection-M1.md#6-principalconsumer-与授权)和[第 13 节](#13-connection-架构)。
 
 ### 9.2 权限顺序
 
@@ -747,12 +706,12 @@ Worker 的控制请求仍须对原 verified 目标完成完整签名 readiness�
 `sessionGeneration`、适用的 Host Session Ref、Sandbox ID、原存储绑定、Turn、
 operation/attempt、Execution deliveryFence、`stopRequestId`、独立 stop fence、
 Workload UID/generation/revision/Digest、当前 Pod 和精确路由。Worker 按原分配和持久执行
-记录核对不透明的 Host Session Ref；原生映射由 RuntimeHost 按 Runtime HLD §8.2 核对。
+记录核对不透明的 Host Session Ref；原生映射由 RuntimeHost 核对，背景见[事件去重设计](HLD-agent-runtime-M1.md#82-事件去重)。
 原存储绑定取自
 [§10.1.1](#1011-session-owned-sandbox-权威与资源绑定) 的原 allocation。PVC 形态核对原卷
 UID 与实际挂载；检查点形态核对当前 Pod UID 绑定的本地工作区及该 Pod 初始化时的恢复证据，
-包含适用的空基线。原执行证据缺失时，按 [Runtime HLD §7.3](HLD-agent-runtime-M1.md#73-重启恢复)
-报告并核实原执行状态。最终探测独立生成新的 readiness `requestId`/`grantId`；原 Turn 控制归档
+包含适用的空基线。原执行证据缺失时，报告并核实原执行状态，见[重启恢复设计](HLD-agent-runtime-M1.md#73-重启恢复)。
+最终探测独立生成新的 readiness `requestId`/`grantId`；原 Turn 控制归档
 显式续接及该续接轮的每次完整准备使用 [§9.3.3](#933-原-turn-控制归档只读-readiness) 的独立
 只读合同。其他路径沿用现有 V1。控制对象绑定继续由 control Grant 与既有 Store/Host 校验完成。
 最终探测和其后的当前授权、租约及 fence 复核均通过后才可发送。任何探测失败、超时、不可达或绑定变化只结束本次 prepare，保留原
@@ -970,7 +929,7 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
 - 每个 Session Sandbox 使用独立内部 Service、ServiceAccount、NetworkPolicy 和受控 Secret materialization，不与其他 Sandbox 共享可写工作区、进程命名空间、运行时 HOME/cwd 或凭据挂载。
 - Agent 的管理状态控制其所属 Sandbox 的运行资格；实例是否就绪按各自绑定、健康、网络和 Runtime 探测决定，不能用一个实例的就绪代表全部会话。
 - 标准 Codex SDK 的 Agent 级 candidate Host 只提供健康和 signed readiness，不接收业务、原生命令或恢复请求。它沿用 Agent readiness binding，不伪造 Session scope，也不启动会话 Harness/companion；业务 Session 仍要求自己的签名 scope 和独立 companion。Agent 验证就绪只证明候选配置可装配，不能代替真实 Session 验收。
-- 在 Helm 为标准 Codex SDK 选择 Full Access 前，工作区须归已核实身份的 Session 独占，并满足部署批准的出网策略。Paseo 持久控制状态、控制 socket 和平台、模型、Connection 原始凭据仅对对应控制进程可见。执行端失联时停止接收新的原生调用，已可能受理的操作沿原身份核实。启用前须沿产品 RuntimeHost 和实际 Session 验证原生 Shell、原线程恢复与隔离，详见本节引用的 Runtime HLD。见 [Runtime HLD §2.1](HLD-agent-runtime-M1.md#21-m1-轻量运行模式)。
+- [Codex SDK Full Access 的原实施方案已停止](https://github.com/AgoraIO-Extensions/agent-infra/issues/4643#issuecomment-7300704620)。以下保留该设想的隔离条件。若要启用，工作区须归已核实身份的 Session 独占，并满足部署批准的出网策略。Paseo 持久控制状态、控制 socket 和平台、模型、Connection 原始凭据仅对对应控制进程可见。执行端失联时停止接收新的原生调用，已可能受理的操作沿原身份核实。启用前须沿产品 RuntimeHost 和实际 Session 验证原生 Shell、原线程恢复与隔离，设计背景见 [Runtime HLD §2.1](HLD-agent-runtime-M1.md#21-m1-轻量运行模式)。
 - 新建标准模板 Agent 的 Agent 级 Workload 在 `/workspace` 使用 `emptyDir`，不创建 `<agent>-data` PVC。Desired 与 Applied 以 `persistentVolume: null` 记录该形态。候选健康与 signed readiness 维持原契约。custom 单镜像、`self-managed` 与多服务形态继续沿用各自的持久卷。
 - 现存标准模板 Agent 保持已冻结的工作区形态。只有逐 Agent 正式 `restart_agent` 的管理 CAS 推进 lifecycle 修订时，才在原闭路、排空、Workload UID 及 fence 核对后采用 `emptyDir`。日常配置调谐、同一命令重试、漂移修复与历史恢复继续使用冻结形态。采用临时工作区只解除 Agent 级控制器对旧卷的挂载，不删除旧卷，也不重写已冻结的 Session Skill 来源。
 - Agent 卷回收仅由部署负责人通过[回收入口](AGENT-volume-reclamation-deployment.md)操作。先按显式 Agent ID 预演，依据平台停止或停用状态、已收敛的 lifecycle、已验证的标准模板 PVC 归属、保留名单和会话恢复引用列出候选。零副本的同归属 Agent 控制器声明可随该停止态保留，其他控制器声明、所有实际 Pod 引用及同命名空间 PVC 的克隆来源引用均阻断回收。可恢复的旧 Skill 代次、未收口的运行或结果不明的引用也阻断。执行逐项接受用户确认的 Agent ID 和 PVC UID/resourceVersion，锁定同一 Agent 的管理状态，重查资格后按两项 Kubernetes 前置条件删除；回执在 Platform DB 持久化，只有读回原对象和同名对象均不存在才记完成。删除结果不明时沿原身份查询，保留仍在场的对象；同名新 UID 绝不能按旧授权操作。
@@ -1009,7 +968,7 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
   策略影响。缓存准备不赋予产品 Worker 集群级权限，不改变会话、持久卷、凭据或 reserve 归属。
   发布计划及部署运维身份边界见[开发工作流 §10.1](SPEC-ai-native-development-workflow.md#101-ack-镜像缓存部署)。
 - 受保护渲染先为每个获准的标准模板 digest 生成候选缓存组（`imageCaches.groups`），与本次 Worker 镜像配对。
-  组数上限来自该环境 lane 的模板保留声明 `images.retainedTemplateReleases`：四个标准模板乘以当前发布与所列保留
+  原四模板目录的缓存组上限来自该环境 lane 的模板保留声明 `images.retainedTemplateReleases`：四个标准模板乘以当前发布与所列保留
   发布的个数之和。生产 lane 的保留声明含执行器在渲染前补齐的保留发布，见
   [开发工作流 §10.3](SPEC-ai-native-development-workflow.md#103-生产部署执行器)「部署输入」。
   保留发布每追加或移出一个，上限随之增减四组，chart schema 不为组数设常量。该上限本身不限制组数
@@ -1018,7 +977,7 @@ Web 与 `platform-api` 是位置无关的 Platform 服务；`platform-worker`、
   `imageCaches`。Worker 绑定须属于当前或保留发布，仍由部署前的标准模板 Registry 准入
   逐项核对（[§6.3.1](#631-私有标准模板镜像准入)）；`retainedGroups`、`extraImages` 的条目上限与运维预热每份计划
   48 组的对象预算各自独立，不受此上限影响。
-  支持缓存选择的 chart 在生产非严格部署中为当前四个模板主动预热本次 Worker 配对。仍在候选绑定内的历史模板只保留
+  采用多模板目录的旧生产 chart 在非严格模式下为目录中四款模板预热本次 Worker 配对。这是缓存计算口径，不是 1.0 业务准入项。仍在候选绑定内的历史模板只保留
   经选定 Helm 基准 revision 和完整现场库存共同确认的旧配对，沿用精确不可变镜像、名称和规格。旧会话 Skill 初始化镜像
   仍按 §11.6 冻结。现场已确认缺失的历史自动组由旧模板按原规则冷拉，完整绑定与 Registry 准入继续按上述规则验证。
   显式单镜像与组按原声明渲染。生产执行器的取证与兼容规则见开发工作流 §10.3。
@@ -1231,8 +1190,8 @@ Pod 记为 absent，再在原 Sandbox 按所选存储形态替换准备。仍有
 
 - **超过 N 天。** 只转换已获准以检查点运行及恢复的 Harness。Worker 固定原 PVC 的 UID、
   resourceVersion、Session、Sandbox、代次与 fence，持久登记转换意图，再通过平台文件数据面保存
-  适用工作区、原生会话和执行侧记录的完整检查点。源卷以只读方式挂载，归档按 Runtime HLD 的数据范围
-  排除凭据。Worker 从 Kubernetes 回读转换 Pod UID 后，签发仅限该 UID、Session、代次、fence 和归档意图上传的
+  适用工作区、原生会话和执行侧记录的完整检查点。源卷以只读方式挂载，归档按[工作区检查点](#会话工作区检查点)的范围排除凭据。
+  Worker 从 Kubernetes 回读转换 Pod UID 后，签发仅限该 UID、Session、代次、fence 和归档意图上传的
   凭据，存入该 Pod 独占的不可变 Secret。转换容器开始运行后，Worker 重新核对受 PVC 保护的原卷并持久绑定该 UID。
   文件数据面以持久意图中的 UID 校验凭据，转换器得到授权前不读取挂载。固定对象版本的确认只生成候选。
   Worker 回读同一转换 Pod 已成功退出且原 PVC 身份相符后，停止转换读取者并按原 PVC 身份条件删除。
@@ -1419,6 +1378,8 @@ PostgreSQL。应覆盖有权写入和可证空存量、同名异库、分立 Sec
 
 ##### 会话工作区检查点
 
+以下为 Pi 检查点试验及存储兼容规则。1.0 的 Codex 恢复按原会话实际存储形态验收，不以 Pi 试验或推广为前提。
+
 取舍见 [ADR-0060](../adr/0060-checkpoint-session-workspaces.md)。Pi 试点使用每 Pod 独占的 ECI
 磁盘型 `emptyDir`，随 Pod 消失。可信部署的存储 profile 必须显式设置该卷的 `sizeLimit`，
 并同时为本地卷、缓存和归档/恢复临时用量预留足够的 Pod 临时存储。该容量要能容纳
@@ -1468,16 +1429,16 @@ PostgreSQL。应覆盖有权写入和可证空存量、同名异库、分立 Sec
   readiness。跨会话、跨主体、
   旧代次、旧 fence 或用途不符时拒绝，响应与对象不存在不可区分。S3 地址、存储凭据、授权令牌
   和归档内容不得进入回复、日志、审计或普通事件。Connection 继续按
-  [Connection PRD §6](../prd/PRD-connection-M1.md#6-principalconsumer-与授权) 和
-  [Connection HLD §6](HLD-connection-M1.md#6-catalog-与授权) 判断当前授权。
+  [Connection PRD §6](../prd/PRD-connection-M1.md#6-principalconsumer-与授权)独立判断当前授权，
+  设计背景见 [Connection HLD §6](HLD-connection-M1.md#6-catalog-与授权)。
 - **初始化恢复。** 冷续接时由 Worker 管理的 init 按原分配读取最新已确认版本，验证
   固定对象版本、摘要、序号、完整增量链及文件路径后恢复到 Pod 本地卷，再启动 Host。恢复目标
   限于本会话数据目录，拒绝路径穿越、链接越界和受保护目录覆盖。首次分配从空工作区开始。
-  若原会话从未确认过检查点，序号 0 表示空基线；原执行若曾投递，仍按 Runtime HLD 的证据
-  缺失规则核实。DB 已有确认引用但对象缺失、不匹配或无法恢复时保持未就绪、报告脱敏原因，
+  若原会话从未确认过检查点，序号 0 表示空基线。已投递的执行仍核原操作，缺证不重放。
+  DB 已有确认引用但对象缺失、不匹配或无法恢复时保持未就绪、报告脱敏原因，
   不启动 Host，不回落到更早版本、PVC 或新会话。就绪回执绑定当前 Pod UID、初始化恢复的
-  序号/摘要（空基线单独记录）及 Host 报告的同一序号。原执行的证据和副作用确认仍按
-  [Runtime HLD §7.3](HLD-agent-runtime-M1.md#73-重启恢复) 收敛。
+  序号/摘要（空基线单独记录）及 Host 报告的同一序号。原执行的证据和副作用须另行核实，
+  设计背景见 [Runtime HLD §7.3](HLD-agent-runtime-M1.md#73-重启恢复)。
 - **恢复和保存的 Host 接口。** Worker 以当前非业务操作租约向准备中的 Pod 或待保存的原 Pod 发出请求，专用
   `POST /internal/runtime/v1/workspace-checkpoints/control` 承载恢复证据读取和生命周期控制。
   该接口使用 Sandbox 服务认证和独立用途的签名授权，绑定实际路由与 Pod UID、Session、Sandbox、
@@ -1538,8 +1499,7 @@ Agent 级授权、幂等、锁顺序、resourceFence、执行容量或预留池�
 决策取舍和实施验收见 [ADR-0036](../adr/0036-bounded-session-sandbox-reserves.md)。
 
 **预留身份与授权。** 服务端为每个预留事实生成最终 `sessionId`、`sandboxId`，
-从首次创建 Pod 起使用该组 ID；领取不改名、不改标签中的身份，也不重新生成 Codex 的
-`agentId:sessionId` 容器边界 attestation，或其他模板的同形 Session scope attestation（§13.5.4）。预留 Session ID 尚不是 Conversation，不能出现在
+从首次创建 Pod 起使用该组 ID。领取不改名、不改标签中的身份，也不重新生成[原通道的会话证明](#1354-runtime-driver-直接消费标准-mcp)。预留 Session ID 尚不是 Conversation，不能出现在
 用户历史、业务路由或授权查询结果中。预留表不伪造主体、渠道或 `system` Conversation，
 不向当前要求真实 Conversation 外键的 `session_sandbox_allocations` 填入占位行。
 领取前的调谐使用独立预留输入，不能以伪造的 `SessionSandboxBindingV1` 通过旧路径校验。
@@ -1548,7 +1508,8 @@ Agent 级授权、幂等、锁顺序、resourceFence、执行容量或预留池�
 不能跨 Agent 共用。匹配依据包括 Runtime/Workload 修订、管理 fence、镜像 Digest、资源与存储
 规格、env 摘要、模型投影、只读 Skill generation、Connection Consumer 配置、网络策略及
 Runtime 签名/传输配置版本；匹配还须核对本次分配的存储形态，检查点形态不得领取 PVC 预留。任一影响实际 Pod 输入或授权的修订改变，未领取项立即失去领取资格。
-独立 executor 模式按可信模板投影判定。Codex profile 须另外固定双容器布局、镜像、工作区挂载、
+本节关于[独立 executor](#1121-codex-session-独立-executor提案)的段落保留原方案，
+[生产准入](../../packages/platform-core/src/session-sandbox-reserves.ts)拒绝该组合。原方案另为 Codex profile 固定双容器布局、镜像、工作区挂载、
 身份交付配置及合计资源摘要。这些事实沿用部署配置 profile 的现有字段，不新增 executor
 配置版本：是否装配 executor 及其资源、临时卷和放置归 `resourceConfigurationHash`，
 executor 镜像随模板镜像 Digest 固定，工作区挂载由 §11.2.1 的固定绑定从最终 ID 派生；
@@ -1669,7 +1630,7 @@ CPU、内存、PVC 存储和会话数量对已领取与续接资源只做整体�
 缩容只淘汰未领取实例，使用冷却窗口防止反复创建/删除；一次停用以总目标 0 排空，已领取会话不受影响。
 
 业务就绪、首次实际投递、模型首字分别测量。预热命中须实际使用同一预留 Pod UID，并在 PVC 形态核对原 PVC UID，
-不能用提前返回 202、镜像缓存命中或领取后重建 Pod 代替。按四模板、空池、突发耗尽和旧会话
+不能用提前返回 202、镜像缓存命中或领取后重建 Pod 代替。按所测模板、空池、突发耗尽和旧会话
 恢复分别报告命中率、阶段耗时、成功率及资源占用；池补满期间仍可能冷启动。
 
 #### 10.1.2 Agent 维护终端与持久目录
@@ -1873,6 +1834,8 @@ Registry 准入，并通过既有发布服务身份签署本次就绪回执。AP
 
 #### 具名 Claude Paseo 浏览器隔离候选
 
+本节仅记录原 Claude 预览的独立能力与共用的候选保护机制。1.0 不启用或验证 Claude，Codex 的范围见[下节](#codex-的-paseo-发布与预览)。
+
 获准的隔离预览槽位可为一个具名标准 Claude Agent 装配 `paseo-sdk-pod`，用于浏览器首次验收或复验。
 [四模板 stdio 预览](#四模板-paseo-stdio-预览绑定) 只可在同一获准具名范围内显式选择该 Claude 绑定，
 仍执行本节的选择与撤销规则，不扩展浏览器授权用途。
@@ -1975,8 +1938,8 @@ API 通过现有安装内鉴权的 Worker 内部监听器，以专用操作按�
    占用不按时间自动清除，新的进程不接管原占用。未确认是否取得占用或完成关闭 CAS 时，
    回读同一对象、回执及决定身份。不能核实排空时保持原部署围栏，不能撤下、回滚或补签。
 
-正式目录对同一模板和镜像仍只提供一个绑定。四模板默认发布继续采用 Claude Native，保留
-四模板验证对 Claude Paseo 的拒绝。候选仅在上述全部事实精确匹配且仍有效时，为具名
+正式目录对同一模板和镜像仍只提供一个绑定。原四模板目录采用 Claude Native，保留
+该目录对 Claude Paseo 的拒绝。候选仅在上述全部事实精确匹配且仍有效时，为具名
 Agent 选用该镜像的 Paseo 绑定。其余 Agent 依据正式目录解析。配置声明了候选却缺少授权或
 正式采用、声明重复或歧义、跨槽或跨主体、配置修订变化、来源或证据不符时，拒绝新候选准入。
 具名目标的候选核验失败不能触发 Native 降级。
@@ -2048,17 +2011,28 @@ Session generation 与 resource fence。
 
 #### 四模板 Paseo stdio 预览绑定
 
+原方案按 Codex、Claude Code、Pi、OpenCode 逐款采用和撤下，保留[旧矩阵](HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)
+和已有证据。1.0 不再执行多款顺序，既有签件和额度不能改作单款许可。
+
+#### Codex 的 Paseo 发布与预览
+
+[1.0 正式采用](https://github.com/AgoraIO-Extensions/agent-infra/issues/5978)的目标是让新建的 Codex 会话经
+[RuntimeHost](../../apps/agent-runtime-host/src/index.ts) 的 [`openPaseoRuntime`](../../packages/agent-runtime/src/paseo-runtime.ts)
+进入会话专用 daemon 和内置 `codex` Provider。核对实际部署选择的 `transport`、Provider、镜像与会话绑定，
+不能只看 `driver=codex`。实装、真实模型、原生命令与带参 Skill 分别按[模板验收](../prd/PRD-agent-platform-M1.md#10-模板验收)取证。
+正式切换后，新会话只走内置 `codex`。存量会话按原绑定恢复，错配或结果未知不跨路径重试。
+[单账号试点](https://github.com/AgoraIO-Extensions/agent-infra/issues/6001)不从预览复制专用配置、Skill 包或授权。
+
 [Runtime HLD §3.1.1](HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选) 的候选只用于受控预览的新会话。
-生产默认、正式目录的唯一绑定和已有会话保持原样。部署方沿同槽预览发布和标准模板验证流程，
+仅启用预览时，生产默认、正式目录和已有会话保持原样。部署方沿同槽预览发布和标准模板验证流程，
 在原绑定中明确选择候选，固定预览安装与 namespace UID、测试主体、Agent 与配置修订、期限、
 模板、应用提交、镜像摘要、传输、Provider 及 Session 布局。核对正式镜像来源、实际模型、
 容量、网络与隔离，沿原部署回执回读 Helm 修订、API 与 Worker 的有效装配。
 候选须有独立可辨的绑定，不能凭同一 `paseo-sdk-pod` 字样、镜像中存在程序或历史回执启用。
 
-[#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 本次实调仅限 p3 上获准的专用测试员工、
-具名 Codex、Claude Code、Pi 和 OpenCode Agent 及其新候选绑定。逐款使用同一固定 SDK 会话的原生 Harness。
-该绑定适用 [§13.5.4 的 p3 通道核验](#p3-四款候选的通道核验)，其余 Paseo stdio 接入仍须按原强证明路径准入。
-不得把本次选择用于其他预览、正式目录、生产或普通会话，也不得改变已有绑定。
+[#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 只对 p3 获准的测试员工、具名 Codex Agent 和新候选会话
+使用[限定通道核验](#p3-codex-候选的通道核验)。正式采用不得沿用 p3 例外，其他 Paseo stdio 接入仍须满足原强证明条件。
+不得用预览改变正式目录或已有会话的绑定。
 
 API 在受理时核实范围，Worker 在分配、投递和业务授权时核实同一当前部署与原绑定，
 Host 按受信作用域、generation、fence 与原执行授权复核实际装配。仅在首次绑定时选择路径。
@@ -2066,22 +2040,18 @@ Host 按受信作用域、generation、fence 与原执行授权复核实际装�
 拒绝该候选的新业务，不能改走原 Driver 或另一个 Provider。单项能力缺失按 §11.4、§13.5.4
 拒绝该操作并显示原因。请求、Owner 配置、工作区与模型无权选择或改变路径。
 
-同一槽位先按正式四模板规则验证目录，保留 Claude Native 默认和拒绝 Claude Paseo 的检查。
-仅在该目录之外为[获准的具名 Claude Agent](#具名-claude-paseo-浏览器隔离候选)沿原单 Agent
-测量和采用路径核对同一候选，保留当前完成回执、在途决定登记、停签与原 Host 失效核实。
-只有浏览器候选而没有 stdio 选择时维持原行为，缺具名准入时拒绝 Claude stdio。
-浏览器授权不能授权 Connection，后者仍按 §13.5 独立校验。
+先核对本次 Codex 正式目录与普通安装，再核对具名候选及其独立回执。
+保留共用的完成回执、在途决定登记、停签与原 Host 失效核实。
+不要求 Claude 先启用浏览器候选。浏览器授权不能授权 Connection，后者仍按 §13.5 独立校验。
 
 撤下沿原发布流程关闭候选新准入、停止签发和续签，核实在途决定收口及原授权失效。
 只有回读已恢复的正式装配后，新会话才按原规则选择。候选历史、原卷和在途操作沿冻结绑定
 读取、停止或核实，原绑定不可用时保留事实、占用及 `unknown`，不得换绑或重放。
 撤下候选不撤销外部效果，也不等于已撤销 Connection 授权。
 
-四个标准模板的新增能力统一通过 RuntimeHost 的 Paseo SDK 会话交付。自研 Driver 逐模板退役。
-过渡期内，已准入的原路径只维护现有能力、必要修复、旧会话恢复和回退。
-各模板完成正式切换，验证替代能力和回退，确认已无调用方及存量会话依赖、在途操作已收口后，
-再移除该模板的重复实现。预览验收不改变生产默认，也不授权删除旧路径。
-逐模板依赖和退役工单见 [Runtime HLD §3.1](HLD-agent-runtime-M1.md#31-标准-runtime)。
+原 Codex Driver 保留给已有绑定、故障修复、恢复和回退。正式替代、恢复和回退验证完成后，
+还须确认没有其他调用方、存量会话依赖或未决操作，才可单独处理退役。保留共用组件和兼容读取。
+旧实现未删除不阻塞发布。其他模板不随此切换。
 
 #### 10.4.1 标准模板验证生命周期
 
@@ -2110,7 +2080,7 @@ producer 与 consumer 对共享 strict Schema 的已知字段、固定顺序和�
 普通调用者不能通过请求字段提交采用声明、改变目标或绕过验证。
 
 具名候选所用的已采用模板验证结论同时受本节约束。具名业务还须通过
-[具名候选采用完成回执](#具名-claude-paseo-浏览器隔离候选) 的当前核验，并遵循原 Scope
+[共用的采用完成回执](#具名-claude-paseo-浏览器隔离候选)核验，只核当前获准的候选，并遵循原 Scope
 期限和撤销规则。模板验证结论的就绪状态不能开启候选业务。
 
 幂等重入只复用整组已正式采用、且当前目标、配置和摘要完全相同的原记录与时间；
@@ -2122,6 +2092,12 @@ ModelCatalog 快照、凭据、运行授权及镜像缓存证明各自的期限�
 服务、后台执行身份或权限。平台团队仍通过原正式预检和配置发布路径维护验证结论。
 
 ##### p3 首装的普通预览模型预检
+
+当前只核 [Codex 普通预检](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070) 与
+[固定应用的模型访问](https://github.com/AgoraIO-Extensions/agent-infra/issues/6074)。
+原应用、已完成准备、唯一预留及防重、适用时限、四节点网络实证、两套 ECI 准入及共用制品来源不因模板收窄而改变。
+原四款授权和测试结果只用于查账。程序若仍要求整组签件、其他款测量或无法只为 Codex 收尾，
+在受影响的操作前停下，交原开发处理。不能重做已完成步骤、补造其他模板结果或绕开原保护。
 
 按 [#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 北京时间 2026-12-24 20:03 的决定，
 本次首装复用普通预览网络隔离、模型访问和验证。替换 [#6077](https://github.com/AgoraIO-Extensions/agent-infra/pull/6077)
@@ -2137,7 +2113,7 @@ ModelCatalog 快照、凭据、运行授权及镜像缓存证明各自的期限�
 
 **入口与原件。** 仅原发布组凭[唯一有效派单](../agents/development-harness.md#p3-单次发布的双侧核对)
 按[工作流 §10.5](SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)从受保护 `main`
-手动运行 `Deploy preview` 的 p3 原地 `deploy`，核当期许可、分支、CI、队列、环境、写锁和 `attempt=1`。
+经[专用发布程序](../../deploy/ack/p3-release.mjs)提交 `Deploy preview` 的 p3 原地 `deploy`，核当期许可、分支、CI、队列、环境、写锁和 `attempt=1`。
 各步只在当期依据齐备时继续。核回本步实际结果后才能作为下一步的依据，不能预填后续事实。
 保留[来源检查失败、唯一接续和空间准备](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-8052828481)
 三对原意图与运行回执，分别核原执行头及来源。`51381248649/1` 仅完成准备，沿用原安装、集群和实际 namespace UID。
@@ -2170,11 +2146,11 @@ ModelCatalog 快照、凭据、运行授权及镜像缓存证明各自的期限�
 起点取申请起点与实合较晚者。新动作须严格早于 F−B 和 min(A，同包更早上界)−B，各项独立期限与撤权仍取早。
 只有同次受评头、安装、原号和尝试能核实的已完分额才从 B 中扣一次。节点探针与穿插的两次切换按整组保留。
 Prepare 以原选取、已上传父件和子运行原件分段核，保留未完步骤、排队、候选和 Daily 等待。投递仍留足镜像确认和移交。
-四款顺序实测须在每个执行进程核同已确认的连续原件。材料复查随当前受核动作，整组采用后再核 final，均不延长 Apply 上界。
+Codex 实测须在每个执行进程核同已确认的连续原件。材料复查随当前受核动作，采用后再核 final，均不延长 Apply 上界。
 在配置源首笔条件写、材料源首笔条件写和独占预留中最早一步前，核来源与安装绑定、版本、当期权限、时限及收尾余量。
 更早的受保护读取、取件、认证、建项或逐项授读缺据，先停在对应操作前。投递、引导、Apply 和收尾各自复核，不继承上笔批准。
 
-业务撤权即停新投。本次普通首装的四款 Native 模型请求按下文的原签发、V4 和 Sub2API 分工核权。
+业务撤权即停新投。本次普通首装的 Codex 模型请求按下文的原签发、V4 和 Sub2API 分工核权。
 其他业务仍由原受理方逐笔核实当期用途、付费主体、原执行授权与绑定。对这些业务，
 末查后受理前撤权、同刻失效、先后不明、失联或缺证均在该笔前停，含认证头和正文，不交给无法阻止代发的缓冲层。
 远端运行已受理或事后取消均不能替代业务核准。已受理部分保留原号、实数与效果，未知不认零、不重投。
@@ -2196,7 +2172,7 @@ Prepare 以原选取、已上传父件和子运行原件分段核，保留未完
    `preview` 沿原引导、材料持久化和 Helm 路径，在 pending 与 final 各从实际挂载核回配置、镜像、准入、
    选择器、策略、有效出站和放置。节点项两次 GET 只核同一实物的归属、内容、UID 和资源版本，缺件不补建。
    两次核收均不能代替首次建项、原创建回执或独立交接核回。
-3. pending 通过才按本次绑定预检，四款真实测量、容量与采用校验均通过才作 final 复核。逐款按下文
+3. pending 通过才按本次绑定预检，Codex 真实测量、容量与采用校验均通过才作 final 复核。按下文
    [预检 Pod 布局回读](#预检-pod-布局回读)在就绪后发送前、终态后核实际 Pod、镜像、节点、ServiceAccount 与 NetworkPolicy。
    DNS 仅至 `dnsEgress` 的原目标（UDP/TCP 53），模型仅至 `modelEgress` 的指定 IP 与获准 Relay 的 TCP 端口。
    隔离须对实际访问生效，按批准的 HTTPS 域名、路径和协议访问，校验证书，禁止重定向、换用上游或绕过策略。
@@ -2205,45 +2181,40 @@ Prepare 以原选取、已上传父件和子运行原件分段核，保留未完
 **执行器与应用。** [派发提交的执行器](../../deploy/ack/app-executor.ts)负责命令、编排、门禁、runner 和回执。
 固定应用 `510c6e9f731700ef4689ea7ead376f42ce6974b6` 提供 Chart、作业校验与准备、Pod 渲染、
 模板及容量回执校验。两端分别核实际来源和兼容性，不能互换。由 API 声明、Worker 绑定、镜像仓库与 Digest、
-配置修订、模板设置及容量逐款确定原装配，缺失、歧义或不一致即拒绝。未声明 `transport` 为 Native，
-SDK 只取已声明且获准的 `paseo-sdk-pod`。下表是普通四款预检的条件，不从实验装配推定实包选择。
-
-| 模板与 Driver | 可用装配及模型通道 | 拒绝情形 |
-| --- | --- | --- |
-| Codex `codex` | Native 或 SDK，按原 Conversation 和 Turn 走 [Responses](#108-codex-原生模型传输边界) | Native 缺 Linux 安装条件或容量 profile，Turn 错绑，或命中下述来源冲突 |
-| Claude Code `claude` | Native，按原 Query 走 [Messages](#1010-claude-原生模型传输边界) | 普通四款拒绝 Claude SDK，未持久接受或已退役的 Query 不发 |
-| OpenCode `acp` | Native 或 SDK，原 ACP 会话走 Messages | 发行文件、会话或执行绑定不符，复用旧 Key 的 handle |
-| Pi `pi` | Native 或 SDK，原 Session 走 Messages | 安装或隔离未核实，换 Key 时不能确认旧 handle 退役和会话连续 |
+配置修订、模板设置及容量确定 Codex 实际装配，缺失、歧义或不一致即拒绝。
+Codex 通过 [Responses](#108-codex-原生模型传输边界) 访问模型。未声明 `transport` 的原绑定为 Native，
+SDK 路径只取已声明且获准的 `paseo-sdk-pod`。核清原会话、Turn 与实际传输。
+普通预检通过不能证明新会话已走 Paseo，原 Native 回执不能代签 SDK。
 
 若 Codex 无 `transport` 且容量含 `codexSessionExecutor`，[执行器](../../deploy/ack/preview-template-preflight.ts)
 选用 GHCR 且不带槽位拉取项，固定应用也限定该来源。该选择与内网限定冲突，首装在测量前拒绝。原组须在取件前核清实际选择与渲染。
 配置未知不能认定命中或放行，不改用 SDK、不换镜像或拉取项，不凭相同摘要替代。
 
-**本槽隔离试跑。** 四款只走[普通 V4](../../deploy/ack/template-model-preflight-runner.mts)。
+**本槽隔离试跑。** Codex 沿用[普通 V4](../../deploy/ack/template-model-preflight-runner.mts)。
 `executionSource=eval`、`channelId=isolated-template-validation`，临时应用主体绑定本款临时 Agent 的
 `agent-default` 用途，`platformBusinessAuthorizationVerified=false`。不套用
 [`channelId=eval` 的业务实验](../../packages/platform-store/src/evaluation-task-authority.ts)
 或[固定 Host](https://github.com/AgoraIO-Extensions/agent-infra/blob/510c6e9f731700ef4689ea7ead376f42ce6974b6/apps/agent-runtime-host/src/index.ts#L634-L662)
 仅供另一空间特定 Codex SDK 使用的 `templateValidation` 分支。
-实登后再核员工本人及 Web 个人用途，按四份实际申请分别核各 Agent 的默认用途。
+员工实登后再核本人 Web 个人用途和 Codex 原申请对应 Agent 的默认用途，两者都不作为首装试跑前置。
 
 按[平台 PRD §8](../prd/PRD-agent-platform-M1.md#8-标准模板的模型配置)和 [§10.7](#107-标准模板模型配置)核权。
 [本槽额度](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-7880854203)和
-[隔离试跑引用](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8003526582)已准，逐款按以下分工核实。
+[隔离试跑引用](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8003526582)记录原批准背景，按以下分工核实当期 Codex 权限。
 
-1. 原发布组核本次 p3 派单、安装、版本包和四款作业的用途与获准范围一致。时间戳生成的 `operatorApprovalRef` 不能证明用权。
+1. 原发布组核本次 p3 派单、安装、版本包和 Codex 作业的用途与获准范围一致。时间戳生成的 `operatorApprovalRef` 不能证明用权。
 2. [原签发及材料方](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-7943158871)沿
    [原试跑引用](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8003467081)，
    从[本槽独立材料源](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md#受保护配置引用)的 `material/relay-key` 回到原受保护签发和授权记录。
-   核同一安装、实际 UID、配置与材料版本，逐款对照获准模型和版本、用途与主体、实际 Key 版本、原付款归属、当期用权、有效期和撤权状态。
+   核同一安装、实际 UID、配置与材料版本，对照 Codex 获准模型和版本、用途与主体、实际 Key 版本、原付款归属、当期用权、有效期和撤权状态。
    [21/21 回读](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-7943382500)只证当时供应和绑定。
    作业中的临时引用和版本 1、模型可见或可调用都不能代证。
 3. [本次决定](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070)仅限 p3 普通首装、同一安装、实际 UID 和本次配置与材料两版。
    使用指定 Key 的原账号和原额度，费用归该账号。
-   原签发方的静态原件随受审包固定摘要，Codex、Claude Code、OpenCode、Pi 四款 Native 各限一轮。
-   写方核整组和逐款绑定，runner 按同包摘要复核本款原件、实际意图、当期许可和期限。材料投影、余额或 V4 Grant 单独均不能代证。
+   原签发方的静态原件随受审包固定摘要。仅限 Codex 原有额度，至多一轮。
+   写方核安装和模板绑定，runner 按同包摘要复核原件、实际意图、当期许可和期限。材料投影、余额或 V4 Grant 单独均不能代证。
    缺证、错版、过期或撤回即停新投。此范围不另要求按意图独立受理的接口、该 Key 的用途独占或撤权在缓存中即时传播的证明。
-   同一 Key 可能无法只撤回本次用途，网关缓存生效可能延迟，已受理请求仍可能计费。此决定不扩至 SDK、具名操作、其他安装或版本。
+   同一 Key 可能无法只撤回本次用途，网关缓存生效可能延迟，已受理请求仍可能计费。原 Native 授权不扩至 SDK、具名操作、其他安装或版本。实际采用 Paseo 必须核对对应授权。
    任一绑定、用权、付款归属、隔离或凭据保护无法核实，均在交付 Key 和发送 Turn 前停。
    向原组指出缺失的事实与原核对位置，不要求用户另找承办方、提交员工或实验工单。
 
@@ -2257,8 +2228,8 @@ Host 在外部操作前再核当前授权与原 Key。一次 Turn 内的每次�
 Messages 的 `sent` 和 Responses 的 `started` 均早于最终复核与 `fetch`，
 本地复核不能确定模型受理与业务撤权先后。Host 接收、操作准备、Driver 调用、回环访问、HTTP 成功均不能代证模型实际受理。
 
-**一次提交与恢复。** 核同一批次、安装和版本包下的四份原始作业，按 Codex、Claude Code、OpenCode、Pi 顺序逐款核实际 Pod。
-[每款预检至多提交一次](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8032383463)，按原 run/attempt、Execution 和操作号
+**一次提交与恢复。** 核同一批次、安装和版本包下的 Codex 原始作业与实际 Pod。
+[本次预检至多提交一次](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8032383463)，按原 run/attempt、Execution 和操作号
 分列外层启动、内层启动、发送前持久化的提交意图、Runtime 与模型实际受理、终态和清理。意图不能证明受理。
 沿用原成功、终态读取和清理时限，不复用历史归档。新写截止不免除对已受理操作的原定收尾。
 失败、未决、结果未知或意图不可读，外层不得换空目录另起。转发中断即使未见意图，内层也不得重启。
@@ -2272,9 +2243,9 @@ Messages 的 `sent` 和 Responses 的 `started` 均早于最终复核与 `fetch`
    渠道标志、游标连续、单笔完成或配置型号不能证明全部操作完成或供应方实际返回的版本。
 2. 按[模型操作事实](../../packages/contracts/src/runtime/events-v2.ts)逐次保留 `usage` 缺报、空对象和部分上报的差别。
    输入、输出和缓存输入各记实报值，区分明确零与非零，不给缺项补零。用量不证明费用，费用未知记待核，不推定为零或已结。
-3. 仅当原付款归属已核、本款实际受理、全部模型操作与尝试的原结果、预期回复、成功终态、回执及清理均核实，
-   才能按下一款自己的当期权限继续。已知结果与用量、费用分列。用量缺报、为空或仅部分上报，以及费用待核，本身不阻断下一款。
-   不额外要求独立外部账本、供应方逐笔结清或新的承办入口。受理或结果未明、原件冲突或清理未核清，停在本款，不归档、不进 final。
+3. 仅当原付款归属已核、Codex 实际受理、全部模型操作与尝试的原结果、预期回复、成功终态、回执及清理均核实，
+   才能继续确认此次测量。已知结果与用量、费用分列。用量缺报、为空或仅部分上报，以及费用待核，本身不否定已核实的结果。
+   不额外要求独立外部账本、供应方逐笔结清或新的承办入口。受理或结果未明、原件冲突或清理未核清，保留原号，不归档、不进 final。
 
 [失答后只读核回](https://github.com/AgoraIO-Extensions/agent-infra/issues/6074#issuecomment-8052614222)须有原绑定和相应读权。
 同号重交 V4 仍可能重装 Key，先续执行授权再读也有写入，两者均不得用来查结果。
@@ -2282,19 +2253,23 @@ Messages 的 `sent` 和 Responses 的 `started` 均早于最终复核与 `fetch`
 有原引用仍须有效事件授权，读取 Pod 内原记录还须原权限和存续的 Pod。缺读权或清理后无独立原件时，
 按[平台 PRD §13.3](../prd/PRD-agent-platform-M1.md#133-真实结果与可靠性)保留未知，不用执行记录代签模型受理与账单。
 
-**实现边界（`19779f8a`）。** `64d2e246` 的[四次模拟取消被拒](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8052706728)
+**历史实现（`19779f8a`）。** `64d2e246` 的[四次模拟取消被拒](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8052706728)
 及 pending 前固定拒绝仅作历史诊断。[原发布守卫](../../deploy/ack/p3-release.mjs)已有按原号取消和对账入口，
 [首装窗口](../../deploy/ack/preview-initial-evidence.ts)支持另审剩余动作。[写入器](../../deploy/ack/preview-helm-write.ts)
 在同一 Apply 窗口核 pending、测量和 final，逐步核剩余时间和[同作业读取预算](../../deploy/ack/preview-p3-scope.ts)。
 这些能力不恢复旧许可，也不证明可在现场取消或首装已经通过。原组未核实权限及收尾能力前不提交。
 
-[首装 runner](../../deploy/ack/template-model-preflight-runner.mts)不接收试跑 Key，意图落盘、实例与策略复核后，
-[`submitInitialTurn`](../../deploy/ack/preview-initial-measurement.ts) 在 V4 POST 前固定抛错。
-即使隔离替身交回两层结果，[外层](../../deploy/ack/preview-template-preflight.ts)调用的 `readInitialAccount` 也固定抛错，
-并另设非空用量和每笔已结的检查。两处占位和额外检查都是实现限制，不作为首装或下一款的前提。
-[#6070](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070) 须沿原入口接通核权、普通 V4 提交和原结果核收，
-保留两层返回、逐件清理与防重发。[#6074](https://github.com/AgoraIO-Extensions/agent-infra/issues/6074) 只核固定应用四款的实际装配、
-绑定、隔离、发送与拒绝。删除拒绝、合成受理或模拟结算均不能代替授权。
+该版[首装 runner](https://github.com/AgoraIO-Extensions/agent-infra/blob/19779f8adfbe8e6ca21ff06f8962bfd76302c016/deploy/ack/template-model-preflight-runner.mts#L445)
+调用的[提交和结果读取](https://github.com/AgoraIO-Extensions/agent-infra/blob/19779f8adfbe8e6ca21ff06f8962bfd76302c016/deploy/ack/preview-initial-measurement.ts#L56-L81)固定拒绝。
+[旧外层](https://github.com/AgoraIO-Extensions/agent-infra/blob/19779f8adfbe8e6ca21ff06f8962bfd76302c016/deploy/ack/preview-template-preflight.ts#L246)的用量和结算检查仅作历史对照。
+
+**实现差距。** [当前提交和回读](../../deploy/ack/preview-initial-measurement.ts)已有 V4 发送与原操作结果核对，
+完成记录中的 `fee: "pending"` 不表示已结算。绑定原首装试跑材料时，
+[试跑解析](../../deploy/ack/preview-initial-trial.ts)仍要求四款，[传输核对](../../deploy/ack/preview-initial-evidence.ts)要求四项旧 Native 绑定，
+[预检编排](../../deploy/ack/preview-template-preflight.ts)也按整组准备和测量。不得删项改签或启动其余三款来通过检查。
+[#6070](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070)核实 Codex 单款普通预检、两层结果、逐件清理与防重，
+[#6074](https://github.com/AgoraIO-Extensions/agent-infra/issues/6074)核对固定应用的真实绑定、隔离、发送与拒绝。
+原 Native 结果不能验收 Paseo，合成测试不能代替真实授权与调用。
 
 用旧执行器 `1d7d97f5` 的普通请求做[固定应用合成对照](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8032509501)时，
 七种装配各一次止于操作准备，早于 Driver 查询与调用。
@@ -2302,16 +2277,16 @@ Messages 的 `sent` 和 Responses 的 `started` 均早于最终复核与 `fetch`
 
 **首装之后。** 按 `status` 和历史核同槽 `deployed`、实际 Apply、前一成功 `sourceRun` 及首次 attempt、分支、源码、配置版本和 Helm revision。
 不能用 `verificationRun` 替代，缺失、漂移或未知不能当作空槽重来。普通安装不启用候选业务。
-以下判据不前置到首装。实登后必要的[普通差异](../../deploy/ack/PREVIEW-ORDINARY-DIFF.md)只复用原四件，不重测。
+以下判据不前置到首装。实登后必要的[普通差异](../../deploy/ack/PREVIEW-ORDINARY-DIFF.md)只复用已核实的 Codex 原件和必要的共有证据，不重测。
 按[上一成功修订](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070#issuecomment-8052845904)逐件核同组普通 V2 登记、
 原采用时间、候选与预检原件、安装和目标、源码、镜像、Driver、能力配置、容量及用途与付费授权。
-pending 渲染暂缺普通四件和容量档，不改写在用登记。在 final、交 Helm 前和写后逐项比对普通部分的原字节，
+pending 渲染暂缺普通验证记录和容量档，不改写在用登记。在 final、交 Helm 前和写后逐项比对普通部分的原字节，
 独立核回 API 和 Worker 各自实际副本。
-换款、归档总摘要或目录就绪均不能证明沿用或新采用。现有普通差异的写前检查未覆盖具名分支和全部在用副本。
+归档总摘要或目录就绪均不能证明沿用或新采用。现有普通差异的写前检查未覆盖具名分支和全部在用副本。
 
 同一正式登记完整不变且授权有效才原样沿用。登记或影响能力的配置变化须重新验证并正式采用。
-缺证、撤权、错绑或部分写入未明即停。普通四件新采用时，每份从各自 `validatedAt` 起有效一小时，余量须严格大于五分钟。
-`64d2e246` 在普通差异和下一款采用前仍核[这项余量](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8052546423)，
+缺证、撤权、错绑或部分写入未明即停。普通验证记录新采用时，从原 `validatedAt` 起有效一小时，余量须严格大于五分钟。
+`64d2e246` 在普通差异和候选采用前仍核[这项余量](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8052546423)，
 最早一份满 55 分钟即停，不改时间、不补测。越过该线不使未变的正式登记自动失效。
 具名范围、测量、用量和配套撤下分别核准。撤下独立核原绑定和归档，不套用采用余量，也不能反用撤下条件放行采用。
 
@@ -2320,15 +2295,13 @@ pending 渲染暂缺普通四件和容量档，不改写在用登记。在 final
 撤下候选不能代替收回普通差异或末次另版撤去临时管理员。新旧会话实际权限、部署副本和材料权限分别核回。
 实际收回与独立核回入口仍不完整，先停在该差异的来源或材料条件写、授读和预留中最早一步前。
 
-按[四模板预览绑定](#四模板-paseo-stdio-预览绑定)依次为 Codex、Claude Code、Pi、OpenCode 单独采用并撤下。
-每款来源更新前须能按真实选择器命中同一 Prepare 和 Mirror，核准成对版本及可执行的限时恢复，当前仍停在采用来源写入前。
-采用前不得留有候选，采用后核 `recorded` 和期限，撤下核原候选 `expired`，完成后核无候选。
-业务失败仍须依授权撤下。停止新增和签发，撤下终验不早于候选到期与原操作对账完成的较晚者，收尾须早于各自截止。
-独立核回原授权失效和正式装配恢复后才进下一款，只有新会话回退，原会话、数据和操作保留，不换绑、不重放。
-[#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 仍须逐款现场核 AC-2 的实际部署和镜像、员工 Web 同一 Execution 经 API、Worker、Host、
-Paseo SDK/私有 daemon、原生 Harness 到真实模型与刷新后的事件，AC-3 的目录发现、原生命令效果、带新参数的 Skill 加载
-与最小只读 Connection 的原调用、结果和去重，AC-4 的不重投恢复、未授权或撤销后拒绝和新会话回退。
-加载或效果未核实须单列，不能以预检代签。
+按[Codex 预览绑定](#codex-的-paseo-发布与预览)核实同一 Prepare、Mirror 及成对的采用和撤下依据。
+采用前须可按时恢复。采用后核 `recorded` 和期限，撤下核 `expired` 及最终无候选。
+业务失败仍须按授权撤下。停止新增和签发，撤下终验不早于候选到期与原操作对账完成的较晚者，
+收尾须早于各自截止。独立核回原授权失效与新会话回退，直接收尾并核销临时权限，不再进入其他模板。
+原会话、数据与操作保留，不换绑、不重放。现场按 [#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810)
+核真实 Web、原线程 `/compact`、带参 Skill、授权内的最小只读调用、撤权与恢复。
+不得用预检代签[正式效果](../prd/PRD-agent-platform-M1.md#10-模板验收)。
 
 ##### 受保护生产预检的测量提交与恢复
 
@@ -2560,7 +2533,7 @@ accept 样本、官方镜像 repository 的控制器计数或 Helm 成功不能�
 
 #### 10.4.4 旧生产 Apply 的效果与终态
 
-仅 [工作流 Spec §10.2](SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归) 指定的 #5758 窗口使用本节。
+本节仅用于 [#5758 固定历史](PRODUCTION-BASELINE-CONFIRMATION-5758.md#固定历史)的旧生产窗口。[旧链暂停](SPEC-ai-native-development-workflow.md#部署目标与授权)期间不据此恢复。
 由成功 Apply 的原生作业及受保护原件、ACK 集群审计与当前 Kubernetes 权威读回，核验原安装和 r176 Helm 存储对象的身份与
 连续性。安装替换、对象删除或重建、历史裁剪、恢复、审计覆盖或原作业归属不明时停止。保留历史原件及无法补齐的快照和效果。
 
@@ -2587,9 +2560,9 @@ accept 样本、官方镜像 repository 的控制器计数或 Helm 成功不能�
 
 ### 10.5 自定义 Agent Runtime Manifest
 
-Manifest 字段、交互模式、Runtime 探测顺序和 capability 派生规则只在 [Agent Runtime M1 HLD](HLD-agent-runtime-M1.md#4-runtime-manifest) 中维护。
+Manifest 字段见[版本化 Schema](../../packages/contracts/src/workload/runtime-manifest.ts)，交互入口见[平台 PRD §5.3](../prd/PRD-agent-platform-M1.md#53-交互入口)。原探测顺序和能力映射见 [Runtime HLD §4](HLD-agent-runtime-M1.md#4-runtime-manifest)。
 
-审批通过后，只有 ImageRegistryAdapter 准入与 Manifest 预检通过才启动 Workload。自有入口与 §10.1.1 的独立验证 Workload 沿既有规则，由 `platform-worker` 创建 StatefulSet、Service、部署访问路由、NetworkPolicy、Kubernetes 配置、Secret 和新 PVC，验证健康检查，再请求 HLD 定义的 Runtime 探测；自有入口的访问路由只有在健康检查和所需核心探测通过后才接收用户流量，独立验证 Workload 不加入业务路由。任一步失败时产品状态为“创建失败”，并返回脱敏且可修复的原因。
+审批通过后，只有 ImageRegistryAdapter 准入与 Manifest 预检通过才启动 Workload。自有入口与 §10.1.1 的独立验证 Workload 沿既有规则，由 `platform-worker` 创建 StatefulSet、Service、部署访问路由、NetworkPolicy、Kubernetes 配置、Secret 和新 PVC，验证健康检查，再按所选绑定执行 Runtime 探测；自有入口的访问路由只有在健康检查和所需核心探测通过后才接收用户流量，独立验证 Workload 不加入业务路由。任一步失败时产品状态为“创建失败”，并返回脱敏且可修复的原因。
 
 业务 Session Sandbox 消费已验证修订，资源准备与就绪遵循 §10.1.1；StatefulSet 可选，不能用 Agent 级验证 Workload 或其就绪结果替代 Session 所选存储形态的实际资源证据。
 
@@ -2687,10 +2660,10 @@ UID 或不匹配的 fence 不能授权删除。停止、停用或更高管理 fe
 - Agent 默认 Key 的带显示名模型候选使用独立的 `GET` / `POST /api/v2/agents/{agentId}/default-relay-key/display-candidates`，响应 envelope 与候选项组成独立的 strict `schemaVersion: 2` 投影；新 Key 和已存 Key 两条路径沿用原授权、候选交集、配置修订及 Key 版本检查后，由 API 装配名称。旧 `/candidates` 路径精确保留原 V1 响应，政策 Catalog V1、部署目录 V2 与 Worker 私有 saved-Key V1 不增加字段。Web 显式消费新入口，选择、比较和保存仍使用原稳定 ID；同名不合并，不把旧响应推断为已支持显示名。契约继续按 §6.4 从 Zod 生成并验证精确兼容边界。
 - 每次受理标准模板 Execution 时，按 PRD §8 的费用归属在同一持久事务内冻结 `modelOptionId`、`reasoningLevel`、供应方实例及生效配置版本、付费主体、Key 用途、授权引用和版本。Eval 模型评分绑定其工作项首次开始时的 Agent 默认 Key。首次投递、恢复和重试均凭各自当前授权按原绑定解密对应版本的 Secret。Key 不可用、无法核实原绑定或 Relay 拒绝调用时如实报告失败。停止、恢复和重试均不得改绑版本。
 - 替换或清除 Key 后，旧密文仅保留至引用它的业务 Execution 均已到达终态，且没有仍可按原绑定继续执行或有限重试的模型评分工作项。解密评分所用的 Key 须按[§18.4](#184-eval-数据与执行)核对工作项自身的当前授权、期限和原绑定。
-- 标准模板 Workload 候选仅预检目录/Driver/profile/模型选项结构及固定 Relay 路由；四个模板的真实镜像与模型链路须逐项独立验证。模型选项集合以 `RuntimeModelConfigurationV4` 保存并校验；该配置仅包含 endpoint、protocol、authentication、模型、reasoning 和能力绑定，**不包含 Key 原值或引用**。它可以沿用现有 immutable 配置 Secret、candidate/verified 投影、指纹、fence 和回滚机制，但不再生成 `AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_*`。调谐、回滚和 Pod 重启不能从 Kubernetes Secret、env 或旧 active 配置取得任何用户或 Agent 默认 Relay Key。
-- Worker 在当前业务 Grant、Execution、选择与 Key 引用/版本一致后，才通过既有受认证且具传输保密的 Worker–Host 私有接口交付本次 Key；原值只在 Worker 受保护的执行期缓冲区和 Host/Driver 的本次执行内存存在，不进入 Grant、公共 RuntimeSelection、配置、Pod env、PVC、journal、日志、事件或普通错误。Host 在模型请求前核对 Agent、Conversation、Execution、渠道/用途、版本及 operation/fence；同 Agent 的不同用户和相邻 Execution 不能复用传输能力。补充指令继续绑定原 Execution。Worker/Host 重启时只为仍获准的原执行重交同一版本；无法确认旧版本或授权时拒绝恢复，不用当前 Key 替代。执行结束排空在途请求后清除内存中的 Key。
+- 标准模板 Workload 候选仅预检目录/Driver/profile/模型选项结构及固定 Relay 路由；上线范围内的真实镜像与模型链路须独立验证。模型选项集合以 `RuntimeModelConfigurationV4` 保存并校验；该配置仅包含 endpoint、protocol、authentication、模型、reasoning 和能力绑定，**不包含 Key 原值或引用**。它可以沿用现有 immutable 配置 Secret、candidate/verified 投影、指纹、fence 和回滚机制，但不再生成 `AGENT_INFRA_RUNTIME_MODEL_CREDENTIAL_*`。调谐、回滚和 Pod 重启不能从 Kubernetes Secret、env 或旧 active 配置取得任何用户或 Agent 默认 Relay Key。
+- Worker 在当前业务 Grant、Execution、选择与 Key 引用/版本一致后，才在受认证的 Worker–Host 执行请求私有字段交付本次 Key。传输边界见[§8.3](#内部-runtime-传输与身份)，集群内原业务通道为明文 HTTP，字段隔离不提供传输加密。原值只在 Worker 受保护的执行期缓冲区和 Host/Driver 的本次执行内存存在，不进入 Grant、公共 RuntimeSelection、配置、Pod env、PVC、journal、日志、事件或普通错误。Host 在模型请求前核对 Agent、Conversation、Execution、渠道/用途、版本及 operation/fence；同 Agent 的不同用户和相邻 Execution 不能复用传输能力。补充指令继续绑定原 Execution。Worker/Host 重启时只为仍获准的原执行重交同一版本；无法确认旧版本或授权时拒绝恢复，不用当前 Key 替代。执行结束排空在途请求后清除内存中的 Key。
 - `RuntimeHostV4` 的 `existing-accepted-only` Key 恢复输入仅允许原 Submit 或原 native Skill 请求。Skill 保留原能力、目录修订、来源版本和参数摘要，不虚构普通 Turn 的 input/selection，不重新发现同名 Skill。Host 必须以原 journal 的 accepted/running 回执、操作摘要、Key scope、模型配置绑定和当前授权/fence 核实；缺少原记录或冻结绑定、unknown/终态、stop/control 均不安装 Key，command/supplement 不能冒充恢复原操作。恢复只重交原版本到受保护内存，不重新 invoke，也不改变既有控制绑定和元数据只读边界。
-- 四个 Driver 均须在每次实际模型请求前证明原 Execution Key 版本绑定。Codex/Claude 的本地传输按原生 Turn/Query 隔离；OpenCode/Pi 即使相邻执行选择同一模型，也不能复用在启动时固定了旧 Key 的原生 handle。若固定上游不支持可信的执行期换 Key，Driver 须先停止并排空旧 handle，再以同一原 Session 和新执行 Key 重建；无法确认旧 handle 退役或 Session 连续性时拒绝新执行。恢复旧执行只可重交旧版本，不能以新 Key 重建后继续旧执行。
+- 任何获准的 Driver 均须在每次实际模型请求前证明原 Execution Key 版本绑定。Codex/Claude 的本地传输按原生 Turn/Query 隔离；OpenCode/Pi 即使相邻执行选择同一模型，也不能复用在启动时固定了旧 Key 的原生 handle。若固定上游不支持可信的执行期换 Key，Driver 须先停止并排空旧 handle，再以同一原 Session 和新执行 Key 重建；无法确认旧 handle 退役或 Session 连续性时拒绝新执行。恢复旧执行只可重交旧版本，不能以新 Key 重建后继续旧执行。
 - 标准模板的 Worker–Host 使用 `RuntimeHostV4` 的独立版本化私有 Key 字段和共享 Schema；不能把旧 Runtime 配置 V2/V3 中静态 credential 当作新执行的默认值。旧 Host V1–V3 和 verified 投影保持原样可读以供已受理执行的查询、有界恢复和迁移，不推断缺失字段或重写指纹；迁移到 V4 无 Key 配置并完成实际链路验证前，旧版本不接纳新业务 Execution。候选失败沿原 verified 投影和精确清理机制收敛，但不能回滚到会重新准入静态 Key 的配置。既有 [Execution 模型选择 ADR](../adr/0004-bind-execution-model-selection-to-runtime-submit.md)和[协议绑定 ADR](../adr/0009-bind-model-profiles-to-runtime-configuration.md)继续约束选择和 profile；静态凭证交付部分由[按 Execution 绑定 Relay Key ADR](../adr/0016-bind-relay-key-to-execution.md)替代。
 - 自定义 Agent 的模型配置仍属镜像内部。Generic ACP 只读取当前 Runtime 模型选项并转发选择，不能取得平台保存的个人或 Agent 默认 Relay Key；Owner env/Secret 按 10.1.1、10.6 进入其专属 Session。custom ACP 沿已验证的 Worker/Host 版本化业务契约使用不含标准模板 Key 绑定的业务 Grant，业务与控制授权仍严格分离；当前 HTTP V3、Grant V2 与 Store 内部协议标记分别按各自共享 Schema 校验，不能用内部标记推导 HTTP 版本。此 custom 路径不允许标准模板降级，不修改 V4 Schema 或把其 Key 绑定变成可选。
 
@@ -2724,8 +2697,8 @@ Codex 模型切换所需的 local pre-turn compaction 也必须使用该 Executi
 reasoning/加密项或历史、跳过实际压缩或更换 Session。既有内部别名到所选真实模型的映射
 保持不变。原生重试仍须通过现有每次实际请求的意图与授权屏障，unknown 不授予下一次请求。
 
-这是待验证的原生工程策略，不是对任意真实 provider 或历史格式的兼容承诺。完整验证矩阵
-以 [Runtime HLD 第 11 节](HLD-agent-runtime-M1.md#11-验证)为准；部分案例通过不形成永久
+这是待验证的原生工程策略，不是对任意真实 provider 或历史格式的兼容承诺。历史验证矩阵
+见 [Runtime HLD 第 11 节](HLD-agent-runtime-M1.md#11-验证)。部分案例通过不形成永久
 支持清单，也不缩减 PRD 的会话内模型切换要求。任一切换路径仍需请求 A 时，唯一 B 准入
 继续拒绝该请求；这表示模型选择对接尚未完成，不能作为新的产品例外或宣称完整修复。失败边界见
 [Runtime HLD 8.5.2](HLD-agent-runtime-M1.md#852-codex-模型切换前置压缩)，取舍见
@@ -2798,9 +2771,8 @@ acceptance-uncertain 路径收敛，不能在期限后恢复普通准入。其�
 清除原执行的封闭状态；即使主体权限或配置随后恢复，也不能重新激活已撤销的原执行。
 需要启动原执行的查询或控制进程时，仍校验原生 provenance、隔离及原执行所需的屏障能力，并禁止
 业务副作用。已有 accepted/running 回执只证明曾被接受，不能充当当前运行状态；停止
-ACK、模型连接中断或进程退出不能合成原 Turn 终态。状态收敛、占用与事件确认沿用
-[Runtime HLD 7–8](HLD-agent-runtime-M1.md#7-sessionturn-与恢复)，缺少可靠结果时保持
-unknown 和原占用。控制续传只交给平台持久化处理器，不向已撤权用户回放正文。
+ACK、模型连接中断或进程退出不能合成原 Turn 终态。缺少可靠结果时保持 unknown 和原占用。
+状态收敛与事件确认的设计见 [Runtime HLD 7–8](HLD-agent-runtime-M1.md#7-sessionturn-与恢复)。控制续传只交给平台持久化处理器，不向已撤权用户回放正文。
 
 V4 原执行已被 Host 接受而 Platform 丢失 Host Session Ref 时，Worker 可持原执行的
 `session.status` 控制 Grant 和原请求摘要调用 V3 私有控制接口的只读
@@ -2922,8 +2894,8 @@ Codex 只通过现有 FileAuthority/FileBridge 将有界文本准备到当前 Co
 
 PRD 的外部操作持久意图、当前授权和真实结果要求不变，适用范围是 §10.14 的平台中介调用；官方 release 的协议可用或部分
 能力通过不能被解释为完整 M1 验收。尚不能满足的平台中介调用必须标记未通过，不能以本节豁免
-产品门禁。原生字段和私有协议留在 Driver 内部，事实沿现有版本化公共 Schema 和原事务/游标交付。详细状态、attempt 覆盖和确认顺序只在
-[Runtime HLD 8.5.1](HLD-agent-runtime-M1.md#851-codex-原生执行屏障)维护；接缝验收和
+产品门禁。原生字段和私有协议留在 Driver 内部，事实沿现有版本化公共 Schema 和原事务/游标交付。详细状态、attempt 覆盖和确认顺序的原设计见
+[Runtime HLD 8.5.1](HLD-agent-runtime-M1.md#851-codex-原生执行屏障)。接缝验收和
 Connection prep 边界见 [Runtime HLD 11.2](HLD-agent-runtime-M1.md#112-codex-与-connection-接缝验收)。
 
 升级和回滚执行 §10.4。先依 §11.2 核对原执行绑定；已停用时，在写入回滚修订、调谐或创建
@@ -2934,7 +2906,7 @@ Connection prep 边界见 [Runtime HLD 11.2](HLD-agent-runtime-M1.md#112-codex-�
 否则保持路由关闭，显示“暂时不可用”，保留原数据、unknown、fence 与核实证据。
 
 官方 release、私有接缝声明和 native contract 须先完成适用架构/安全/维护评审，随后才更新
-pin。真实 target 产物、built-ins 正向能力、隔离、故障与恢复均按 Runtime HLD 第 11 节验证；
+pin。验证真实 target 产物、built-ins 正向能力、隔离、故障与恢复，案例见 [Runtime HLD 第 11 节](HLD-agent-runtime-M1.md#11-验证)。
 官方路径与私有 lane 的证明不能互相转移。长期维护及 barrier 替代的取舍见
 [ADR: Codex 原生操作必须经过持久执行屏障](../adr/0011-require-codex-native-operation-barrier.md)（适用范围由
 [ADR-0031](../adr/0031-enable-native-tools-inside-session-sandbox.md) 收窄为平台中介调用）及
@@ -2983,7 +2955,7 @@ Issue #957 的固定源码回读记录了 v1.18.30 (`3104c1428ec91f809e5ab866313
 
 因此固定版本、target 和已有 artifact/hash 可以回读；公开扩展的来源/hash、无歧义调用绑定
 及逐 attempt receipt 仍是启用前置，未证明时保持 fail closed。上述源码观察只证明文档决策，
-不证明四模板真实 Provider/Connection 或 Runtime 验收。
+不证明 OpenCode 的真实 Provider、Connection 或 Runtime 验收。
 
 本决策与既有产品和功能票的映射保持如下边界：
 
@@ -2992,7 +2964,7 @@ Issue #957 的固定源码回读记录了 v1.18.30 (`3104c1428ec91f809e5ab866313
 | Platform PRD §2/§13.3/§14、#483 | 实际 I/O 与唯一事实仍由受控 Driver 执行叶子和既有 journal/Worker 事务产生 | 设计约束；#483 真实 Provider/Connection 仍开放 |
 | #929 AC-2 | permit 是准入，`started` 只来自实际 I/O/dispatch；未观察到的开始不填造 | 文案已澄清；#929 仍未验收 |
 | #930 | ACP progress、before/after 和自有工具不能替代原生 effect receipt；原 built-in 缺口保留 | #930 Draft/能力缺口保留 |
-| 四模板、恢复、取消、隔离与 P1 工具义务 | 不因本决策或受控扩展通过而缩减原产品矩阵 | 由后续实现票逐项验证 |
+| 原 OpenCode 方案中的恢复、取消、隔离与工具要求 | 保留原实现的验证依据 | 不作为 Codex 发布条件 |
 
 OpenCode 的上游能力缺口按 [§10.11](#1011-codex-上游原生补丁与执行屏障) 处理。官方发行物
 缺少可靠接缝时，运行时必须拒绝对应能力并记录未通过。架构评审、fixture、环境变量或部署说明
@@ -3007,7 +2979,7 @@ OpenCode 的上游能力缺口按 [§10.11](#1011-codex-上游原生补丁与执
 
 原生工具接缝留在 Driver 与原生进程边界，复用唯一公共实际操作事实、现有 journal、Host
 授权和 Worker 事务/游标。控制通道不得被工具子进程继承或由模型配置改写；具体确认顺序、
-取消与隔离要求只在 [Runtime HLD 8.5.3](HLD-agent-runtime-M1.md#853-opencode-原生工具回执)维护。
+取消与隔离的设计背景见 [Runtime HLD 8.5.3](HLD-agent-runtime-M1.md#853-opencode-原生工具回执)。
 OpenCode 模型传输与 Execution Key 版本、原 Session 和 Connection 独立权限继续遵循
 既有契约；工具接缝通过不转移这些验收证明。
 
@@ -3015,20 +2987,19 @@ OpenCode 模型传输与 Execution Key 版本、原 Session 和 Connection 独�
 并核实原 attempt；缺少原执行要求的接缝时保留未确认状态，不能重建 Session、降级协议或
 重发副作用。官方 artifact 与扩展升级须满足原执行所需的工具覆盖、隔离与故障矩阵，
 升级和回滚继续执行 10.4 的恢复流程。[Runtime HLD 11.1](HLD-agent-runtime-M1.md#111-通用-runtime-与-driver-验证)
-记录原生矩阵；文档决策、Fixture 或共享 Host 通过均不证明四模板真实模型/工具验收完成。
+记录原生矩阵。文档决策、Fixture 或共享 Host 通过均不证明真实模型与工具验收完成。
 
 ### 10.14 标准模板 Session Sandbox 原生工具
 
 产品范围见 [平台 PRD 第 4 节](../prd/PRD-agent-platform-M1.md#4-标准模板)与
 [§13.3](../prd/PRD-agent-platform-M1.md#133-真实结果与可靠性)，决策与取舍见
-[ADR-0031](../adr/0031-enable-native-tools-inside-session-sandbox.md)。本节是原生工具准入范围的
-唯一工程权威；各 Driver 的映射与验收只在
-[Runtime HLD 8.5.4](HLD-agent-runtime-M1.md#854-session-sandbox-原生工具)维护。
+[ADR-0031](../adr/0031-enable-native-tools-inside-session-sandbox.md)。本节界定 Runtime 工具准入范围。
+各 Driver 的映射与验收示例见 [Runtime HLD 8.5.4](HLD-agent-runtime-M1.md#854-session-sandbox-原生工具)。
 
 标准模板按 [PRD 第 4 节](../prd/PRD-agent-platform-M1.md#4-标准模板) 装配固定版本的原生功能。各生产启动路径都须核对 Harness 的有效配置，
 包括命令行参数、配置文件、SDK 参数及上游默认值。上游需要显式开启的功能由模板启用。涉及模型的原生后台任务沿用本节的平台中介调用规则。
 
-四个标准模板在 Session Sandbox 内默认启用固定版本已验证隔离的原生工具。Shell 与进程、
+标准模板在 Session Sandbox 内默认启用固定版本已验证隔离的原生工具。Shell 与进程、
 文件读写、编辑与补丁、目录列举与搜索、原生 Skill 及脚本、内置网络工具分别核对执行边界。
 依赖下文已停用入口的 Shell 命令拒绝执行，其余工具沿各自边界准入。平台不能用静态 allowlist
 隐藏已准入的工具；新增或未知的工具在通过适用准入后沿上游身份透传并记录事实。隔离依据是
@@ -3058,11 +3029,9 @@ OpenCode 模型传输与 Execution Key 版本、原 Session 和 Connection 独�
   READ mode，Yama 与 non-dumpable 都拦不住。M1 接受这一暴露，不因此关闭 shell 与文件编辑等
   原生工具。例外不扩大：不适用于其他 Session、Agent 或模板，也不适用于 Relay Key、Connection、
   MCP 与 Browser token、平台服务凭证和 Runtime Host 内的 OAuth 材料，这些仍按上一条验收。
-  根治（token 代理或分离 UID）在 M1 之后，见
-  [#4381](https://github.com/AgoraIO-Extensions/agent-infra/issues/4381)；用户决定见
+  原定根治专项（token 代理或分离 UID）[已停止](https://github.com/AgoraIO-Extensions/agent-infra/issues/4381#issuecomment-7912538125)，风险未据此消除。限定例外依据见
   [#4199 评论 7078202782](https://github.com/AgoraIO-Extensions/agent-infra/issues/4199#issuecomment-7078202782)，
   取舍记录见 [ADR-0051](../adr/0051-accept-non-dumpable-credential-holder-for-standard-mcp.md)。
-  #4381 完成后删除本例外。
 - **非 Codex 原生 shell。** Claude、OpenCode 与 Pi 的旧命令子进程入口已停用。模板仍按各自
   已验证的边界提供对话、文件、搜索和其他工具。服务端将依赖该入口的命令标为不可用，并在
   spawn 前拒绝受影响的操作，包括组合、脚本和后台命令。拒绝适用于上游普通 shell、固定 shell
@@ -3073,8 +3042,8 @@ OpenCode 模型传输与 Execution Key 版本、原 Session 和 Connection 独�
   文件边界。
 - **事实。** 工具事实记录实际工具标识、开始、终态、耗时和受限的结果引用。命令行、参数、
   stdin/stdout 和文件内容不进入事实、审计或遥测，原生合法输出仍走既有业务路径。
-- **恢复与停止。** 原生进程或 Driver 崩溃后，原 Turn 按 [Runtime HLD 7.3](HLD-agent-runtime-M1.md#73-重启恢复)
-  收敛为真实终态或 unknown，不自动重放 Turn 或工具。停止以原生 Turn 中断确认为准。Turn 结束后，
+- **恢复与停止。** 原生进程或 Driver 崩溃后，原 Turn 按已确认的结果收敛，无法核实时保持 unknown。
+  不自动重放 Turn 或工具，见[恢复设计](HLD-agent-runtime-M1.md#73-重启恢复)。停止以原生 Turn 中断确认为准。Turn 结束后，
   残留的后台进程只能作用于本 Sandbox 和获准出网，不延长 Execution 占用，也不能取得平台中介调用的
   新准入；这些进程随 Session 关闭或空闲回收清理。
 - **文件交换。** 回答内 `sandbox:` 引用的结果发布属于平台文件操作，按平台中介调用保存 intent、
@@ -3255,11 +3224,11 @@ Agent/Session/Execution/Pod UID、快照归档与内容树摘要及真实输出�
 
 Web、任务 API、Eval 执行和平台托管渠道只面对统一 Platform Conversation Contract。该 Contract 定义创建或恢复 Runtime Session、为新消息或重新生成提交一个带 Execution 已固化有效模型选择的 Turn、停止 Turn、查询状态、接收规范化事件和读取 capability，不暴露 ACP、Pi RPC、stdio 或其他 Runtime 原生消息。
 
-四个标准模板实现完整 Contract。使用平台交互入口的自定义 Agent 通过 Generic ACP Adapter 实现 Contract；使用自有交互入口的自定义 Agent 不进入该 Contract；管理 API 可用不能被解释为任务 API、观测或 Eval 可用。自定义 Agent 的这些能力以接入验证结果为准。
+标准模板按[交付范围](../prd/PRD-agent-platform-M1.md#4-标准模板)实现完整 Contract。使用平台交互入口的自定义 Agent 通过 Generic ACP Adapter 实现 Contract；使用自有交互入口的自定义 Agent 不进入该 Contract；管理 API 可用不能被解释为任务 API、观测或 Eval 可用。自定义 Agent 的这些能力以接入验证结果为准。
 
 ### 11.2 Adapter 部署与 Registry 边界
 
-托管目标完成[统一注册](#923-外部服务接入契约)后，`platform-worker` 运行 RuntimeHost Client Adapter，并通过 Agent Service 的内部 HTTP/SSE Interface 调用 Pod；RuntimeHost 在 Agent Pod 内按固定绑定打开共用 Paseo SDK 会话、过渡期原有 Driver 或自定义 Agent 的 ACP 适配。M1 使用固定 Registry，不动态发现或加载 Driver；标准模板绑定、自定义交互模式和 capability 派生规则只在 [Agent Runtime M1 HLD](HLD-agent-runtime-M1.md#3-runtime-registry-与交互模式) 中完整维护。RuntimeHost 的依赖方向和未来抽取维护标准见 [RuntimeHost 未来抽取与维护标准](HLD-agent-runtime-M1.md#12-runtimehost-未来抽取与维护标准)，工程 Spec 不重复定义。
+托管目标完成[统一注册](#923-外部服务接入契约)后，`platform-worker` 运行 RuntimeHost Client Adapter，并通过 Agent Service 的内部 HTTP/SSE Interface 调用 Pod；RuntimeHost 在 Agent Pod 内按固定绑定打开共用 Paseo SDK 会话、过渡期原有 Driver 或自定义 Agent 的 ACP 适配。M1 使用固定 Registry，不动态发现或加载 Driver；标准模板按[运行绑定](../../packages/agent-runtime/README.md)核对，[自定义入口](#105-自定义-agent-runtime-manifest)按 Manifest 和探测结果取交集。设计背景见 [Runtime HLD §3](HLD-agent-runtime-M1.md#3-runtime-registry-与交互模式)。RuntimeHost 的依赖方向和未来抽取维护标准见 [RuntimeHost 未来抽取与维护标准](HLD-agent-runtime-M1.md#12-runtimehost-未来抽取与维护标准)，工程 Spec 不重复定义。
 
 标准官方 Codex Native 在 Linux 只接受已按 [ADR-0035](../adr/0035-codex-container-boundary-mode.md)
 装配的 `container-boundary`，或按 §11.2.1 显式选定并满足全部门禁的 `session-executor`。前者须为
@@ -3280,7 +3249,7 @@ SDK、独立 executor、普通 shell 或 Full Access。
 标准 Connection MCP 仍按 §13.5.4 的受保护客户端合同准入。
 
 **迁移。** 显式选择的 SDK 专属 Pod/companion 继续使用自己的签名作用域、Provider 权限、工作区
-与控制边界。独立 executor 和 SDK Full Access 各自已有的批准与验收门禁仍适用。对停用绑定，
+与控制边界。独立 executor 和 SDK Full Access 的历史方案都不授权迁移或启用。对停用绑定，
 只沿原身份读取历史和核实原操作；缺受支持的原恢复边界时报告不可用或保留 unknown 与 fence。
 保留原 Session、原卷、持久映射、已知终态及原生证据，禁止在原地改模式、清理 PVC/数据或重放
 未确认操作。后续实现须同步 Runtime/Host/Worker/Core 调用方、部署预检、镜像和生成合同，移除
@@ -3291,7 +3260,7 @@ Agent Pod 的 `/tmp` 挂载部署控制、具有显式容量上限的内存临�
 
 #### 11.2.1 Codex Session 独立 executor（提案）
 
-本节执行边界已按 #4085 评审合入，作为独立、默认关闭的 `session-executor` 部署模式实现。
+本节执行边界已按 #4085 评审合入，作为独立、默认关闭的 `session-executor` 部署模式实现。[M1 不启用，专项已停止](../adr/0041-propose-credential-free-codex-session-executor.md#状态)。
 取舍见 [ADR-0041](../adr/0041-propose-credential-free-codex-session-executor.md)；
 实现合入不代表目标 ACK 或业务验收通过，部署启用前仍须完成本节验收。
 
@@ -3329,11 +3298,11 @@ Sandbox、Session generation 和 resource fence，再按原所有权、部署修
 消费凭证并固定原实例公钥。交付限制、运行进程保护及作废规则见
 [Runtime HLD §10.3](HLD-agent-runtime-M1.md#103-codex-session-独立-executor-提案)。
 身份启动路径的启用边界、V1 兼容范围，以及同 binding 重建的实例 pin 授权、原事实保留与混合版本/回退，
-统一遵循 [Runtime HLD §10.3.1](HLD-agent-runtime-M1.md#1031-排空通道的实例身份交付)。
+原设计见 [Runtime HLD §10.3.1](HLD-agent-runtime-M1.md#1031-排空通道的实例身份交付)。
 该路径的 runner 在开放控制入口前用固定探针确认工具启动隔离，要求可信内核的 Yama `ptrace_scope`
 为 `1`、`2` 或 `3`，否则以 `CODEX_EXECUTOR_LAUNCH_NOT_ISOLATED` 启动失败。
-启用仍由部署显式授权。需要 Helm 装配或新增 RBAC 时另开默认关闭的 Helm PR，权限限于
-该启动投影实际所需操作，由部署负责人 sess_fccff4b2 安排目标环境部署。
+原提案要求部署显式授权，Helm 装配和新增 RBAC 默认关闭，权限限定于该启动投影。
+[专项停止](../adr/0041-propose-credential-free-codex-session-executor.md#状态)后不据此安排部署。
 
 只有上述外部边界有效时，Driver 才能为模型 Turn 选择固定版本公开 RPC 的
 `SandboxPolicy.externalSandbox`。所有模型可控制的命令、补丁、图片和文件访问必须经过唯一
@@ -3380,11 +3349,11 @@ Pod 停止与代次退休同时覆盖两容器及所有后台子进程；新增 
 
 Platform DB 是 Conversation、Message、Execution 和规范化事件的权威来源，托管会话保存 worker 侧 Client Adapter 使用的不透明 RuntimeHost Session Ref；外接会话按[外部服务接入契约](#923-外部服务接入契约)保存供应方、目标和外部会话引用。RuntimeHost 的引用映射与存储位置见 [Runtime HLD §6](HLD-agent-runtime-M1.md#6-数据归属与标识)，原生标识及事件边界见 [Runtime HLD §12.1](HLD-agent-runtime-M1.md#121-moduleinterface-与依赖方向)。Host Session Ref 和 Native Session ID 都不能成为浏览器、API、渠道或 Agent 请求中的身份与授权依据。API 与 Eval 复用这套权威关系，不新增 Session 或调度服务。
 
-Session/Turn/Event 映射、并发、幂等、SSE 补发和 Pod 重启恢复的完整契约见 [Agent Runtime M1 HLD](HLD-agent-runtime-M1.md)，本文不重复定义协议字段。
+执行、事件、幂等与恢复边界见[第 12 节](#12-对话与长任务)及[版本化协议](../../packages/contracts/src/runtime/)。[Runtime HLD](HLD-agent-runtime-M1.md)保留映射和恢复设计。
 
 ### 11.4 原生命令与已安装 Skill 边界
 
-产品范围见 [平台 PRD §11.3](../prd/PRD-agent-platform-M1.md#113-原生命令与已安装-skill)；目录、调用、固定官方版本及验证矩阵只在 [Runtime HLD §5.1–5.4](HLD-agent-runtime-M1.md#51-命令与-skill-目录及调用) 维护。该能力扩展现有 Platform Conversation Contract，复用公共 Schema、生成 Client、HTTP/SSE 和固定 Driver，不创建插件框架、第二任务调度器或独立聊天应用。
+产品范围见 [平台 PRD §11.3](../prd/PRD-agent-platform-M1.md#113-原生命令与已安装-skill)；目录、调用和历史验证矩阵参见 [Runtime HLD §5.1–5.4](HLD-agent-runtime-M1.md#51-命令与-skill-目录及调用)，固定版本见[运行时声明](../../packages/agent-runtime/README.md)。该能力扩展现有 Platform Conversation Contract，复用公共 Schema、生成 Client、HTTP/SSE 和固定 Driver，不创建插件框架、第二任务调度器或独立聊天应用。
 
 Web 显式请求 `includeDiscoveredCommands=true` 时，Pi 的 Paseo SDK 在原会话读取的命令可作为 V2 目录的仅展示条目，携带名称、说明与上游参数提示。仅展示条目没有能力 ID；调用准入只匹配现有可调用能力集合。
 
@@ -3558,7 +3527,7 @@ Browser Capability 复用 Platform Conversation Contract、Session-owned Sandbox
 - 标准模板的首次验收及回执过期后的复验，在部署负责人控制的隔离候选安装中进行。该安装只向获授权的测试用户开放。用户在同一候选发布上从普通 Web 创建会话，按实际 Manifest、当前 Sandbox 探测与原会话授权完成各项操作并生成回执。验收范围由部署侧绑定到候选安装及发布，常规客户端无权选择或扩大该范围。正式安装取得有效回执后方可开放对应模板的浏览器。
 - 具名 Claude Paseo 候选沿原会话授权与签名探测接入浏览器。Worker 在授予候选会话的浏览器能力前，核对真实测试用户、原会话和实际装配与候选发布一致。候选现场回执须记录 Claude Query 经 Paseo MCP 到本 Session browser 的路径及相应的签名探测。候选范围只用于现场取证，正式目录仍须按下述发布采纳门禁判定浏览器状态。绑定选择、有效期和会话收口见 [§10.4](#具名-claude-paseo-浏览器隔离候选)。
 - 标准模板的浏览器验收由现有部署流程采纳，通过既有只读角色配置提供。部署从独立发布清单 `deploymentRelease` 读取源码提交、工作流运行 ID、尝试号、目标平台及各模板镜像摘要。逐模板校验原始回执中的发布与镜像、Chromium 和 Playwright 版本、能力修订、原 Agent、会话、执行和各项检查的证据摘要。采纳记录将原回执摘要与同次现场核实的 Runtime 路径和 Browser declaration 摘要关联。摘要覆盖实际操作集及完整策略，包括域、资源限制、接管和副作用确认规则。验证时间与有效期取自该次验收。
-- 目录按当前发布和已准入安装配置核对上述证据。只有该模板的全部检查通过、各项绑定一致且证据有效时才显示浏览器可用。四模板整体通过需要同一发布的四份完整回执。检查失败、受阻或待核实时保留该项状态和脱敏原因。其他模板须凭各自的完整回执判定通过。共同发布清单无法核实时，整批均不可用。
+- 目录按当前发布和已准入安装配置核对上述证据。只有该模板的全部检查通过、各项绑定一致且证据有效时才显示浏览器可用。历史多模板报告中的整体通过只适用于同一发布的四份完整回执，不作为 Codex 单款要求。检查失败、受阻或待核实时保留该项状态和脱敏原因。其他模板须凭各自的完整回执判定通过。共同发布清单无法核实时，整批均不可用。
 - 普通 Web 读取版本化部署配置 API，在同一模板目录分别展示 Agent 创建资格和浏览器状态。新版本逐模板返回可用操作或脱敏原因，覆盖模板未登记、缺少回执、读取失败、绑定不符、过期和检查未通过。V2 客户端继续读取原响应格式。正式安装的服务端对新发起的每类操作检查该模板的当前采纳结果，包括文件、接管以及经用户确认的外部副作用。具体 Agent 还须满足当前 Sandbox 的签名探测、Manifest 和原会话操作授权。已发起操作的撤销、交回和只读核对沿用原契约。
 - Browser Runtime 不把 Cookie、Storage、BrowserContext、页面原生标识、凭证或无关页面内容带出 RuntimeHost。浏览器动作继续绑定当前 Agent、Conversation、Execution、Session generation 和 fence。
 - Browser action request 与 terminal record 必须携带同一不可变 execution binding：Agent、Conversation、Execution、capability version、page revision、Session generation 和 resource fence；Runtime 的 readback 只接受与当前 binding 逐字段一致的记录，不能用 JSON 文本顺序或调用方重新推断替代核对。该 binding 透传与 record 归属见 [ADR-0021](ADR-0021-browser-action-record-binding.md)。
@@ -3566,7 +3535,7 @@ Browser Capability 复用 Platform Conversation Contract、Session-owned Sandbox
 - Runtime V2 事件流可从已授权执行发布浏览器接管请求或待确认动作。Host 将脱敏请求写入原 Session 日志，Worker 核对主体、Agent、Conversation、Execution、generation 和 fence 后持久化。决定来自原用户当前授权下的 Conversation 命令。
 - 用户从原 Web 会话接管同一 Chromium 页面。实时视口经固定 API、Worker 和原 Host 的短时控制 Grant 交付；Host 复验当前本人、Execution、页面和接管状态。每帧只接受一次人工操作，文本在本人浏览器中加密，仅原 Host 解密。画面和人工输入不写入事件、审计、文件或模型上下文。刷新时从原 Host 重新读取控制状态。
 - 截图、下载和上传只能经现有 File Grant。Runtime 不能读取任意 Sandbox 路径、枚举对象或取得长期对象存储凭证；File Grant 的对象、主体、Execution、generation 和 operation 绑定保持不变。
-- Web/API 只消费版本化 projection；能力状态读取失败必须明确报错，不能返回空能力或由 prompt、env、Skill、Owner 配置伪造。四个标准模板和 `platform-adapter` 的实际可用能力取 Manifest、probe 和启动 conformance 的交集。
+- Web/API 只消费版本化 projection；能力状态读取失败必须明确报错，不能返回空能力或由 prompt、env、Skill、Owner 配置伪造。标准模板和 `platform-adapter` 的实际可用能力取 Manifest、probe 和启动 conformance 的交集。
 
 #### 预览浏览器站点登记前的入口来源采样
 
@@ -3803,7 +3772,7 @@ sequenceDiagram
 - 同一 Conversation 同时只有一个活跃 Turn。普通消息、补充指令、重新生成和停止的重试不能产生重复 Execution、越过发送者边界，或改绑到后续 Execution。
 - `platform-worker` 在实际投递前重新解析当前授权；Runtime 是否接受命令不确定时按持久化状态恢复查询，不能盲目重放可能产生副作用的请求。
 - Runtime 明确报告本次 Turn 在原生提交点之前未提交（`RUNTIME_TURN_NOT_SUBMITTED`）时，Worker 把 Execution 退回投递前的状态，用新的 Grant 重新投递同一 Execution：2 分钟内最多 3 次，之后以 `RUNTIME_FILE_INPUT_UNAVAILABLE` 或 `RUNTIME_SESSION_PREPARATION_FAILED` 明确失败。接受结果不确定的恢复按墙钟预算收敛，默认 5 分钟，由部署配置（Worker 环境变量 `PLATFORM_WORKER_RUNTIME_RECOVERY_BUDGET_MS`），用尽时以 `RUNTIME_RECOVERY_TIMEOUT` 失败。独立 executor 精确 Stop 的排空屏障按 [§11.2.1](#1121-codex-session-独立-executor提案) 处理。只核实状态的恢复不以 Session Sandbox 就绪为前置。完整契约见 [Runtime HLD §5](HLD-agent-runtime-M1.md#5-platform-conversation-contract) 与 [§7.3](HLD-agent-runtime-M1.md#73-重启恢复)，决策见 [ADR-0034](../adr/0034-not-submitted-turns-and-wall-clock-recovery-budget.md)。
-- 用户可见结果以 [Agent Platform PRD 11.2](../prd/PRD-agent-platform-M1.md#112-对话能力) 为准；幂等键、事务分支、outbox 状态迁移、Runtime 接受竞态和失败收敛的完整工程契约见 [Agent Runtime M1 HLD](HLD-agent-runtime-M1.md#8-消息事件与-sse-可靠性)。
+- 用户可见结果以 [Agent Platform PRD 11.2](../prd/PRD-agent-platform-M1.md#112-对话能力) 为准；幂等、outbox 与恢复以[实际投递事务](../../packages/platform-store/src/conversation-dispatch.ts)和本节约束核对。设计背景见 [Agent Runtime M1 HLD](HLD-agent-runtime-M1.md#8-消息事件与-sse-可靠性)。
 - 业务已记终态原 Turn 的可靠归档、缺来源有界核实、预算与读取投影遵循
   [Runtime HLD §8.2.1](HLD-agent-runtime-M1.md#821-已终态原-turn-的有界控制归档)。
 - 停止是尽力而为；已经提交给外部 Provider 的操作不自动撤回。
@@ -3818,12 +3787,13 @@ sequenceDiagram
 API task 直接映射一个 Platform Execution，不另设与 Execution 竞争的任务状态权威。默认在当前主体与 Agent 下创建新 Conversation；显式续接只接受同主体、同 Agent 且可恢复的 Conversation。任务输入/结果属于受控业务存储，查询和 SSE 从持久状态读取。
 
 - **受理事务：** Core 在 Agent 容量与 Conversation 锁定的用例级事务内检查当前资格和等待容量，保存幂等绑定、输入引用、Execution、受理顺序、等待期限、outbox 与必要审计。API 与 Web/渠道命令共用同一 Conversation 锁或等价条件更新边界，锁内按已提交顺序判定等待和占用，不能各自读取空闲快照后同时准入。重复请求先查原绑定，不重复消耗容量；容量满或停止/停用/故障未恢复时拒绝且不创建新任务。启动/更新中允许有界等待，任务提交不隐式启动 Agent。
-- **投递：** Worker 认领持久工作项；Dispatch 只允许同 Conversation 最早的可执行任务占用 Turn，并在 Agent 经验证的并发能力内调度不同 Conversation。准入须重新检查当前授权、能力、平台运行状态及对应 Workload 就绪事实；启动/更新中仍等待，停止/停用/故障则终结确认未投递的等待任务并记录原因。状态变更与准入的原子边界、已占位但未发送和已在途任务的收敛由 Runtime HLD §8.4 定义。认领租约、修订/fence 与事务条件防止双 Worker 重复投递。等待期限由平台配置，在重启后沿用；只对确认未投递的到期任务明确失败。RuntimeHost 管理原生 Turn，不再维护另一套用户排队状态。
+- **投递：** Worker 认领持久工作项；Dispatch 只允许同 Conversation 最早的可执行任务占用 Turn，并在 Agent 经验证的并发能力内调度不同 Conversation。准入须重新检查当前授权、能力、平台运行状态及对应 Workload 就绪事实；启动/更新中仍等待，停止/停用/故障则终结确认未投递的等待任务并记录原因。原子准入与在途任务的设计背景见 [Runtime HLD §8.4](HLD-agent-runtime-M1.md#84-api-任务受理等待与取消)。认领租约、修订/fence 与事务条件防止双 Worker 重复投递。等待期限由平台配置，在重启后沿用；只对确认未投递的到期任务明确失败。RuntimeHost 管理原生 Turn，不再维护另一套用户排队状态。
 - **入口差异：** 等待中的 Execution 还没有活跃 Runtime Turn。API 后续任务与 Web/渠道排队消息共用同一等待结构、顺序和认领规则（[12.5](#125-执行中消息的补充指令与排队)），但 API 任务不转换为补充指令；Web 与 API 均通过同一 Conversation 串行准入，后续新 Turn 不能越过已受理任务或改写其他主体上下文；对当前活跃 Turn 的合法补充指令仍按 Web 规则处理。
 - **取消：** 未投递任务在与认领互斥的事务中终结，Worker 不能继续启动；投递或接受结果不确定时，先核实原操作。运行中持久保存取消请求、停止工作项和平台规定的停止确认期限，确认停止后才标记已取消。确认超时转为非终态的待核实，保留原操作并沿 Runtime HLD 的查询/屏障恢复；无法自动收敛时由运维按受控恢复流程处置，不能人工猜测完成或直接释放占用。未确认或待核实状态占住该 Conversation，下一任务不能启动；期限不因重复取消或 Worker 重启延长，也不是调用方可设的任务执行时限。
 - **恢复：** API/Worker 重启重新认领未开始工作，沿原执行查询 Runtime 接受状态与 Session。已运行任务能恢复则沿原身份继续，确认不可恢复则明确失败；无法确认时标记待核实并阻止受影响 Conversation，不能新建 Session 或重放可能有副作用的任务。结果与审计恢复均按原操作引用去重。
 
-RuntimeHost 命令、租约/fence、原生 Session 和事件字段继续由 [Runtime HLD](HLD-agent-runtime-M1.md) 细化；API 的持久等待属于 Platform Dispatch，不把排队义务下推到 Driver。
+RuntimeHost 的命令、租约、fence、原生 Session 和事件字段按[版本化契约](../../packages/contracts/src/runtime/)核对。
+[Runtime HLD](HLD-agent-runtime-M1.md)保留设计背景。API 的持久等待属于 Platform Dispatch，不把排队义务下推到 Driver。
 
 ### 12.5 执行中消息的补充指令与排队
 
@@ -3852,7 +3822,7 @@ RuntimeHost 命令、租约/fence、原生 Session 和事件字段继续由 [Run
 - Runtime 对该补充指令持久返回明确拒绝，例如 Codex `turn/steer` 报告无活跃 Turn、`expectedTurnId` 不符或当前 Turn 不接受 steer（[Runtime HLD §5](HLD-agent-runtime-M1.md#5-platform-conversation-contract)）。
 - 绑定 Execution 已被 Runtime 接受，但在补充指令实际投递前进入终态、出现待确认的 stop 或转为 `unknown`。
 
-按上述判定条件，新的补充指令只在初始 Turn 已被 Runtime 接受后创建；此前已创建、初始 Turn 却未被接受即终结的补充指令，仍按 Runtime HLD §8.1 标记“投递失败：原回复未开始”。其他补充指令结果保持原规则：权限失效时标记“投递失败：权限已失效”；投递超时、断连或结果不明时保持 unknown，按原 `messageId` 恢复查询，不转入排队，也不重复投递。转换与触发它的状态变化在同一事务内完成，之后受理的消息因此排在转换结果之后；仍在投递中、结果未定的补充指令若之后被明确拒绝，其排队位置按转换时刻确定。
+按上述判定条件，新的补充指令只在初始 Turn 已被 Runtime 接受后创建；此前已创建、初始 Turn 却未被接受即终结的补充指令，标记“投递失败：原回复未开始”，参见[原消息幂等设计](HLD-agent-runtime-M1.md#81-消息与命令幂等)。其他补充指令结果保持原规则：权限失效时标记“投递失败：权限已失效”；投递超时、断连或结果不明时保持 unknown，按原 `messageId` 恢复查询，不转入排队，也不重复投递。转换与触发它的状态变化在同一事务内完成，之后受理的消息因此排在转换结果之后；仍在投递中、结果未定的补充指令若之后被明确拒绝，其排队位置按转换时刻确定。
 
 `/new` 的旧轮关闭优先于以上转队列规则，与转换共用锁或 revision/fence CAS：未投递补充取消，已投递 unknown 仅沿原操作核实并记录真实结果。旧轮之后收到明确拒绝、stop 或终态事件也不得创建等待 Execution、重绑新轮或重新开放内容投递；需要继续处理时由使用者在新轮明确发送新消息。
 
@@ -3873,11 +3843,11 @@ RuntimeHost 命令、租约/fence、原生 Session 和事件字段继续由 [Run
 
 ### 13.1 独立直连与权威边界
 
-按 [平台 Connection PRD](../prd/PRD-agent-platform-M1.md#9-connection-集成)，Agent 或客户端直接调用独立 Connection MCP/API。Connection 负责自己的用户/应用身份、客户端访问凭据、Grant、外部账号、Provider/Action、原始凭证、外部调用和审计。Platform 不代理调用、不签发 Connection 代调用证明、不维护其目录、授权或状态/审计投影；应用在 Connection 独立获权，不继承自然人责任人的权限。
+按 [平台 PRD §9](../prd/PRD-agent-platform-M1.md#9-connection-集成)和 [Connection PRD §3](../prd/PRD-connection-M1.md#3-系统边界)，Agent 或客户端直接调用独立 Connection MCP/API。Connection 负责自己的用户/应用身份、客户端访问凭据、Grant、外部账号、Provider/Action、原始凭证、外部调用和审计。Platform 不代理调用、不签发 Connection 代调用证明、不维护其目录、授权或状态/审计投影；应用在 Connection 独立获权，不继承自然人责任人的权限。
 
-Platform 仅记录自己的任务、模型和工具执行事实。Connection 访问凭据与 Platform API 凭证分别管理；外部账号原始凭证只由 Connection 的受控执行路径使用，不能进入 Agent、模型、浏览器或 Platform DB。平台 Runtime Execution Grant 不参与 Connection 的授权判定。
+Platform 保存自身 Agent 关联、安装交付、任务、模型和工具执行事实，以及下节的受信关联引用。Connection 访问凭据与 Platform API 凭证分别管理；外部账号原始凭证只由 Connection 的受控执行路径使用，不能进入 Agent、模型、浏览器或 Platform DB。平台 Runtime Execution Grant 不参与 Connection 的授权判定。
 
-后台 Agent 的工具执行同样使用原用户或应用在 Connection 独立取得的客户端访问凭据；Pod/workload 或 Platform 服务身份不提供替代授权，凭据缺失/失效时拒绝直连，不回退到 Owner 或应用责任人。直连客户端执行 [PRD 第 9 节](../prd/PRD-agent-platform-M1.md#9-connection-集成)的凭据主体隔离和内容排除规则，并验证其他主体及模型无法取得凭据；客户端凭据的签发、交付及撤销由 Connection HLD 定义，不新增 Platform 签发的执行授权协议。
+后台 Agent 的工具执行同样使用原用户或应用在 Connection 独立取得的客户端访问凭据；Pod/workload 或 Platform 服务身份不提供替代授权，凭据缺失/失效时拒绝直连，不回退到 Owner 或应用责任人。直连客户端执行 [PRD 第 9 节](../prd/PRD-agent-platform-M1.md#9-connection-集成)的凭据主体隔离和内容排除规则，并验证其他主体及模型无法取得凭据；客户端凭据由 Connection 签发与撤销，按[安装边界](#1353-secretref权威与交付边界)交付。Platform 签发的内部证明不授予 Connection 权限。
 
 ### 13.2 调用与审计关联
 
@@ -3904,11 +3874,14 @@ sequenceDiagram
 
 Runtime callback/client 的准备契约边界见 [Runtime HLD §9.1](HLD-agent-runtime-M1.md#91-codex-独立-connection-consumer-profile)。
 其 bootstrap/provenance 投影校验不构成 Connection conformance；真实 HTTP/MCP 接入仍须满足
-Connection HLD 的 token/ConsumerInstance 绑定及 profile 明确要求的 sender constraint。
+[Connection PRD §4](../prd/PRD-connection-M1.md#4-direct-mcpapi-入口)的 token/ConsumerInstance 绑定及 profile 明确要求的 sender constraint。
 
 可信采集在发起工具调用前绑定原 Execution、操作和尝试，并从同一次经过服务端认证的 Connection 请求/响应中取得由 Connection 生成的原调用引用。引用须能在 Connection 自身授权下核实其服务端解析的调用主体、操作和真实记录；受信采集再核对该记录确实属于本次请求。难以猜测的引用、签名、同一主体或相近时间都不能单独证明执行绑定，也不能接受模型或客户端从其他任务转交的真实引用。重试核实只查询原记录，不再次执行 Provider 操作；缺失任一侧证据保持未核实。
 
-Connection HLD 的 [§5.2](HLD-connection-M1.md#52-consumer-与-instance) 与 [§7](HLD-connection-M1.md#7-mcpapi-调用流程) 定义独立客户端的 token 绑定、身份解析和调用准入；[§11](HLD-connection-M1.md#11-审计与跨系统关联) 定义真实调用关联与分别授权查询。Runtime HLD 的[身份上下文](HLD-agent-runtime-M1.md#9-runtime-身份上下文)定义原执行客户端绑定、受保护凭据消费与真实 MCP 调用的可靠采集；私有 FD3 只约束明确启用的 native lane。这些字段不构成 Platform 签发的 Connection 授权。Platform API/Worker 不为核实建立 Connection 代理或获得 Connection 查询凭据，也不签发供 Connection 授权的上下文。平台只接收受信采集产生的关联引用与核实状态；Connection 调用详情仍在其独立授权入口查询。
+[Connection PRD §7](../prd/PRD-connection-M1.md#7-调用幂等与未知结果)和[§9](../prd/PRD-connection-M1.md#9-web-与审计)
+规定原调用核实及分别授权查询。执行侧按[§13.5.4](#1354-runtime-driver-直接消费标准-mcp)采集受保护调用事实。
+设计示例见 [Connection HLD §11](HLD-connection-M1.md#11-审计与跨系统关联)与 [Runtime HLD §9](HLD-agent-runtime-M1.md#9-runtime-身份上下文)。
+Platform API/Worker 不为核实建立 Connection 代理或获得 Connection 查询凭据，也不签发供 Connection 授权的上下文。平台只接收受信采集产生的关联引用与核实状态；Connection 调用详情仍在其独立授权入口查询。
 
 关联信息不是授权。调用方与两侧管理员分别在各自受控 API/页面查询；无权访问时不返回对方对象、状态或存在性。平台工具成功只表示自身已确认的执行事实，不能替代 Connection 对外部效果的结论。响应丢失、关联缺失或无法核实时如实标记，沿原调用补充核实，不把猜测写为成功。
 
@@ -3922,12 +3895,12 @@ Connection 在实际外部操作开始前持久保存意图，并在执行前重
 
 Connection 只复用固定且经 allowlist 审核的 OpenConnector Provider/OAuth/executor Kernel，保留来源、许可证、notice 和 digest；上游 Runtime Server、Credential Store 和 Web Console 不进入正式拓扑。首个受监督 GitHub Pilot 的范围以 PRD 为准，不把局部 Pilot 推广为完整 M1。
 
-Connection 的员工登录、OAuth 客户端、MCP/API、Grant、凭证保护、Provider Action、幂等/对账及 Pilot 验证矩阵由 [Connection M1 HLD](HLD-connection-M1.md) 细化。跨文档整合按第 25 节完成，不能以旧的代调用协议覆盖本节独立直连边界。
+[Connection PRD](../prd/PRD-connection-M1.md)规定独立授权和 GitHub Pilot 验收。原设计见 [Connection M1 HLD](HLD-connection-M1.md)。旧代调用协议不能覆盖本节独立直连边界。
 
 ### 13.5 Platform 外部 Connection Consumer 配置契约
 
 本节冻结 [#1269](https://github.com/AgoraIO-Extensions/agent-infra/issues/1269) 的部署配置，
-不改变两份 PRD 的独立直连边界。适用的 Connection HLD 条款为
+不改变两份 PRD 的独立直连边界。Connection HLD 的设计背景见
 [§3 系统上下文](HLD-connection-M1.md#3-系统上下文)、
 [§5.2 Consumer 与 Instance](HLD-connection-M1.md#52-consumer-与-instance)、
 [§7 MCP/API 调用流程](HLD-connection-M1.md#7-mcpapi-调用流程)和
@@ -4134,7 +4107,7 @@ PKCE/state 仍只证明原 OAuth 事务的领取来源。
 必要的安装凭据仅由已批准的 SecretRef 和受保护客户端边界提供；SecretRef 只定位安装隔离的受控凭据，不构成授权，
 不得来自请求或 Agent 输入。引用必须解析到与原 Principal、ConsumerInstance、Actor（如适用）、
 audience 和凭据修订一致的安装；缺失、失效或绑定不符时拒绝，不能跨安装共享。
-具体签发、token 绑定、撤销和刷新遵循 Connection HLD §5.2；profile 明确要求的持有证明另行验证。Codex 的交付与隔离遵循
+签发、token 绑定和撤销按 [Connection PRD §4](../prd/PRD-connection-M1.md#4-direct-mcpapi-入口)和实际发布契约核对。profile 明确要求的持有证明另行验证。Codex 交付与隔离的设计背景见
 [Runtime HLD §9.1](HLD-agent-runtime-M1.md#91-codex-独立-connection-consumer-profile)，
 不能把 SecretRef 解释为普通 env、argv 或工具进程可读的 token 注入许可。
 
@@ -4174,10 +4147,9 @@ profile 必须明确配置、两端可互操作且保持自身门禁；不允许
 以完成登录、获得 token 或模型返回 callId 宣称关联通过；原执行前意图、必要审计与 unknown
 不重放的要求不变。实现与取舍见 [ADR 0018](../adr/0018-use-standard-mcp-with-agent-scoped-tokens.md)。
 
-本消费契约的正式修订由 Platform API/Web、Runtime 客户端和 Connection 契约原 owner
-评审，按 PRD → Spec → HLD 的共同版本合入；CODEOWNER 与适用 CI 门禁仍由当前工作流维护。
-未完成共同文档对齐与消费方评审时，不据文档候选启用客户端。
-后续 #851/#1271 只消费已合入版本及具名接收接口；本节不改变 Connection 运行实现、
+变更授权、凭据持有方或 Runtime Contract 时，先按[工程边界](../../AGENTS.md#engineering-baseline)修订，
+保留适用的架构评审和真实安全验证。PR 的合入条件见[工作流 §9](SPEC-ai-native-development-workflow.md#9-合并)。
+原 #851/#1271 只消费已合入版本及具名接收接口；本节不改变 Connection 运行实现、
 部署、Provider 或其原 owner 的 tickets，也不签收客户端和真实双系统验收。
 
 本节不实现 API/Worker/Web 接线（分别由
@@ -4223,7 +4195,7 @@ SecretRef 内容、服务认证头与客户端对象均不交给原生。原生 
 下述本地声明点只连接受保护的 Driver，不能读取 Connection token、SecretRef 或服务认证 header。
 同一会话只用一个 Connection 声明点，禁止经其他 native MCP、private bootstrap 或 token helper 并行接入 Connection。
 
-M1 四个标准模板都经本节路径接入 Connection。用户 2026-11-23 决定：只要模板支持 MCP 就能用
+标准模板按实际授权与绑定接入 Connection。用户 2026-11-23 决定：只要模板支持 MCP 就能用
 Connection，不为各模板另设流程门禁（[#4349 评论](https://github.com/AgoraIO-Extensions/agent-infra/issues/4349#issuecomment-7088476261)、
 [评论](https://github.com/AgoraIO-Extensions/agent-infra/issues/4349#issuecomment-7088568400)）。
 原有 Driver 的会话级声明点如下。预览候选的声明点见本节下文。
@@ -4235,14 +4207,12 @@ Connection，不为各模板另设流程门禁（[#4349 评论](https://github.c
   [ADR-0025 的 2026-11-23 增补](../adr/0025-propose-runtime-host-acp-protected-mcp-bridge.md#2026-11-23-增补opencode-与-pi-的受保护-loopback-transport)。
 
 其余合同（受保护 Host、手工关联、Owner 按需启用、逐用户 OAuth、动态发布合同）按 §13.5.3、§13.5.6
-与 [Platform PRD §9.1](../prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth)，四个模板一致，
-这里不重复。每次 Connection 调用都先经 `StandardMcpOperation` 的 `assertCurrent`，并按
+与 [Platform PRD §9.1](../prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth)，各绑定执行相同的隔离要求。每次 Connection 调用都先经 `StandardMcpOperation` 的 `assertCurrent`，并按
 `prepare → started → confirm/block` 持久屏障执行：Claude 在 `claude-runtime-driver.ts` 中直接实现，
 OpenCode 与 Pi 经同一个 `standard-mcp-acp-bridge.ts`。Claude 与 Pi 复用同一个 Host reader 和 permit。
 某模板的能力不可用（`connection: false`、无安装、许可缺失或保护不满足）时，不阻塞该模板其余功能：
 未声明工具时模型看不到 Connection；已声明而不可用时，调用得到 §13.5.6 的固定回答“需要先在平台完成
-Connection 授权”或“Connection 暂时不可用”，不含凭据、安装或许可标识。各模板的 Connection 验收按
-[HLD §11.2](HLD-agent-runtime-M1.md#112-codex-与-connection-接缝验收) 独立进行，一个模板未通过不影响其他模板。
+Connection 授权”或“Connection 暂时不可用”，不含凭据、安装或许可标识。Connection 验收按[授权范围](../prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth)独立进行，原用例见 [HLD §11.2](HLD-agent-runtime-M1.md#112-codex-与-connection-接缝验收)。
 
 **Claude 的进程内 MCP server 与“保持空”。** `mcpServers.connection` 是 `createSdkMcpServer`
 创建的 `type: "sdk"` 实例（`claude-standard-mcp.ts`），实例留在 SDK 所在的 RuntimeHost/Driver 进程，
@@ -4264,7 +4234,7 @@ JSON-RPC id 或 native 字段推导；调用必须按 `prepare → started → c
 屏障，响应丢失、重复发送、确认失败或 close 不确定都封闭当前 native Session，
 unknown WRITE 不得让原生继续推理。缺少任一门禁时能力保持关闭。
 
-**Paseo 原生 stdio 声明点。** 仅对[已选用候选的新绑定](#四模板-paseo-stdio-预览绑定)，
+**Paseo 原生 stdio 声明点。** 仅对[已选用候选的新绑定](#codex-的-paseo-发布与预览)，
 Host 通过固定 Paseo SDK 的会话级 `mcpServers` 声明一个本地 `stdio` 入口，沿用
 [§13.5.6](#1356-标准-oauth-安装供应) 的声明时点和原工具快照。原生 MCP 客户端只启动
 镜像内固定、只读、按摘要核验的字节转接程序。它只在标准输入输出与本会话唯一获准的
@@ -4283,7 +4253,7 @@ Host 通过固定 Paseo SDK 的会话级 `mcpServers` 声明一个本地 `stdio`
   不依赖跨容器读取对端 PID。companion 不签发业务授权，不持有 Connection 材料。
   地址、路径、UID、程序名或自报身份均不能独立授权。工作区、Skill 与工具子进程不能改写
   启动配置、冒启程序取得权限、接管 daemon 或借原生协议管道伪造调用。无法证明隔离时在读取
-  材料和发送前关闭该能力。p3 本次四款实调的通道按[本节末尾](#p3-四款候选的通道核验)核验。
+  材料和发送前关闭该能力。p3 具名 Codex 通道按[本节末尾](#p3-codex-候选的通道核验)核验。
 - **请求归属。** Host 内的 Driver 只接受有界的 MCP 初始化、发现及获准工具调用，按固定协议
   校验帧、工具名、参数 schema、大小、数量与超时。发现只投影批准的声明。每次调用须能从受信
   会话和本次原生请求唯一定位活动的 `RuntimeOriginalExecutionRef`、Paseo Agent、Turn 和
@@ -4307,7 +4277,7 @@ Host 通过固定 Paseo SDK 的会话级 `mcpServers` 声明一个本地 `stdio`
   `confirm` 与 ACK 后才向原生交付已确认的脱敏结果。可能已发送而结果不明、持久确认失败或
   断连后不能核实的操作立即 `block`，封闭后续模型和工具准入，保留原事实，只读核实，不重投。
   按 [§13.2](#132-调用与审计关联) 另核原调用与外部结果。
-  逐模板负例及现场证据见 [Runtime HLD §11.2.1](HLD-agent-runtime-M1.md#1121-paseo-stdio-候选验证)。
+  原多模板负例和取证案例见 [Runtime HLD §11.2.1](HLD-agent-runtime-M1.md#1121-paseo-stdio-候选验证)。
 
 **受保护输入。** Host 从当前经过验证且已持久接受的原执行解析 principal、Agent、
 Conversation、Sandbox、generation 与授权修订，再定位获准安装的 SecretRef。安装的
@@ -4346,27 +4316,21 @@ attach-mode 内存访问及 `pidfd_getfd`：
 第 2 项只保护设置了它的凭据持有进程本身，因此只在该进程所在 Pod 只属于一个 Session 时
 适用（[§10.1.1](#1011-session-owned-sandbox-权威与资源绑定)）。对 Runtime Host，“只属于一个
 Session”只能建立在 Worker 签发、Host 已验证的 scope 上；安装供应 initializer 不是 Host，
-依据见下一段。四个模板的 Session Pod 都由 Worker 签发 Session 级 attestation，Host 的
-scope 为下列之一：Codex `container-boundary` 的 HMAC attestation
-（`apps/agent-runtime-host/src/configuration.ts` 的 `readCodexIsolationMode`）；Claude、
-OpenCode、Pi 的 Session scope attestation（同文件的 `readSessionScopeAttestationV1`，
-Worker 用本 Sandbox 的 service token 以独立 HMAC 域 `agent-infra-session-scope-v1` 签发，
-env 为 `AGENT_INFRA_RUNTIME_SESSION_SCOPE` 与
-`AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION`，不启用任何 Codex 隔离模式，也不能由
-`container-boundary` 的签名冒充）；或 Codex `session-executor` 的绑定。两类 HMAC attestation
-的 scope 都是可打印的 `agentId:sessionId`（Kubernetes 环境变量不能含 NUL，Worker 在
-`apps/platform-worker/src/session-workload-adapter.ts` 写入）；Agent 级路径的 scope 只有
-`agentId`。进程级判定只接受 Session 级 scope：scope 以本 Pod 自己的 `agentId:`（来自
-`AGENT_INFRA_RUNTIME_AGENT_ID`）开头且其后非空，或 `session-executor` 的绑定；Agent 级
-scope 恒不满足。每次读取受保护材料前，另要求该 scope 逐字等于原执行的
-`agentId:sessionId`，`session-executor` 则要求绑定的 Agent、Session 与 generation
-等于原执行。Agent 级 scope、没有 attestation，或普通 env（例如
-`AGENT_INFRA_RUNTIME_SESSION_ID`）都不足以证明，这些情形只能满足第 1 项。
-Session scope attestation 只证明“本 Pod 属于这个 Session”，不替代上述前提核实与每次读取前的
-non-dumpable 回读。Worker 只为非 Codex 的 Session Sandbox 签发它，运行输入带入 Codex 时在写资源前
-拒绝；非 Codex 的 Host 对 scope 与 attestation 只给一半、格式不符、签名不符或没有 service token，一律判为
-配置无效，不降级为较弱的 scope；Codex 的 Host 不读取这组 env，它的 scope 只来自 `container-boundary`
-或 `session-executor`。
+依据见下文。按[签发方](../../apps/platform-worker/src/conversation-deployment.ts)与[Host 装配](../../apps/agent-runtime-host/src/index.ts)实际选择的通道区分证明。
+
+- **Paseo 的 Codex 业务会话**使用 `paseo-sdk-pod`。[Worker](../../apps/platform-worker/src/session-workload-adapter.ts)
+  使用该 Sandbox 的 service token 在独立 HMAC 域 `agent-infra-session-scope-v1` 签发会话证明，
+  投射 `AGENT_INFRA_RUNTIME_SESSION_SCOPE` 和 `AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION`。
+  Host 通过 [`readSessionScopeAttestationV1`](../../apps/agent-runtime-host/src/configuration.ts)核验。
+  这组字段也用于原 Claude、OpenCode 和 Pi 会话。仅有一个字段、格式或签名不符、缺少 service token 时拒绝。
+- **原 Codex Native** 的 `container-boundary` 使用单独的 HMAC 证明，由 `readCodexIsolationMode` 验证。
+  两种证明不能互换。Paseo 路径拒绝同时提供 Native 隔离模式或 executor 绑定。
+  [已停止的独立 executor](../adr/0041-propose-credential-free-codex-session-executor.md#状态)原来另验 Agent、Session 和 generation。
+
+两类 HMAC 证明都使用可打印的 `agentId:sessionId`。进程级判定要求以本 Pod 的 `agentId:` 开头且后缀非空，
+读取受保护材料前还须与原执行的 `agentId:sessionId` 逐字匹配，重验上述前提及 non-dumpable。
+Agent 级就绪检查、缺少证明、普通环境变量（如 `AGENT_INFRA_RUNTIME_SESSION_ID`）不能证明会话归属，
+不能据此采用第 2 项或取得业务授权。
 
 安装供应 initializer 没有 service token，无法验证 attestation，所以不属于上述 Session 级
 scope。它只在 Worker 为 Session Sandbox 创建的 init container 中运行（[§13.5.6](#1356-标准-oauth-安装供应)），
@@ -4396,7 +4360,7 @@ Runtime 不修改节点 sysctl、不提升权限、不接受 env 的保护声明
 跨 Sandbox 共享。当前 token 与 Connection 自身授权仍由服务端逐次验证。安全分类不
 以模型声明或 MCP annotations 为授权；不能确认的副作用按可能有 WRITE 处理。
 
-1. Driver 从受信原生进程的 thread/Turn/callId 映射原 Execution。仅 p3 四款候选按本节的
+1. Driver 从受信原生进程的 thread/Turn/callId 映射原 Execution。仅 p3 具名 Codex 候选按本节的
    请求归属与 p3 通道核验，从 Host 已核对的会话、原执行状态与本次原生请求建立映射。
    均须验证已安装工具及参数 schema；重复相同请求复用原 operation/attempt，
    身份、参数或映射冲突拒绝。
@@ -4425,9 +4389,13 @@ Runtime HLD §11.2 的最终产物、主体/Agent、秘密保护、撤销、确�
 
 ##### p3 四款候选的通道核验
 
-按 [§10.4 的具名范围](#四模板-paseo-stdio-预览绑定) 和
+原四款的通道核验记录保留供追溯。当前仅适用下述 Codex 范围，其他模板的实调不再执行。
+
+##### p3 Codex 候选的通道核验
+
+按 [§10.4 的具名范围](#codex-的-paseo-发布与预览) 和
 [#5810 的已定范围](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810)，
-本次 p3 无需受信 companion 证明原生 PID 与进程实例、原生双向句柄、原生启动门及对端与启动链的绑定，
+仅此 p3 具名 Codex 预览无需受信 companion 证明原生 PID 与进程实例、原生双向句柄、原生启动门及对端与启动链的绑定，
 也无需等强进程归属证明。四个固定发行版的[原核验](https://github.com/AgoraIO-Extensions/agent-infra/issues/5957#issuecomment-7902419824)
 未通过，保留原路径与独立正反例。当前通道核验仅确认实际装配、会话关联与功能往返。
 不能据此排除同一会话的非预期进程参与本地传输、干扰原协议或冒充发送方，不得把进程或管道独占
@@ -4442,10 +4410,10 @@ Host 从 Worker 已验证的部署、Session scope 和原执行授权核对实�
 额外权限、上游补丁或其他 Driver 兜底。
 
 实际调用模型的 Turn 按 [§11.6 的完整接收判据](#模型请求的完整接收) 核对原模型尝试的完整请求与
-同次响应。按能力合同无模型调用的操作核对原生效果及原 Execution 的零模型调用证据，逐模板取证见
+同次响应。按能力合同无模型调用的操作核对原生效果及原 Execution 的零模型调用证据。原验证案例见
 [Runtime HLD §11.2.1](HLD-agent-runtime-M1.md#1121-paseo-stdio-候选验证)。
 按真实原生请求核实本次调用与原操作的唯一对应，并分别核实原生受理、Skill 字节校验、实际加载及外部结果。
-模型或工具自报不能补齐缺证。Skill 加载缺证时沿 §11.4 保留未核实及已确认的调用结果。
+模型或工具自报不能补齐缺证。Skill 加载缺证时沿 §11.4 保留未核实及已确认的调用结果，不签收加载和生效。正式切换不得借用本节例外。
 
 #### 13.5.5 受保护安装交付
 
@@ -5000,10 +4968,10 @@ refresh/revoke 开始前先持久封闭旧 publication；仅在远端 revoke 确
 会话中完成本人授权并写入许可后，该会话后续的 Connection 调用即可使用，不要求新开会话。工具在
 Thread 开始时就已声明，此后只有可用性随许可变化，所以不热改已有 Thread 工具快照。取舍见
 [ADR-0048](../adr/0048-declare-dynamic-connection-tools-at-thread-start.md)。本段以 Codex
-Driver（`thread/start`、`item/tool/call`）为写法基准。其余 Driver 和四模板预览候选在各自会话级声明点
+Driver（`thread/start`、`item/tool/call`）为写法基准。其余已配置的 Driver 和受控预览候选在各自会话级声明点
 （见 §13.5.4）按同一规则在会话开始时声明部署批准的工具，之后只有可用性随许可变化，并复用同一
 reader 接缝、固定的“需要授权/暂不可用”结果和撤销规则。Pilot 范围见
-[Platform PRD §9](../prd/PRD-agent-platform-M1.md#9-connection-集成)，其余三个模板各自按本节验收。
+[Platform PRD §9](../prd/PRD-agent-platform-M1.md#9-connection-集成)，不能将其他模板的历史验证作为 Codex 授权。
 
 - **工具声明。** 部署批准的动态发布合同另含每个工具在 Thread 开始时声明的完整定义（名称、说明、
   输入 schema），与合同的 `tools` 一一对应。Worker 只为当前已有已核实 Owner 手工关联的 Agent，
@@ -5587,7 +5555,7 @@ export fixture 均不足以证明这些结果。生产安装及联合验收分�
 ### 14.2 企微
 
 企微 Adapter 位于平台侧，绑定体验以[平台 PRD §10.2](../prd/PRD-agent-platform-M1.md#102-渠道绑定)为准。
-平台只为四个标准模板和通过 Generic ACP 验证的 `platform-adapter` 自定义 Agent 创建企微绑定；
+平台只为标准模板和通过 Generic ACP 验证的 `platform-adapter` 自定义 Agent 创建企微绑定；
 `self-managed` Agent 的绑定请求在保存前拒绝。
 
 #### 14.2.1 配置与凭证
@@ -5664,7 +5632,7 @@ Agent 投影的 `channels[].status` 只列出当前配置修订已配置的企�
 托管配置会话不再有效、不属于该 Agent 或渠道类型、连接事实不唯一或认证失败时一律 `failed`。
 其他 Agent 或旧绑定引用的连接不参与；状态只用于展示，不替代绑定与授权检查，也不返回机器人 ID、会话、持有者或租约。
 群聊、线程和附件映射由 Channel 层负责，RuntimeHost/Driver 不感知企微身份或自行改变映射。
-四个标准模板和通过 ACP 验证的自定义 Agent 使用同一执行链路；Web 与企微会话不合并。
+标准模板和通过 ACP 验证的自定义 Agent 使用同一执行链路；Web 与企微会话不合并。
 
 #### 14.2.3 媒体
 
@@ -5778,7 +5746,7 @@ Agent 投影的 `channels[].status` 只列出当前配置修订已配置的企�
 
 ### 15.2 Connection DB 主要实体
 
-Connection DB 保存自己的用户/应用及客户端身份、授权、Provider/Action、个人/公司 Connection、外部账号与凭证、OAuth 状态、外部调用/效果、恢复记录和审计。具体实体与事务由 Connection HLD 定义，不保存 Platform policy revision/fence。
+Connection DB 保存自己的用户/应用及客户端身份、授权、Provider/Action、个人/公司 Connection、外部账号与凭证、OAuth 状态、外部调用/效果、恢复记录和审计。具体实体与事务由独立 Connection 仓库维护，不保存 Platform policy revision/fence。
 
 ### 15.3 跨系统一致性
 
@@ -5820,7 +5788,7 @@ Connection DB 保存自己的用户/应用及客户端身份、授权、Provider
 - 新文件 API 和 File Grant 使用独立 V1 Schema、生成的 JSON Schema/OpenAPI 与客户端；不改写既有 Browser、RuntimeHost、Execution Grant 或 `result.file` V1 的含义。后续消费者通过 `fileId` 复用已有附件引用/事件，不能手写第二套文件 DTO；Worker 持久化 `result.file` 前必须核对同一执行中已确认的 `available` 结果记录；事件 `name`、`mediaType`、`sizeBytes` 必须与该记录一致，Runtime 返回值不能成为第二元数据权威，不一致拒绝持久化。
 - 正式文件与引用按部署数据政策保留，停止、重启、升级和停用不删除合法历史。平台不新增产品级保留期限、用户删除或导出能力。上传期限、临时访问期限和对账批量是部署资源限制，不能作为正式文件保留策略。
 - 对账持久记录处理游标与重试状态，有界处理过期意图、失败对象及本部署文件命名空间中的孤立对象；删除须在状态检查后限定到目标版本，重试不影响其他对象。写入与清理通过状态和租约隔离；清理失败保留 `deleting` 并有界重试。对象写入最晚期限及未完成写入的收敛窗口结束前不遗忘其记录，迟到写入须再次核实清理。
-- 文件服务本身提供 Worker/RuntimeHost 的访问生产者与数据面契约。Driver 文件交换按 15.4.4，企微媒体映射按 §14.2.3；四模板文件 E2E 完成前不能宣称已交付。
+- 文件服务本身提供 Worker/RuntimeHost 的访问生产者与数据面契约。Driver 文件交换按 15.4.4，企微媒体映射按 §14.2.3；文件能力须在目标部署完成相应 E2E 后才能声明交付。
 - Web 对话的结果文件预览是文件数据面之上的受控消费者：读取仍须先取得当前 File Grant，再使用一次性内存 Blob，不能把对象地址或 Grant 放入 URL、消息正文或持久化状态。文本、图片、PDF 与统一 diff 可在有界大小内预览；静态 HTML 只能在不授予 `allow-same-origin` 的 sandbox iframe 中预览。媒体类型、大小、内容无法确认或超出预览上限时只显示下载。预览读取失败、撤权、跨主体/Session 和会话失效必须与下载一样拒绝且不泄漏对象存在性。
 - Web 结果文件卡应显示预览、下载和状态反馈；统一 diff 至少显示文件范围与增删统计。上传控件可以对当前获准的图片提供本地临时缩略图，但缩略图只来自用户选择的 File 对象，上传和消息绑定仍走本节正式 File Grant。模型正文中的图片 URL 不进入浏览器加载路径，唯一例外是 15.4.4 的 `sandbox:` 引用：它与同一执行中已确认结果文件的 `workspaceReference` 匹配时，经当前 File Grant 读取内存 Blob 后显示。外链只允许安全 HTTPS，并拒绝凭证和危险协议。
 
@@ -5828,12 +5796,12 @@ Connection DB 保存自己的用户/应用及客户端身份、授权、Provider
 
 #### 15.4.4 会话 Sandbox 文件交换
 
-本节规定四个标准模板在 Session Sandbox 内交换附件和结果文件的方式。通过 ACP 验证的 `platform-adapter` 自定义 Agent 只适用下文“契约与 ACP”中的 ACP 块映射，附件仍按其协商的 ACP 能力传递。决策与取舍见 [ADR-0032](../adr/0032-sandbox-file-exchange-and-wecom-media.md)，各 Driver 的映射见 [Runtime HLD 8.5.5](HLD-agent-runtime-M1.md#855-会话-sandbox-文件交换)。15.4.1–15.4.3 的授权、数据面和 Store 核对规则不变。
+本节规定标准模板在 Session Sandbox 内交换附件和结果文件的方式。通过 ACP 验证的 `platform-adapter` 自定义 Agent 只适用下文“契约与 ACP”中的 ACP 块映射，附件仍按其协商的 ACP 能力传递。决策与取舍见 [ADR-0032](../adr/0032-sandbox-file-exchange-and-wecom-media.md)，各 Driver 的映射见 [Runtime HLD 8.5.5](HLD-agent-runtime-M1.md#855-会话-sandbox-文件交换)。15.4.1–15.4.3 的授权、数据面和 Store 核对规则不变。
 
 附件物化：
 
 - Driver 只通过 FileBridge 的 `readInput` 读取本次 Grant 精确列出的附件。
-- 读取被平台明确拒绝时（交换或数据面返回 4xx，408、429 除外），若拒绝发生在原生副作用和该操作的 Driver 持久记录之前，RuntimeHost 持久化不可重试的 `RUNTIME_FILE_INPUT_REJECTED`，只有 submit V2 及以上返回该结果。Worker 按 [Runtime HLD 8.1](HLD-agent-runtime-M1.md#81-消息与命令幂等) 中“初始 Execution 在 Runtime 明确接受前失败”的规则，把本次 Execution 收敛为失败，并在同一事务内终结其待处理的补充指令与 stop，会话保持可用。读取失败但不是明确拒绝时（超时、断连、5xx、响应无法解析），若失败发生在原生提交点和该操作的 Driver 持久记录之前，Driver 声明本次 Turn 未提交，RuntimeHost 持久化可重试的 `RUNTIME_TURN_NOT_SUBMITTED`，Worker 按 [§12.2](#122-可靠性规则) 重提或明确失败；无法排除已有副作用时保持“接受结果不确定”，不推断为失败。
+- 读取被平台明确拒绝时（交换或数据面返回 4xx，408、429 除外），若拒绝发生在原生副作用和该操作的 Driver 持久记录之前，RuntimeHost 持久化不可重试的 `RUNTIME_FILE_INPUT_REJECTED`，只有 submit V2 及以上返回该结果。Worker 按[初始 Execution 在 Runtime 明确接受前失败](HLD-agent-runtime-M1.md#81-消息与命令幂等)处理，把本次 Execution 收敛为失败，并在同一事务内终结其待处理的补充指令与 stop，会话保持可用。读取失败但不是明确拒绝时（超时、断连、5xx、响应无法解析），若失败发生在原生提交点和该操作的 Driver 持久记录之前，Driver 声明本次 Turn 未提交，RuntimeHost 持久化可重试的 `RUNTIME_TURN_NOT_SUBMITTED`，Worker 按 [§12.2](#122-可靠性规则) 重提或明确失败；无法排除已有副作用时保持“接受结果不确定”，不推断为失败。
 - 写入位置为当前 Conversation 工作区的 `.agent-infra/attachments/<ref>/<name>`：
   - `<ref>` 取 fileId 的 SHA-256 前 16 位十六进制。
   - `<name>` 只保留 basename，去掉控制字符、路径分隔符和开头的点，不超过 255 字节。
@@ -5993,7 +5961,7 @@ RPC 请求、Connection 或 Browser 绑定。此类事实从真实开始观察�
 生成的 JSON Schema/OpenAPI 只声明固定可选字段；工具类别、阶段与中介字段之间的约束仍由接收端
 Zod 和 Core 语义校验执行，不能以生成产物校验成功替代上述校验。
 
-四个标准模板必须验证实际模型/工具调用采集，不能以整体 Turn 耗时代替模型耗时。自定义 Agent 只报告已验证能力；缺失、无法确认、不支持与失败是不同结果，不能填成成功、零耗时或零 Token。重连、重放与恢复按稳定事实标识去重，合法的新尝试独立记录。
+所验模板必须验证实际模型/工具调用采集，不能以整体 Turn 耗时代替模型耗时。自定义 Agent 只报告已验证能力；缺失、无法确认、不支持与失败是不同结果，不能填成成功、零耗时或零 Token。重连、重放与恢复按稳定事实标识去重，合法的新尝试独立记录。
 
 调用方的执行详情从平台业务事件读取，按 PRD 展示受理、等待、执行、模型/工具和结果阶段；技术组件、主机与依赖定位属于运维后端。详情与结果内容使用原任务权限。日志、指标和 Trace 仅含必要元数据及脱敏错误，不含任务/Eval 正文、附件、思考、调用证明或凭证。
 
@@ -6111,7 +6079,7 @@ API/Worker 的外部操作在调用前保存意图；RuntimeHost/Driver 的平�
 Evaluation 是 `platform-core` 内部模块，API 提供管理与查询，Store 保存权威业务数据，Worker 消费持久工作项。Web 提供数据集/实验/逐例对比/人工复核入口，对话或任务详情提供主动反馈；不新增 Eval 服务、通用评测框架或固定厂商依赖。产品闭环和评分维度以 [Eval PRD](../prd/PRD-agent-platform-M1.md#15-模型质量评估与效果分析) 为准。
 
 - **版本与数据：** 数据集保存获授权样本的输入、必要上下文、任务类型及预期结果/判定标准；修改生成新版本。实验固定数据集/标准版本、基线/候选及评分器版本，每例引用实际 Execution、实际模型、模板/镜像、非敏感配置版本和工具环境。请求的版本与实际执行版本不能混同；条件变化或随机性影响须可见，不可比样本不能冒充同条件排名。
-- **任务复用：** 每例通过现有 Dispatch/Conversation/Execution 执行，拥有独立任务引用，默认隔离样本上下文；使用原发起主体的当前 Agent 使用权和独立数据权限，模型调用使用 Agent 默认 Relay Key 并标明费用归属，不能借 Worker 身份、Owner 或责任人身份访问其他任务。取消、查询与恢复复用任务用例，Connection 调用仍需独立授权。四模板必须验证；模板版本对比由平台受控测试配置执行，不赋予 Owner 锁定生产旧模板的能力。
+- **任务复用：** 每例通过现有 Dispatch/Conversation/Execution 执行，拥有独立任务引用，默认隔离样本上下文；使用原发起主体的当前 Agent 使用权和独立数据权限，模型调用使用 Agent 默认 Relay Key 并标明费用归属，不能借 Worker 身份、Owner 或责任人身份访问其他任务。取消、查询与恢复复用任务用例，Connection 调用仍需独立授权。评测范围见[平台 PRD §15](../prd/PRD-agent-platform-M1.md#15-模型质量评估与效果分析)。模板版本对比由平台受控测试配置执行，不赋予 Owner 锁定生产旧模板的能力。
 - **评分与复核：** Worker 执行版本化确定性规则或获授权模型评分工作项，人工评分/复核经同一 Core 保存独立结论；评分理由、来源、评分模型与 rubric 版本可追溯。模型评分复用 Agent 默认 Relay Key、获准模型目录与受控请求能力，不扩展 Runtime 传输协议或另建模型路由；Key 无权调用时评分失败并提示费用归属。任务业务失败、评分器故障、缺失和不适用独立保存，评分重试只重跑评分，不重放业务任务。
 - **分析与反馈：** 汇总和逐例对比使用相同样本/标准，展示分母、已评分数、缺失/错误及可比覆盖；耗时和 Token 取实际采集值。历史结论保留，新样本/标准以新版本重跑。反馈仅由提交主体对自己的任务主动提交有用/无用和问题分类，绑定实际模型/配置/时间；单独统计数量、反馈率和分布，未反馈不作成功，反馈不混入离线通过率。
 - **内容与授权：** 样本、输出、评分理由与实验明细走独立 Eval 用途授权和受控存储，不进入遥测/审计。线上正文禁止自动导入，实际材料须获明确 Eval 用途授权并脱敏；原任务访问权不替代该授权。获授权 Owner 可访问允许的评测数据与反馈汇总，不能因此读取其他主体原会话。评分端点与数据用途需获准，工具使用受控测试账号/环境/响应，不自动重放线上写操作。
@@ -6393,7 +6361,7 @@ query_too_large，不能截断后给出部分反馈率。私有 API 的 `evaluat
 | 分析与反馈 | 消费实际版本/评分/执行事实；验证分母、缺失、错误、不可比数据，以及本人反馈和独立反馈率 |
 | 协议与页面 | 生成 Client、正式 HTTP 与现有 Eval 页面贯通上述用途；审计消费者验证元数据而非正文，跨主体、恶意游标、撤权与故障均有负例 |
 
-文档与受控回归完成不等于 Eval 完整交付。正式验收仍须对四个标准模板运行获授权固定集中的回答与
+文档与受控回归完成不等于 Eval 完整交付。Eval 验收须对纳入评测的标准模板运行获授权固定集中的回答与
 受控工具样本，以两组模型/配置完成实验、三类评分/复核及新版本再跑，记录准确源码、镜像、实际版本、
 命令、结果和限制。任一 lane 或真实矩阵缺失均保留为未完成，不用反馈功能、Fake 分数或空态页面代签。
 
@@ -6608,12 +6576,12 @@ query_too_large，不能截断后给出部分反馈率。私有 API 的 `evaluat
 - 登录覆盖受信 issuer、audience、PKCE、nonce、一次性 state 和 UserInfo 主体校验，覆盖旧账号保权、新账号普通角色、绑定冲突拒绝及两入口并发首次使用。后通道登出覆盖无效签名、重放、同主体多会话失效、其他主体隔离和普通登出后任务继续。验证 Helm 管理员配置精确匹配。IdentityContext 负向测试覆盖签发方、audience、签发/过期时间、context ID、keyVersion、部署身份绑定和重放。企微覆盖无网页登录首次使用、目录过期或不完整、员工关联异常和平台禁用后拒绝。
 - Platform Secret 负向测试覆盖 API 进程无解密私钥、非 CSPRNG/错误长度、重用 DEK/nonce、DEK fingerprint 冲突、失败重试复用加密材料、非 canonical AAD、跨 Agent/Secret ID 调换 ciphertext 或 wrapped DEK、错误 `wrappingAlgorithmVersion`/`wrappingKeyVersion`、AEAD 认证失败、原地更新被引用的 Kubernetes Secret、候选 Workload 引用错误版本化名称、Worker 在创建 Kubernetes Secret 前后或观测 Workload 前后崩溃，以及 Agent/Secret/config revision/Workload UID/generation/fence 任一 stale 值试图激活候选版本；任何路径都不能泄露明文、改变旧 Workload 的 active Secret、错误提升 active 或提前回收旧版本。
 - Model Contract 负向测试覆盖目录外 Base URL、Relay Key 被当普通字段读取/返回、个人与 Agent 默认 Key 跨主体/Agent/Execution/渠道用途复用、旧 V2/V3 静态 Key 接纳新执行、模型或 reasoning 未获 Owner 允许，以及 Runtime capability 验证失败；浏览器与普通使用者响应中不得出现 Key 或 Secret 明文。`/v1/models` 可见不算真实调用成功。
-- Agent Runtime Contract 和 Conformance Suite 实现 [Agent Runtime M1 HLD 验证矩阵](HLD-agent-runtime-M1.md#11-验证)，工程 Spec 不重复维护用例清单。
+- Agent Runtime Contract 和 Conformance Suite 依据[运行契约](../../packages/contracts/src/runtime/)和对应 AC 验证，参考 [Runtime HLD 历史矩阵](HLD-agent-runtime-M1.md#11-验证)。
 - Agent 配置契约验证标准模板拒绝 Registry 未声明的 env/Secret、Owner 输入不能覆盖平台模型配置、自定义镜像接受非保留前缀的任意 K/V。
 - OpenConnector Adapter 运行固定来源、三项 GitHub Action、OAuth scope、repository allowlist、凭证隐藏和跨 scope 拒绝测试。
 - 用户/应用 API 契约覆盖可信主体、凭证范围/失效、独立初始授权、创建受理后部署失败仍可管理、跨主体及 Owner/责任人越权拒绝、仅有凭证管理权时签发/轮换/交付不能取得应用凭证、SSE 撤权关闭；Runtime Grant 或 workload 身份不能充当 Connection 凭据。
 - 直连关联契约验证真实调用与原执行的绑定、伪造关联拒绝和两侧独立查询权限；覆盖同一主体/Agent 下不同任务的真实调用引用调换、响应丢失与核实重试，不以相同调用方字符串或可转交的真实引用证明关联。
-- Connection 的直连身份、Grant、外部执行、幂等/未知结果、撤销和审计测试由其 HLD 验证矩阵维护；未知写操作不得自动重发。
+- Connection 的直连身份、Grant、外部执行、幂等/未知结果、撤销和审计测试按 [Connection PRD](../prd/PRD-connection-M1.md#10-首个-github-pilot-验收)和[各自范围](TEST-connection-provider-conformance.md)验证。未知写操作不得自动重发。
 
 ### 19.3 集成测试
 
@@ -6632,7 +6600,7 @@ Playwright 覆盖：
 
 - 申请、撤回、审批、创建、停止、重启和停用。
 - Owner、范围、每日完整企微目录快照及账号禁用；组织变化按最新快照生效且最多延迟一天，管理员禁用立即生效。平台对话页、平台托管渠道和平台身份入口须按当前结果撤权，确认撤权后平台中止仍可中止的活跃 Execution。
-- 四个标准模板分别用真实镜像、Driver、Relay 模型链路验证就绪和可申请状态，再验证平台 Web、API 真实任务、企微、模型切换、附件、独立 Connection 和长任务恢复；逐一验证实际模型/工具事件和完整 Trace，不以总任务耗时冒充模型耗时。
+- 按[模板验收](../prd/PRD-agent-platform-M1.md#10-模板验收)验证真实镜像、运行绑定、模型、原生命令与带参 Skill。Web、API、企微、文件、Connection 和恢复各在获准目标核实，实际模型与工具事件不能用总任务耗时代替。
 - 标准模板用两名使用者的不同个人 Key 及 Agent 默认 Key 验证 Web、企微、个人 API、应用 API 和 Eval 的费用主体；覆盖 Key 缺失、过期、额度不足不回退，模型可见但无权调用，Key 替换后旧执行固定原版本、新执行使用新版本，Relay 撤销、Worker/Pod 重启恢复及跨用户/Agent/Execution 负向隔离。
 - 用户和应用分别 API 创建/启动/停止/重启、提交/查询/订阅/取消任务；无审批且初始授权和 Owner 归属正确，应用不继承责任人权限。审计 API 与基础管理页按条件查询，跨主体和两侧管理员越权拒绝。
 - 同一获授权固定集含回答和受控工具样本，以两组模型或配置真实运行；查看汇总/失败样本、规则/人工/模型评分与独立复核，修订后再跑并保留历史。线上反馈独立汇总，评分失败/缺失不算通过，Eval 内容及真实材料用途授权有负向验证。
@@ -6682,7 +6650,7 @@ CI 仍验证构建出的镜像、不可变 image ID、Runtime probe、Web smoke�
 
 ### 21.2 发布
 
-- 每个部署单元生成独立镜像并推送部署批准的 OCI Registry；`connection-web` 与 `connection-api` 分别构建，但通过同一批准 origin 路由。
+- 本仓库各部署单元按[镜像发布入口](../../.github/workflows/publish-images.yml)构建。`connection-web` 与 `connection-api` 由独立 Connection 仓库构建和发布，通过同一批准 origin 路由。
 - 镜像按 Commit SHA 和不可变 Digest 部署。
 - Web 和 `platform-api` 可以由部署环境独立发布；Helm 管理 Kubernetes 中的平台部署单元，Agent Workload 只由 `platform-worker` 通过 KubernetesRuntimeAdapter 调谐。
 - 数据库迁移使用独立 Job，先执行向后兼容迁移，再发布应用。
@@ -6692,7 +6660,8 @@ CI 仍验证构建出的镜像、不可变 image ID、Runtime probe、Web smoke�
 #### 21.2.1 正式 lane 发布流程
 
 正式生产 lane 的 namespace/release、chart Secret 归属和迁移顺序遵循[§4.1.1 正式 Helm-native 部署单元](#411-正式-helm-native-部署单元)。
-生产发布由派单提交的执行器编排，部署 chart 取所选 App 源提交，values 来自部署仓库的环境数据与渲染输出。
+[平台试点与旧生产链](SPEC-ai-native-development-workflow.md#部署目标与授权)使用同一安装，发布入口和配置来源不同。
+以下记录旧生产链。派单提交的执行器负责编排，部署 chart 取所选 App 源提交，values 来自部署仓库的环境数据与渲染输出。
 各命令加载的模块和私有入口例外见[工作流 Spec §10.3「源码传输」](SPEC-ai-native-development-workflow.md#103-生产部署执行器)，
 决策见 [ADR-0069](../adr/0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md)。执行器先完成目标 cluster、namespace
 标签、release/CAS、镜像 Digest、迁移历史和 hooks 的检查，再按 [§4.1.1](#411-正式-helm-native-部署单元) 的 Helm 参数与 hooks 约束升级
@@ -6700,14 +6669,12 @@ CI 仍验证构建出的镜像、不可变 image ID、Runtime probe、Web smoke�
 
 生产安装与升级按 chart 声明在应用 rollout 前执行 Platform 与 Directory 迁移 hooks。
 升级失败由 Helm 的 `--atomic` 恢复该 release 的上一版；owner 仍须回读 release、Pod、镜像、配置 Secret UID/RV 和迁移状态，不能把
-rollback 当作旧 lane 数据恢复。当前 lane 的 A1 数据不进入新 release，旧 lane 停用后的 3–7 天保留窗口由单独的
-下线流程负责。任何需要生产 host、DNS、外部 Connection 或业务验收的步骤都属于现场 owner 门禁，不由源码 PR 代签。
+rollback 当作数据库恢复或再次执行[历史环境切换](../adr/0044-helm-native-agent-infra-deployment-unit.md)的依据。任何需要生产 host、DNS、外部 Connection 或业务验收的步骤都属于现场 owner 门禁，不由源码 PR 代签。
 
 如果旧 Worker 无法安全接管新版持久状态，部署 owner 先发布可读取并处理该状态、但默认不写入该状态的兼容版本。
 兼容版本通过健康检查后，下一次 Helm 升级才能启用写入，且 `--atomic` 的回退目标仍须能处理已经提交的新版状态。
 证书调谐及不兼容路由的保留状态采用这一顺序。手动回退到兼容版本之前的版本时，由 owner 先停用受影响的 Agent，
-回读其停用与 fence 收敛后再回退。具体步骤见部署手册的升级与回滚章节；该章节迁入本仓库 `deploy/ack/` 之前
-位于私有 Helm 部署手册。
+回读其停用与 fence 收敛后再回退。旧链操作见[升级与回滚说明](../../deploy/ack/PRODUCTION-DEPLOY.md#回滚前置核对)。
 
 ##### Codex SDK Session 首次跨版本升级
 
@@ -6758,7 +6725,7 @@ Agents Anywhere 的 HCI 部署由供应方在私有 helm 仓库独立维护，�
 
 ## 22. 实施顺序
 
-本节只定义依赖顺序，不替代后续实施计划。
+下列顺序记录原架构规划。实际排期和依赖按[工作流 §5.4](SPEC-ai-native-development-workflow.md#54-依赖)核对。
 
 1. **工程底座：** monorepo、wire contracts、单一 `platform-core`、用例级 Store ports、部署边界 Fake、数据库迁移、可观测性和 CI。
 2. **Agent 生命周期与 API 身份：** Web 申请审批、用户/应用与凭证、API 直接创建及显式授权、OCI Digest、Secret 修订、Worker 调谐和状态展示。
@@ -6780,20 +6747,20 @@ Agents Anywhere 的 HCI 部署由供应方在私有 helm 仓库独立维护，�
 | 模型/工具采集与审计被混为尽力日志 | 真实操作边界采集；必要审计先持久化，遥测导出故障独立报告 |
 | Eval 分数掩盖缺失或数据越权 | 版本与可比覆盖可追溯，执行/评分失败分开，业务内容独立用途授权 |
 | 自定义镜像的入口或能力声明不真实 | 使用最小 OCI Runtime Manifest；创建和升级时验证健康检查与 ACP capability；无有效交互入口则拒绝 |
-| 原生 Runtime 的 Session 与事件语义不同 | 只维护四个固定 Adapter 和 Generic ACP；用统一 Conformance Suite 验证恢复、去重与并发，不建设动态协议矩阵 |
+| 原生 Runtime 的 Session 与事件语义不同 | 按实际绑定维护固定 Adapter 和 Generic ACP；用统一 Conformance Suite 验证恢复、去重与并发，不建设动态协议矩阵 |
 | 平台与 Connection 无分布式事务 | 使用稳定 ID、幂等键、状态机和审计关联；停用与撤销在权威系统即时拒绝 |
 | 全 TypeScript 单仓库形成耦合 | 平台与 Connection 使用独立 core、store、数据库和部署单元；共享仅限契约与基础设施模块 |
 
 ## 24. 架构验收
 
-工程架构完成 M1 的最低标准：
+本节列出 M1 架构的通用验收目标。实际发布按[1.0 模板范围](../prd/PRD-agent-platform-M1.md#4-标准模板)和目标环境的 AC 取证。
 
 1. 两份 PRD 的上线验收场景均有对应模块、接口和自动化测试入口。
 2. 浏览器、API 调用方、Agent 和模型不能伪造用户/应用、Connection 或组织身份完成越权，Owner/责任人不能读取或取消他人任务。
 3. Agent 停止、重启、升级和平台进程重启后，配置、历史、附件引用和授权关系不丢失。
 4. Web 断线或离开页面不影响已提交长任务，返回后可以按游标恢复状态。
-5. Codex、Claude、OpenCode 和 Pi 通过统一 Runtime Conformance Suite；Generic ACP 自定义镜像无需新增 Adapter 即可使用平台入口。
-   四个标准模板还须分别有真实镜像、Driver 与 Relay 模型链路证据；未就绪项显示原因且不可申请。标准模板 Key 按 Web/企微/个人 API 个人、应用 API/Eval Agent 默认用途和受理版本隔离，不能从旧 Pod 静态凭证恢复。
+5. 标准模板按实际绑定运行 Runtime Conformance Suite。1.0 的新会话须证明使用 Paseo 内置 Codex 及[原生命令和 Skill 效果](../prd/PRD-agent-platform-M1.md#10-模板验收)。Generic ACP 自定义镜像按独立准入验证平台入口。
+   所验模板须有真实镜像、Driver 与 Relay 模型链路证据。未就绪项显示原因且不可申请。标准模板 Key 按 Web/企微/个人 API 个人、应用 API/Eval Agent 默认用途和受理版本隔离，不能从旧 Pod 静态凭证恢复。
 6. Pod 重启恢复原 Runtime Session；恢复失败时只有原 Conversation 保持不可用，不静默创建新 Session，其他 Conversation 和 Agent 服务保持正常。
 7. 自有交互入口只使用 `platform-worker` 发布的网络入口；自有身份入口由 Agent 服务端鉴权，平台身份入口不能绕过可信 IdentityContext 与 Agent 范围校验；其会话不进入平台历史。
 8. 首个受监督 GitHub Pilot 使用两个测试 Principal、两个专用账号和一个受控 private 仓库完成 Direct MCP OAuth、Consumer/Actor Grant、三项 Action、真实 PR、幂等、审计和撤销；Connection 独立身份与 Grant 任一失败都拒绝调用，伪造关联不成立且两侧审计分别鉴权查询，结果只适用于具名环境和固定镜像。
@@ -6801,7 +6768,7 @@ Agents Anywhere 的 HCI 部署由供应方在私有 helm 仓库独立维护，�
 10. Web、API、Worker、RuntimeHost 和 Delivery 只通过版本化 Contract 与窄 Port 汇合；架构测试阻止应用入口、Drizzle/Kubernetes 对象和部署产品类型进入 `platform-core` 或 wire contracts。
 11. Web/API 位置无关，只有 Kubernetes Workload Plane 中的 Worker 持有 namespace-scoped Kubernetes authority；部署在现代 GA API 上通过生命周期、安全和失败恢复验证。
 12. 用户/应用 API 无审批完成创建与初始授权、启动/停止/重启、任务受理/查询/订阅/取消；同会话串行、等待有界、幂等稳定，凭证失效与主体撤权各按产品规则生效。
-13. 四模板有真实模型/工具观测与任务关联，采集缺失和故障如实呈现；运行后端覆盖服务/任务/依赖并验证告警，恢复不重复计数。
+13. 所验模板有真实模型/工具观测与任务关联，采集缺失和故障如实呈现；运行后端覆盖服务/任务/依赖并验证告警，恢复不重复计数。
 14. 审计 API 与基础管理页完整覆盖治理、执行和 Eval；必要审计与状态可靠保存，外部意图先记录，查询故障不显示空结果，记录不随 Trace 采样丢失。
 15. 固定集基线/候选真实对比，支持规则/人工/模型评分、逐例分析、复核和新版本再跑；分母/覆盖/评分故障及独立反馈可见，Eval 用途授权与数据生命周期有正负向验证。
 16. Builder 仅通过现有对话式 Web 和 Connection 授权工作；仓库已有 CI 或用户自己的流程提供镜像，平台按不可变 Digest 和受限多服务资源描述准入。平台固定入口、NetworkPolicy、规格档位和服务端资源身份；不支持的资源、核心能力缺失或证据不足时拒绝发布，真实资源和就绪检查通过后才能宣称验收。
@@ -6814,10 +6781,11 @@ Agents Anywhere 的 HCI 部署由供应方在私有 helm 仓库独立维护，�
 - TypeScript Kubernetes 调谐器的测试与值班责任是否可接受，部署是否提供受支持的现代 Kubernetes capability baseline。
 - OpenConnector 固定 allowlist Kernel 的维护归属、来源验证和必要时建立最小 Fork 的批准方式。
 - 部署的 IdentityAdapter、ImageRegistryAdapter、ModelCatalogAdapter、对象存储、加密公钥/Worker-only 解密 keyring 注入和企微 Adapter 是否满足本文 conformance。
-- Codex 采用官方 upstream release provenance；普通官方路径不强制假设私有 vendor barrier。Sandbox 内原生工具与部署批准的原生出网按 [§10.14](#1014-标准模板-session-sandbox-原生工具) 默认启用，执行前屏障只用于平台中介调用（[ADR-0031](../adr/0031-enable-native-tools-inside-session-sandbox.md)）。依赖已停用边界的私有 FD callback、Connection bootstrap/recovery 按 §11.2 拒绝；历史操作的持久屏障约束继续适用。不恢复第三方源码补丁、vendor builder、派生二进制或下载编译流程。该纠偏以 [#678](https://github.com/AgoraIO-Extensions/agent-infra/issues/678) 的已确认架构方向为依据，具体实现仍须走独立评审。
-- Runtime callback/client 的准备契约与真实 Connection 接入按 [§13.2](#132-调用与审计关联) 分别验收；不得以准备层通过替代 Connection HLD 的独立授权门禁。
+- Codex 采用官方 upstream release provenance；普通官方路径不强制假设私有 vendor barrier。Sandbox 内原生工具与部署批准的原生出网按 [§10.14](#1014-标准模板-session-sandbox-原生工具) 默认启用，执行前屏障只用于平台中介调用（[ADR-0031](../adr/0031-enable-native-tools-inside-session-sandbox.md)）。依赖已停用边界的私有 FD callback、Connection bootstrap/recovery 按 §11.2 拒绝；历史操作的持久屏障约束继续适用。不恢复第三方源码补丁、vendor builder、派生二进制或下载编译流程。该纠偏以 [#678](https://github.com/AgoraIO-Extensions/agent-infra/issues/678) 的已确认架构方向为依据，涉及架构的变更保留实施前的独立架构评审。
+- Runtime callback/client 的准备契约与真实 Connection 接入按 [§13.2](#132-调用与审计关联) 分别验收；不得以准备层通过替代[独立授权检查](../prd/PRD-connection-M1.md#6-principalconsumer-与授权)。
 
-产品行为或 M1 范围变化先更新 PRD。任何改变部署单元、权威数据归属、身份传递、Secret 模型、Kubernetes Workload Plane、Connection 授权、RuntimeHost 或 Agent Runtime Contract 的修改先更新工程 Spec；同时满足难以逆转、存在真实权衡、未来读者会疑惑时新增 ADR。OpenAPI/SSE breaking change 必须版本化并通过兼容评审。数据库表、索引、UI 结构和 Adapter 内部算法通过普通 Issue/PR、migration 与测试演进，不默认创建 ADR。
+产品与工程变更按[文档依据](../../AGENTS.md#source-of-truth)和[工程基线](../../AGENTS.md#engineering-baseline)处理。
+OpenAPI/SSE breaking change 必须版本化并通过兼容评审。数据库表、索引、UI 结构和 Adapter 内部算法通过相应 Issue、PR、迁移与测试演进。
 
 ### Connection v2 登记 Owner 事实读取
 

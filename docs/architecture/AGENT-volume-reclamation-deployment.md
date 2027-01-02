@@ -1,7 +1,9 @@
 # 已停止标准模板 Agent 的数据卷回收
 
-部署负责人按[工程 Spec §10.1](SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)操作。
-使用已部署版本的 `dist/agentVolumeReclamation.mjs`，提供明确的 `KUBECONFIG`、
+先确认[目标与授权](SPEC-ai-native-development-workflow.md#部署目标与授权)。本页只涉及停止的 Agent 级数据卷。
+[会话工作区](SESSION-workspace-reclamation-deployment.md)另按会话规则处理。
+下列 CLI 说明 Worker 的逐项语义，具名生产批次仅使用[专用工作流](#已获批生产批次)。
+在已部署的 [Platform Worker](../../apps/platform-worker/) 根目录使用 `dist/agentVolumeReclamation.mjs`，提供明确的 `KUBECONFIG`、
 `PLATFORM_DATABASE_URL` 和具名 `DEPLOYMENT_OWNER`。用受控环境注入连接信息。
 
 1. 准备部署策略 JSON，包含 `namespace`、对应 Worker 的 `namespaceRef` 和显式的
@@ -20,7 +22,7 @@
 
 ## 已获批生产批次
 
-具名入口在工作流接线合入且受保护材料供应完成后启用。发布负责人从受保护 `main`
+核实原批次授权、受保护材料和实际执行状态后，仅由[原发布 Worker](../../AGENTS.md#交付方式)从受保护 `main`
 运行 [Maintain production Agent volumes](../../.github/workflows/maintain-agent-volumes.yml)，规则见
 [工作流 Spec §10.3.5](SPEC-ai-native-development-workflow.md#1035-具名-agent-卷回收维护)。本入口只接受 #4985 原批次，清单为 84 项，
 批准 SHA-256 为
@@ -45,11 +47,9 @@
   公开回执只含阶段、计数和摘要。检查 `completed` 计数；`retained`、`changed` 和
   `unknown` 仍须逐项核实。原清单与审计用于 #4985 的独立现场验收。
 
-```bash
-gh workflow run maintain-agent-volumes.yml --ref main -f command=agent-volume-status -f agent_volume_reference=4985/<批准清单 SHA-256>
-gh workflow run maintain-agent-volumes.yml --ref main -f command=agent-volume-plan -f agent_volume_reference=4985/<批准清单 SHA-256>
-gh workflow run maintain-agent-volumes.yml --ref main -f command=agent-volume-apply -f agent_volume_reference=4985/<run>/<attempt>/<制品 ID>/<ZIP SHA-256>
-```
+每次只选一个命令。`agent-volume-status` 和 `agent-volume-plan` 的 `agent_volume_reference`
+取 `4985/<批准清单 SHA-256>`。仅经批准的 `agent-volume-apply` 使用
+`4985/<原 Plan run>/<attempt>/<制品 ID>/<ZIP SHA-256>`。原审批材料不构成再次删除的授权。
 
 已部署应用版本是生产安装状态。维护执行器使用受保护 `main` 的经审源码，并从独立评审
 锁定的 App 源码装配原 Worker CLI。执行资格由该入口的源码、有效权限和具名受保护材料

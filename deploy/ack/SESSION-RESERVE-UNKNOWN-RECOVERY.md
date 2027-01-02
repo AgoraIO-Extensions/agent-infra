@@ -4,26 +4,25 @@
 Store 保留原 attempt 和占用，Worker 不会自行收口。规则以
 [工程 Spec §10.1.1“新会话预留实例”](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#新会话预留实例)
 为准：一次 GET absence、lease 失效、凭证过期，以及请求超时后再读到一次 absence，都不能证明
-没有迟到写入；核实前继续保留占用。启用任何独立 executor 的 Codex profile 前，本手册须经评审
-就位，第 6 节须按 3a/3b 合入后的实际字段补齐。
+没有迟到写入。核实前继续保留占用。
 
-全部步骤由部署负责人 sess_fccff4b2 执行。只读步骤可随时执行；写入步骤只由部署负责人在批准
-的窗口内执行。已领取或已有业务绑定的 reserve 不在本手册范围内，按原 Session 恢复处理。
+本手册只覆盖原生产安装 `agent-infra` 的未领取项。先按[目标与授权](../../docs/architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)核对
+原安装、部署负责人、权限及批准窗口。只读与写入分权，历史操作者或记录中的会话 ID 都不授予当前操作权。
+已领取或已有业务绑定的项转原 Session 恢复。独立 executor 的特殊投影只供[原提案查账](#6-独立-executor-启动身份投影3a3b-合入后补齐)。
 
 ## 0. 启用前检查
 
 批准任何 reserve profile 前确认以下各项，缺一项不批准：
 
 1. 目标 ACK 集群已开启 API Server 审计并投递到 SLS，保留期覆盖 reserve TTL 加最长核实周期。
-   ACK 托管集群默认保留 30 天。审计策略对六类资源的 create 和 delete 至少记录 Metadata 级的
+   以目标环境实测保留期为准。审计策略对六类资源的 create 和 delete 至少记录 Metadata 级的
    `ResponseComplete` 阶段。部署负责人有该审计 Logstore 的只读查询权限。
    [ACK 集群审计](https://help.aliyun.com/en/ack/ack-managed-and-ack-dedicated/security-and-compliance/work-with-cluster-auditing)
-2. 部署负责人有 Platform DB 的只读角色和指向新 lane 的只读 kubeconfig（下文为
+2. 部署负责人有 Platform DB 的只读角色和指向原安装的只读 kubeconfig（下文为
    `AGENT_INFRA_KUBECONFIG`）。
-3. 第 1 节的检测查询已排进巡检，每次结果按第 1 节保存，并已在非生产库验证：一直被 claim 的卡住
+3. 第 1 节的检测查询已纳入该环境的运维监控，每次结果按第 1 节保存，并已在非生产库验证一直被 claim 的卡住
    操作每次仍会返回。Worker 当前不输出 reserve 结果不明的日志（reserve Worker 的 `log` 选项在
    部署装配中未接线），告警入口以该查询为准。
-4. 独立 executor 的 Codex profile：第 6 节已按实际持久字段补齐并经复审。
 
 ## 1. 触发与告警入口
 
@@ -65,7 +64,7 @@ COMMIT;
 
 ## 2. 冻结快照（只读）
 
-对每个 `sandbox_id` 建一个仅本人可读的证据目录（下文为 `EVIDENCE_DIR`），保存以下三类输出及
+对每个 `sandbox_id` 在[本机记录目录](../../docs/agents/development-harness.md#本机状态与回执)下新建独立的 `0700` 证据目录（下文为 `EVIDENCE_DIR`），保存以下三类输出及
 各自 SHA-256。不保存 Secret 的 `data`，不保存 token 或数据库连接串。
 
 **Store。**
@@ -287,6 +286,10 @@ Store 记录的 UID/resourceVersion 条件删除，回读不存在时由 Store �
 
 ## 6. 独立 executor 启动身份投影（3a/3b 合入后补齐）
 
+[原专项已停止](../../docs/adr/0041-propose-credential-free-codex-session-executor.md#状态)。
+[生产预留准入](../../packages/platform-core/src/session-sandbox-reserves.ts)拒绝独立 executor 的 Codex 组合，
+[非业务准备入口](../../apps/platform-worker/src/session-reserve-adapter.ts)不证明业务领取和晋升已开放。下文只保留原投影的核查方法。
+
 投影是单独记录的临时 Secret，规则见
 [Runtime HLD §10.3.1](../../docs/architecture/HLD-agent-runtime-M1.md#1031-排空通道的实例身份交付)
 与 [§10.3.2](../../docs/architecture/HLD-agent-runtime-M1.md#1032-session-实例只读合同-v1)。
@@ -321,7 +324,7 @@ DELETE 相同；投影 Secret 名称等于 `startup_ref`。判定沿用第 3 节
 领取后，原启动事实写入 `conversation_audit_events`（`details.checkpoint = 'executor-startup'`、
 `details.source = 'reserve'`），业务晋升回执在 `platform.session_sandbox_executor_promotions`。
 
-Worker 与 Host 的取证步骤由 3b 写入本节并经复审；未补齐时不批准 Codex profile。
+原提案要求另验 Worker 与 Host 的实例身份，不作为普通 Codex 配置的前置。
 
 ## 7. 回退
 
@@ -343,7 +346,7 @@ Worker 与 Host 的取证步骤由 3b 写入本节并经复审；未补齐时不
   "sandboxId": "<sandboxId>",
   "agentId": "<agentId>",
   "detectedAt": "<UTC>",
-  "operator": "sess_fccff4b2",
+  "operator": "<本次获授权操作者标识>",
   "storeSnapshot": { "status": "...", "namespace": "agent-infra", "deliveryFence": 0, "operationsSha256": "...", "chargeReleased": false },
   "operations": [{ "attemptId": "...", "operation": "create", "kind": "Pod", "status": "unknown", "writeCompletion": "pending" }],
   "kubernetes": [{ "kind": "Pod", "result": "present | not-found | read-failed", "uid": "...", "resourceVersion": "...", "owned": true }],

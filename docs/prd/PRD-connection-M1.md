@@ -22,7 +22,7 @@ Pilot 成功只适用于具名环境、测试主体、专用账号、受控 priv
 | 概念 | 产品含义 |
 | --- | --- |
 | Principal | Connection 识别的稳定员工主体 |
-| Consumer | 使用 Connection MCP/API 的独立客户端或服务；Platform 的每个正式 Agent 分别登记 |
+| Consumer | 使用 Connection MCP/API 的独立客户端或服务。Platform 为每个启用 Connection 的 Agent 单独关联，见[第 6 节](#6-principalconsumer-与授权) |
 | ConsumerInstance | Consumer 的独立登录或 token 实例，可单独撤销 |
 | Actor | Consumer 内由 Connection 解析并单独授权的稳定单元 |
 | Provider | GitHub 等外部平台 |
@@ -48,7 +48,7 @@ Connection 是这些对象的唯一权威。Platform 只保存自身 Agent、登
 ### 3.2 Platform 负责
 
 - Agent、Owner、使用范围、任务和自身工具执行事实。
-- 作为已注册 Consumer 使用 Connection 的公开 MCP/API；不通过 Platform API 代理调用。
+- 让已启用的 Agent 以各自的 Consumer 身份使用 Connection 的公开 MCP/API，不通过 Platform API 代理调用。
 - 为 Owner 启用 Connection 的 Agent 自动登记专用 Consumer，或接受 Owner 填入的已有 Consumer，并保存对应关联和本平台的处理状态。
 - 在可信运行采集得到时保存 Connection 返回的调用关联引用和核实状态。
 - 只在 Platform 自己的 Agent policy 范围内决定是否发起自身任务，不把该 policy 当作 Connection 授权输入。
@@ -111,7 +111,7 @@ Grant。客户端登记或关联完成与本人授权分别确认。
 ## 8. 凭证与隔离
 
 - Provider Credential 只由 Connection 受控执行路径解密和使用。
-- MCP Client、Agent、模型、浏览器、Platform DB、日志、错误和审计不得获得原始 Credential。
+- MCP Client、Agent、模型、浏览器、Platform DB、日志、错误和审计不得获得原始 Provider Credential。客户端自身的调用凭据按[第 3.3 节](#33-clientagent-负责)保护。
 - 任何调用方提交的 `principalId`、`consumerId`、`connectionId`、外部账号、Credential selector 或 Platform identity 字段都不是授权依据；服务端从认证上下文和自身状态解析。
 - 跨主体、跨 Consumer、跨 Instance、跨 Actor 和跨 Connection 的读取、调用、撤销和审计查询必须 fail closed。
 

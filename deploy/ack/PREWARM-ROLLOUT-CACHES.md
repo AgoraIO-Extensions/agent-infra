@@ -2,7 +2,7 @@
 
 普通部署应在 `deployOrdinaryWrite` 的同步预热回调内执行本命令。调用方已核对目标与审批，
 并提供本次升级使用的 Helm 渲染、release 和 Helm 历史 namespace。执行器沿用已固定的 `yaml` 解析器。
-本次迁入提供命令，生产共用入口在后续接线。
+[旧生产执行器](production-deploy.ts)按受保护派单提交取用该入口。不能据此推断任何版本已经预热。
 
 ```bash
 node deploy/ack/prewarm-rollout-caches.ts \

@@ -2,12 +2,12 @@
 
 ## 状态
 
-提案，归属 [#4351](https://github.com/AgoraIO-Extensions/agent-infra/issues/4351)。用户于
+原提案已随 [#4353](https://github.com/AgoraIO-Extensions/agent-infra/pull/4353) 合入，归属 [#4351](https://github.com/AgoraIO-Extensions/agent-infra/issues/4351)。用户于
 2026-11-21T15:4xZ 选定方案 ①（[#4351 评论 7065363992](https://github.com/AgoraIO-Extensions/agent-infra/issues/4351#issuecomment-7065363992)）。
-须经非实现方独立评审后合入。工程规则只在
+工程规则只在
 [工程 Spec §10.1“运行形态与调度”](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)
 与 [§8.3“限定访问面”](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#83-内部接口)
-维护；本 ADR 只记录取舍，不单独覆盖 PRD、工程 Spec 或 HLD。
+维护；本 ADR 只记录取舍，不单独覆盖 PRD和工程 Spec 的相应边界。
 
 ## 问题
 

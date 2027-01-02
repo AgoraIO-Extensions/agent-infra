@@ -3,7 +3,7 @@
 ## 状态
 
 推迟。M1 不实施 Goal 生命周期，后续由 [#4249](https://github.com/AgoraIO-Extensions/agent-infra/issues/4249) 承接。
-恢复时由负责人评审，采纳后先同步受影响的 PRD、工程 Spec 和 Runtime HLD，再实施新增合同。
+恢复时按[文档依据](../../AGENTS.md#source-of-truth)处理产品范围和 Runtime 契约变更。后文 Goal 设计仍为建议。
 `/compact` 继续按既有合同和真实会话证据独立验收，见 [#4045](https://github.com/AgoraIO-Extensions/agent-infra/issues/4045)。
 
 ## 问题

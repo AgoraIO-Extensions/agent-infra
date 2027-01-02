@@ -1,7 +1,9 @@
 # 已停止 Session 的工作区回收
 
-此入口仅供部署 owner 执行部署数据政策；产品规则见[工程 Spec §10.1](SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)。
-不是用户删除功能，不处理 Agent PVC、Postgres、平台存储或未领取 reserve。
+本页限于已停止会话的工作区，按[部署数据政策](../prd/PRD-agent-platform-M1.md#3-agent-运行方式)与[目标授权](SPEC-ai-native-development-workflow.md#部署目标与授权)核对。
+[Agent 级 PVC](AGENT-volume-reclamation-deployment.md)和[未领取的预留实例](../../deploy/ack/SESSION-RESERVE-UNKNOWN-RECOVERY.md)各有独立处理流程。
+下文的 `dist/sessionWorkspaceReclamation.mjs` 命令相对已部署的 [Platform Worker](../../apps/platform-worker/) 根目录执行。
+不可逆删除须遵守[确认要求](../../AGENTS.md#何时停下来问人)，不能把清单或只读回执当成删除批准。
 
 ## 先列清单
 

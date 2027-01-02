@@ -15,13 +15,13 @@
 - Pi 只开放 `read`、`write`、`edit`。
 - OpenCode 默认拒绝 ACP 权限请求。
 
-结果是四个标准模板都不能执行命令、列出或搜索目录。固定 E2E 中，模型回答“当前环境没有终端工具”，于是改为猜文件名反复调用读工具，又触发了 #3176 和 #3196。这与 PRD §11.3 “缺口须有明确原因及后续交付责任，不以全部隐藏作为四模板完成”冲突，也违背 Owner 的要求：平台不能削减标准 Agent 的原生能力。
+结果是四个标准模板都不能执行命令、列出或搜索目录。固定 E2E 中，模型回答“当前环境没有终端工具”，于是改为猜文件名反复调用读工具，又触发了 #3176 和 #3196。这与当时 PRD §11.3 “缺口须有明确原因及后续交付责任，不以全部隐藏作为四模板完成”冲突，也违背 Owner 的要求：平台不能削减标准 Agent 的原生能力。
 
 上述收紧的前提已经改变。ADR-0017 之后，每个平台会话都有独立的 Session Sandbox，包括独立的 Pod、ServiceAccount 和默认拒绝的 NetworkPolicy。会话工作区的存储形态见 [ADR-0060](0060-checkpoint-session-workspaces.md)。工程 Spec §10.9 也写明，Codex 进程/文件边界不再是 Agent 共享 Pod/PVC 的隔离依据。在 Sandbox 内执行命令或修改文件，只影响该会话自己的工作区。
 
 ## 决策
 
-1. **边界。** 四个标准模板（Codex、Claude、OpenCode、Pi）在 Session Sandbox 内默认启用固定版本中已验证隔离的原生工具。命令与脚本、文件和目录操作、Skill、网络工具按工程 Spec §10.14 分别准入。依赖已停用执行入口的命令在启动前拒绝并显示不可用；平台不能用静态 tool allowlist 隐藏已准入的能力。Session Sandbox 是这些工具的隔离边界。自定义 Agent 不受本 ADR 约束。
+1. **边界。** 原方案中的四个标准模板（Codex、Claude、OpenCode、Pi）在 Session Sandbox 内默认启用固定版本中已验证隔离的原生工具。命令与脚本、文件和目录操作、Skill、网络工具按工程 Spec §10.14 分别准入。依赖已停用执行入口的命令在启动前拒绝并显示不可用；平台不能用静态 tool allowlist 隐藏已准入的能力。Session Sandbox 是这些工具的隔离边界。自定义 Agent 不受本 ADR 约束。
 2. **外部操作。** PRD §13.3 的外部操作只指跨出当前 Sandbox、由平台或 Connection 代为执行的调用：
    - **平台中介调用**：模型请求、Driver 执行的标准 MCP 与 Connection 调用、Driver 执行的受控工具、平台文件与接口操作、Browser 外部副作用。这类调用保留持久 intent、当前授权、结果或 unknown 的执行前屏障。
    - **原生直接出网**：由部署批准的出站策略在网络层预先授权，Runtime 只记录工具事实，不逐次拦截。
@@ -41,7 +41,7 @@
 - ADR-0017 中，原生文件/进程防护改为承担跨 Conversation 隔离与凭证保护，不再用来限制 Sandbox 内的工具种类。当前授权仍约束 Execution 准入和平台中介调用。
 - Sandbox 内工具没有执行前意图记录。原生进程或 Driver 崩溃后，原 Turn 按现有规则收敛为真实终态或 unknown，平台不自动重放 Turn 或工具。用户可见的结果仍是“待核实”，与模型调用的未知结果一致。
 - 停止以原生 Turn 的中断确认为准。Turn 结束后，残留的后台进程只能作用于本 Sandbox 和获准出网，不延长 Execution 占用，也不能取得平台中介调用的新准入。这些进程随 Session 关闭或空闲回收清理。
-- 文档合入后，相关能力仍须由 #3201、#3202、#3203 实现并完成真实验收。在此之前，不能宣称任何模板已开放原生工具。
+- 原交付分工见 #3201、#3202、#3203。可用范围按[实际启动边界](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#112-adapter-部署与-registry-边界)逐项验证。依赖已停用入口的能力在启动前拒绝。
 
 ## 备选方案
 

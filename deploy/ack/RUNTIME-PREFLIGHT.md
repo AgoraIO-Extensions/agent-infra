@@ -1,5 +1,8 @@
 # ACK Runtime 隔离预检
 
+按[部署目标](../README.md)区分现有安装、预览和重建。以下多模板批次说明原执行器的数据格式。
+[1.0 Codex](../../docs/prd/PRD-agent-platform-M1.md#4-标准模板)不为补齐批次运行其他模板。
+
 M1 的 Paseo SDK 轻量路径遵循 [ADR-0056](../../docs/adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)。
 Shell 和 NetworkPolicy 分别记录实测能力。标准 Codex Native 依
 [工程 Spec §11.2](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#112-adapter-部署与-registry-边界)
@@ -37,11 +40,9 @@ Codex，缺失 Registry 时沿用公共发布地址。预检保留安装占位�
 
 ## Session 独立 executor
 
-标准 Codex 业务 Session 可以显式选择
-[独立 executor](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#1121-codex-session-独立-executor提案)。
-它复用现有 Session Pod，由独立无凭据容器执行命令与文件 I/O；不需要 RAM 登录或新增节点池。
-在 Worker 私有部署模块的 `policy` 中显式增加以下配置，旧 `codexContainerBoundaryEnabled`
-不启用本模式：
+[独立 executor 方案已停止](../../docs/adr/0041-propose-credential-free-codex-session-executor.md#状态)。本节保留原提案的配置和测试语义。
+原方案复用 Session Pod，由独立无凭据容器执行命令与文件 I/O。
+示例属于原 Worker 私有模块的 `policy`，旧 `codexContainerBoundaryEnabled` 不启用该模式。
 
 ```typescript
 codexSessionExecutor: {
@@ -365,7 +366,7 @@ Helm 3.18.5 会对原具名 `ack-community-m1-4405-session-eci` 的 MutatingAdmi
 
 ## 验收顺序
 
-完整验收顺序：目标节点隔离与网络检查、同一不可变镜像的真实模型验证、浏览器申请/审批、
+原重建演练依次检查目标节点隔离与网络、同一不可变镜像的真实模型验证、浏览器申请/审批、
 Worker 创建 Session Pod/PVC、实际回复和 SSE 回读。组件 readiness 与受控 fixture 均不能
 替代后续步骤。
 

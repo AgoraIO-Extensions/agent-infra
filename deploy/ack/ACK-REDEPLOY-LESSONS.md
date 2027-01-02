@@ -1,5 +1,7 @@
 # ACK 重部署案例与迁移顺序（脱敏）
 
+历史表中的双架构索引、LDAP 与模板套件均对应演练当时的环境。现行入口见[镜像发布](../runtime/README.md#自动发布)与[部署目标](../README.md)。
+
 性能样本、分位数口径及后续测量方案见 [ACK 性能报告](ACK-PERFORMANCE-REPORT.md)。
 
 这份记录对应 2026-10-27 至 2026-10-30 的 ACK 重部署演练。所有地址、账号、Token、Cookie、镜像 digest、

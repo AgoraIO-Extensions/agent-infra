@@ -1,5 +1,8 @@
 # 手工部署运维
 
+原发布链的维护工具按[部署目标与授权](../../docs/architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)选择。
+下列操作会涉及配置更新、业务请求或状态写入。原链暂停时只按授权对账，不作为试点操作。
+
 部署负责人使用 Node.js 24 运行以下命令。将 `DEPLOYMENT_ROOT` 指向已审核的部署仓库 checkout 中的
 `agent-infra/` 目录，`DEPLOY_ENVIRONMENT` 设为所选环境，`AGENT_INFRA_KUBECONFIG` 指向该环境的私有
 kubeconfig。命令从部署仓库读取环境的 Helm release、namespace、历史位置及集群 UID，先核对
@@ -58,14 +61,11 @@ node deploy/ack/manual-deploy-ops.ts publication-resume \
 
 ## 恢复 p1 部署状态
 
-维护者在现有受保护 main 的 `Deploy preview` 手工工作流中，从同一提交的干净 App checkout
-运行以下命令。`AGENT_INFRA_CHART_DIR` 指向该 checkout 的 `deploy/ack/chart` 绝对路径。
-命令只接受 p1，使用当前工作流事件和既有写入身份。
-
-```bash
-node deploy/ack/manual-deploy-ops.ts reconcile-status \
-  --deployment-root "$DEPLOYMENT_ROOT" --env p1
-```
+[手工工具](manual-deploy-ops.ts)保留 `reconcile-status` 子命令。它只接受 `--env p1` 与 `--deployment-root`，
+要求受保护 `main` 上同一版本的干净检出、指向该版 `deploy/ack/chart` 的绝对路径、
+[当前 workflow 事件与写入身份](preview-slot-writer.ts)。
+[Deploy preview](../../.github/workflows/deploy-preview.yml)没有这个派发选项，也没有调用该子命令的步骤。
+不能在本机拼装事件或改派 `deploy` 模拟恢复。部署过程中的[内部对账](preview-helm-write.ts)沿原操作进行。
 
 命令核对集群与安装归属，再将实际 namespace UID 交给现有预览状态写入器。写入器确认原写入尝试
 已结束，并核对上一次成功部署和当前 Helm revision 的状态。确认完全一致后才更新原状态 Secret。

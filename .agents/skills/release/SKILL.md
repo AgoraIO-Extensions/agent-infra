@@ -5,24 +5,31 @@ description: 发布 Worker 收到上线负责人的派单时使用，处理预�
 
 # 发布
 
-先区分本次派单的目标。试点沿用[试点工作流](../../../.github/workflows/deploy-pilot.yml)和
-[试点单次执行与核销](../../../deploy/ack/runners/PILOT-EXECUTOR.md)，由原上线负责人按现有职责安排。
-下列第 1–5 步适用于预览、旧生产的授权检查和故障处理。环境写入使用本仓库的 GitHub Actions 部署 workflow。
-规则见[工作流 Spec §10](../../../docs/architecture/SPEC-ai-native-development-workflow.md#10-安全与验证)。
-先核对原 Orca Item、聊天、Dispatch、工作区、目标和授权范围。等待、结论和下一步记回原 Item，
-沿原派单交回上线负责人。已有请求或受理未知时只核对原请求，不能重复派发。
-按[工作流 §10.2](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)保留旧生产冻结。
-冻结期间不派旧生产发版，也不在旧生产上验收。
-私有 helm 仓库改动从[私有 helm 仓库](#私有-helm-仓库)一节开始。
+先按[部署目标与授权](../../../docs/architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)核对原 Orca Item、聊天、Dispatch、工作区和目标。
+范围暂停、已有请求或受理未知时，保留原派单和原件，只按已有权限对账。等待条件、结论和下一步记回原 Item。
+[1.0](../../../docs/prd/PRD-agent-platform-M1.md#4-标准模板)只发布经 Paseo 的 Codex。保留直接依赖的共享校验，
+旧程序若强制其他模板预检或联调，交回具体入口与失败条件，不发额外请求。
+
+- **平台上线试点**。从[试点单次执行与核销](../../../deploy/ack/runners/PILOT-EXECUTOR.md#首次和次日的顺序)进入，
+  首装按[原岗取证](../../../deploy/ack/runners/PILOT-CUSTODY.md#由原岗直接取证)办理。
+  复核 [Deploy pilot](../../../.github/workflows/deploy-pilot.yml) 的原运行与尝试、tag 对应应用提交和镜像摘要、
+  私有 Helm 选版和实际安装版本。核实新会话的[正式 Paseo 绑定](../../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#codex-的-paseo-发布与预览)，核清执行授权与清理结果。部署和恢复情况交回上线负责人，另派[验收](../acceptance/SKILL.md)。
+  不执行下列旧生产步骤，也不用 `queue-status --target production` 判定试点的进度或版本。
+- **p3 具名发布**。只走[双侧核对与原预留](../../../docs/agents/development-harness.md#p3-单次发布的双侧核对)，
+  沿用[版本化配置包](../../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#p3-版本化配置包)。仅核 Codex 的采用、撤下与收尾，不从普通槽位命令直接提交或复用多款许可。
+- **普通预览及旧生产**。第 1–5 步说明原流程。旧链暂停期间不派部署、重跑、恢复或验收。
+  有独立授权时只使用获准步骤。私有仓库变更见[私有 helm 仓库](#私有-helm-仓库)。
 
 ## 1. 读目标状态
 
+`target` 取原派单中的 `production` 或单个 `p1` 至 `p5`。同时核实[未被工具覆盖的运行](../../../docs/architecture/SPEC-ai-native-development-workflow.md#版本与队列)。
+
 ```bash
-node deploy/release/queue-status.mjs --target <production|p1–p5> --json
+node deploy/release/queue-status.mjs --target "$target" --json
 ```
 
 生产按完整队列读取 `status`、`active`、`deployed` 和 `findings`。有排队或运行中的
-`deploy`、`rollback`、`accept`、`retirement-apply`、`agent-volume-apply` 即为忙。读取不完整时先补读。
+`deploy`、`rollback`、`accept`、`agent-volume-apply` 即为忙。`retirement-apply` 仅用于归类历史运行。读取不完整时先补读。
 `chain-failed` 用于排查部署链；`idle` 只说明队列状态，`lastWrite` 只用于定位最近报告的终态。
 
 生产版本先核对 `deployed` 指向的运行与实际 attempt 的成功 Apply 回执。
@@ -33,7 +40,7 @@ node deploy/release/queue-status.mjs --target <production|p1–p5> --json
 
 生产失败或需核对既有修正时，运行 `node deploy/release/production-correction.ts show`。
 核对失败 run、attempt、实际时段、纠正阶段、目标 SHA 和 `registration`。没有登记时标识为 `none`。
-登记只用于核对同一次失败，不能授权发版。读不全或与实际队列冲突时保留原记录，在原聊天核实。
+[登记与锁](../../../docs/agents/development-harness.md#本机状态与回执)只用于核对同一次失败，不能授权发版。读不全或与实际队列冲突时保留原记录，在原聊天核实。
 
 在原 Item 记录队列状态、实际版本证据或缺项，以及等待该目标的 Issue。
 
@@ -43,20 +50,19 @@ node deploy/release/queue-status.mjs --target <production|p1–p5> --json
 - `chain-failed` 且完整队列给出 #5758 的 `baselineConfirmation` 时，先核对本次明确的现场委托和冻结提交，
   按 [#5758 生产基线确认](#5758-生产基线确认)处理。缺委托时交回当前失败和缺项。
 - 其他 `chain-failed` 按第 3 步排查。已有同一失败的有效修正且本次派单允许写生产时，按第 4 步重新判断。
-- 生产只在收到「Daily 生产发版 <提交>」或写明原因的紧急修复派单（生产故障、安全问题、修复阻塞 Daily 发版的部署链）时部署。
-  `idle` 时按第 4 步为该提交发版或续做。「Daily 排查生产部署链」只排查并交回结论。其他请求交回上线负责人等待发版。
-- 预览 `idle` 且有待部署的交付时，进入第 4 步。有实际部署回执且还有 Issue 在等时，进入第 5 步。
+- 旧生产链须先有明确的恢复决定。历史 Daily 派单和旧紧急修复授权不续用。只读排查不包含发版。
+- 普通预览获准部署且 `idle` 时，进入第 4 步。有实际部署回执且还有 Issue 在等时，进入第 5 步。
 - 交付物本身是现场操作的 Issue 收到具体写操作派单时（如回滚演练、销毁后重建），目标 `idle` 时按该 Issue 的 AC
   运行对应的部署 workflow 命令，不可逆的操作须在 Issue 中有用户的明确批准。然后进入第 5 步。
 
 ## 3. 排查部署链失败
 
-1. 用 `queue-status` 给出的失败 job、步骤和错误码查 `git grep -n <错误码> -- deploy .github`。
-   候选 tag 的发布或同步失败时，用第 4 步找到的运行编号执行 `gh run view <运行编号> --log-failed`。
-2. 生产失败由原发布 Worker 使用第 1 步读到的标识登记。命令核验实际 Worker 和完整生产队列，提取该 attempt 的实际时段。
+1. 用 `queue-status` 给出的失败 job、步骤和错误码查 `git grep -n -F -e "$error_code" -- deploy .github`。
+   候选 tag 的发布或同步失败时，用第 4 步找到的运行编号执行 `gh run view "$run_id" --attempt "$attempt" --log-failed`。
+2. 旧生产失败由原发布 Worker 使用第 1 步读到的标识登记。`registration` 必须用最新回读值，无登记时用 `none`。命令核验实际 Worker 和完整生产队列，提取该 attempt 的实际时段。
 
    ```bash
-   node deploy/release/production-correction.ts register <run>/<attempt> <registration或none>
+   node deploy/release/production-correction.ts register "$run_id/$attempt" "$registration"
    ```
 
    同一失败沿用原结论。旧记录缺时段时先用原编号和标识登记，按原生 attempt 补齐，保留原结论和时间。
@@ -67,7 +73,7 @@ node deploy/release/queue-status.mjs --target <production|p1–p5> --json
    用登记返回的最新标识和原派单冻结的完整 SHA，兼容已采用时沿用同一 App。
 
    ```bash
-   node deploy/release/production-correction.ts correct <run>/<attempt> <registration> <Plan|Apply> <完整目标SHA>
+   node deploy/release/production-correction.ts correct "$run_id/$attempt" "$registration" "$stage" "$target_sha"
    ```
 
    获准发版的派单回到第 4 步，用失败结束后另起的独立 Verify 核实采用结果。
@@ -77,39 +83,34 @@ node deploy/release/queue-status.mjs --target <production|p1–p5> --json
 
 ## 4. 部署
 
-- **预览**：普通部署取 main 上最近一个 CI 成功的提交，不要求是最新 main：
-  `gh run list --workflow CI --branch main --event push --status success --limit 1 --json headSha`。正式部署只要求来源在
-  派单时 main 的历史中（`deploy/ack/preview-source.ts`）；派单另要求 Daily 等来源证明时，取同时满足的最近提交。
+- **普通预览**。先选 main 上最近一个 CI 成功的提交。可用
+  `gh run list --workflow CI --branch main --event push --status success --limit 1 --json headSha`。正式入口[同时核对](../../../deploy/ack/preview-source.ts)来源在所选分支和派单 main 的历史中。
+  后续[发布准入](../../../.github/workflows/release-admission.yml)仍须核对该 SHA 的 PR Gate 与 Daily Gate。
   填 `recovery_target` 的空历史失败首装恢复不适用这一条：按[恢复规程](../../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#空历史失败首装恢复)
   先确认最新 main 的 CI 已通过，再用该提交的完整 SHA 派发。
 
-  p3 具名发布只走原许可的 `deploy/ack/p3-release.mjs`，核对双侧身份、预留和回执，保留原安装范围和停用状态。
-  其他普通预览按下方命令派发。
-
-  ```bash
-  gh workflow run deploy-preview.yml -f slot=<槽位> -f command=deploy -f branch=main -f source_sha=<SHA>
-  ```
+  从受保护 main 向 [Deploy preview](../../../.github/workflows/deploy-preview.yml) 传入实际 `slot`、
+  `command=deploy`、`branch=main` 与 `source_sha` 完整提交。直接派发时明确写出获准的普通槽位名，不省略或传 p3。
 
   全程使用派单所选槽位。部署完成后按第 5 步逐一核对各交付 PR 的合入提交。
 
-- **生产**：开发阶段由你确定版本号。
+- **旧生产的版本选择**。仅在获准恢复该链后适用。
   1. Daily 使用派单冻结的提交。紧急修复使用包含修复的已发布版本，或在包含修复的最新 main 提交上创建正式 tag。
      按[核对生产写入阶段](#核对生产写入阶段)读取实际采用结果，再决定是否发布或续做。Daily 回滚后暂停发版，直至确认后续成功
      `deploy`。版本或写入顺序待核实时先补读，部署链失败先按第 3 步排查。
-  2. 结果为 `publication` 时，`git fetch --tags` 后用 `git tag --points-at <提交> 'v*'` 找候选 tag。
+  2. 结果为 `publication` 时，`git fetch --tags` 后用 `git tag --list --points-at "$source_sha" 'v*'` 找候选 tag。
      普通升级和兼容首段若还没有 tag，复核队列和派单来源后在冻结提交打 tag 并推送，交回上线负责人等镜像。
      兼容已采用时沿用回执上的版本。已有 tag 时按[核对生产镜像同步](#核对生产镜像同步)续做。
 
   3. 部署链改动先上预览槽位。提交生产部署命令前，按第 1 步核实生产实际的源提交，与候选执行
-     `git diff --name-only <生产源提交>..<版本提交> -- deploy/ack deploy/release '.github/workflows/deploy-*.yml' '.github/workflows/*images*.yml'`。
-     读不到生产源提交时按有改动处理。有改动时，先在一个空闲的 p2–p5 槽位用该版本的提交部署一次：
-     `gh workflow run deploy-preview.yml -f slot=<槽位> -f command=deploy -f branch=main -f source_sha=<版本提交>`。
-     只选 `queue-status --target <槽位>` 为 `idle` 的槽位，核对原 Item 和聊天，确认没有未解决的故障、占用或等待验收的 Issue。
-     不用 p1。提交后记录运行编号并交回上线负责人，下次派单按其结果续做。
+     `git diff --name-only "$deployed_sha..$source_sha" -- deploy/ack deploy/release '.github/workflows/deploy-*.yml' '.github/workflows/*images*.yml'`。
+     读不到生产源提交时按有改动处理。有改动时，先在一个获准且空闲的普通槽位用该版本提交按上方步骤部署一次。
+     只选 `node deploy/release/queue-status.mjs --target "$target"` 为 `idle` 的槽位，核对原 Item 和聊天，确认没有未解决的故障、占用或等待验收的 Issue。
+     不用 p1 或具名专用的 p3。提交后记录运行编号并交回上线负责人，下次派单按其结果续做。
      - 成功：部署生产。
      - 因槽位被其他分支占用或未就绪而拒绝：换下一个空闲槽位重新部署。
      - 其他失败：按第 3 步排查该槽位，不部署生产。
-     - p2–p5 都不空闲或都已拒绝：在回执中写明各槽位的原因，直接部署生产。
+     - 获准的普通槽位均忙或因占用、未就绪被拒绝时，逐槽记录原因，按原授权直接部署旧生产。
 
   4. 派发正式生产 `deploy` 前（含同版本配置发布和预览后续做），仅用已有获准的交付记录或已有的受保护回读，
      按[ACK Runtime 隔离预检](../../../deploy/ack/RUNTIME-PREFLIGHT.md#networkpolicy-执行证据门禁)分别核对升级目标与适用的 Helm 原子恢复目标（最近一次成功 revision）。
@@ -145,10 +146,11 @@ Helm、密钥基准、预检采用、历史回执或
 模板激活一旦可能提交且结果未核实，继续排查。按工程 Spec §10.4.1 保留先前测量的未知结果和原采用约束。
 
 ```bash
-node deploy/release/production-release.ts <冻结完整提交> <生产 Verify 运行编号> [<镜像同步运行编号>]
+node deploy/release/production-release.ts "$source_sha" "$verify_run" "$mirror_run"
 ```
 
-收到符合第 2 步的紧急修复派单时，在参数最前加 `--emergency`。回滚后先确认实际写入顺序，
+`source_sha` 为冻结的完整提交，`verify_run` 为生产 Verify 运行号，尚未同步时 `mirror_run` 传空字符串。
+收到获准的旧链紧急修复派单时，在参数最前加 `--emergency`。回滚后先确认实际写入顺序，
 并使用回滚完成后的 Verify。在兼容阶段，紧急修复的派单来源与兼容 App 必须一致。
 
 - `wait` 表示忙、回滚暂停或证据不足。采用基准、镜像、安装、健康或阶段不一致时重新取证。
@@ -164,7 +166,7 @@ node deploy/release/production-release.ts <冻结完整提交> <生产 Verify �
 
 ### #5758 生产基线确认
 
-[#5758 的固定历史](../../../docs/architecture/PRODUCTION-BASELINE-CONFIRMATION-5758.md)仍显示原链失败。整段历史核验后，
+[#5758 的固定历史](../../../docs/architecture/PRODUCTION-BASELINE-CONFIRMATION-5758.md)只用于核对旧链原失败。整段历史核验后，
 队列回执提供 `baselineConfirmation`。只有收到本次用户明确委托且派单涵盖冻结提交时走此路径。队列标识、已登记修正、
 普通 Daily 派单与离线软件交付均不授予例外委托。
 
@@ -172,13 +174,13 @@ node deploy/release/production-release.ts <冻结完整提交> <生产 Verify �
 记录集群对象请求，旧兑换服务的 challenge 与 JTI 仅保存在当时的进程。指定 Plan 在缺证时拒绝，原失败继续显示。只有取得
 可关联到原 attempt、范围和同一安装的独立原件，才能重新判断。新的审批、Verify 或重跑均无法补齐这段旧证据。
 
-原发布 Worker 复核该派单，并按原生作业及 Plan 回执确认末次失败只运行到 Plan。按第 3 步的登记格式绑定该 attempt、
+以下记录原处理顺序，旧链暂停期间不执行。原发布 Worker 复核该派单，并按原生作业及 Plan 回执确认末次失败只运行到 Plan。按第 3 步的登记格式绑定该 attempt、
 实际时段和本次冻结提交的修正。随后使用现有生产 `verify`，
 把 `baseline_confirmation` 设为 `observe`。向原发布判断入口传入派单冻结的完整提交，和经核实的 ACK 集群与区域。
 还没有镜像运行编号时保留对应的空位置参数。普通续发仍用原命令。
 
 ```bash
-node deploy/release/production-release.ts --daily-baseline-5758 <派单冻结提交> <候选完整提交> <Verify运行编号> <镜像同步运行编号或空字符串> <ACK-cluster-id>:<region>
+node deploy/release/production-release.ts --daily-baseline-5758 "$assigned_sha" "$source_sha" "$verify_run" "$mirror_run" "$cluster_id:$region"
 ```
 
 Plan 完成后用同一 `verify` 和 `observe` 取得独立读回；原候选与审批照常执行。等不到完整权威证据时 Apply 停止。
@@ -204,13 +206,13 @@ Plan 完成后用同一 `verify` 和 `observe` 取得独立读回；原候选与
 ## 5. 部署完成后
 
 1. 核对本次目标的实际部署回执。预览沿用同一槽位，按回执的 source SHA 对每个等待的 PR 检查
-   `git merge-base --is-ancestor <合入 SHA> <部署源 SHA>`；私有仓库交付按回执记录的部署仓库提交核对。
+   `git merge-base --is-ancestor "$merge_sha" "$deployed_sha"`；私有仓库交付按回执记录的部署仓库提交核对。
    生产按第 1 步回读。仍缺提交的 Issue 在原 Item 继续等待。
 2. 生产有未解除的失败登记时，复读完整队列，确认队列无在途写入，实际采用成功的 `deploy` 在当前失败结束后另起。
    核对当次受保护回执和实际 attempt，再用失败编号和最新登记标识结束该次排查。
 
    ```bash
-   node deploy/release/production-correction.ts resolve <失败run>/<attempt> <registration>
+   node deploy/release/production-correction.ts resolve "$run_id/$attempt" "$registration"
    ```
 
    时段不明或登记变化时复读，保留较新的排查。
@@ -221,6 +223,6 @@ Plan 完成后用同一 `verify` 和 `observe` 取得独立读回；原候选与
 ## 私有 helm 仓库
 
 - 私有 helm 仓库的 PR 由发布 Worker 负责，按原评审授权取得 PASS 后才合入。Draft 用标题前缀 `[DRAFT]` 表示。
-- `agent-infra/` 目录遵循[工作流 Spec §10.3](../../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)「部署仓库内容」的范围和冻结规则。
+- 按[部署仓库内容](../../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)区分旧链和试点。试点沿用私有 chart、values 和受控渲染入口。
 - Agents Anywhere 的 HCI 部署走私有 helm 仓库的入口和验证流程，职责见
   [工程 Spec §21.2.2](../../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。

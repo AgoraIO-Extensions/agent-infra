@@ -1,5 +1,8 @@
 # ACK 通用 chart 渲染核对
 
+下文说明仓库内 ACK chart 的渲染与旧链兼容性。它与[通用拓扑 chart](../README.md#通用-helm-chart)分开。
+[试点](runners/PILOT-EXECUTOR.md)使用核准的私有 chart 与 values，不沿用旧生产 Plan 或预检批次。
+
 `deploy/ack/chart` 包含可复用的工作负载、配置 Secret、目录源、证书、ImageCache 和 Hook 模板。
 主机名、内部服务地址、凭据、镜像 Digest、批准记录及专用开关的取值由私有 Helm 仓库的环境配置提供。
 配置文件和渲染结果可能包含 Secret，不得提交到公共仓库，也不能直接输出到 CI 日志。
@@ -93,13 +96,13 @@ run、attempt、来源和镜像清单、发布仓库前缀、所选 App 的 Work
 `PREVIEW_INSTALLED_RELEASE_INVALID`，专仓错误为
 `PREVIEW_RENDER_REGISTRY_INVALID`，工作树错误沿用预检来源错误。
 
-预检缓存、生产预检 inputs、预检 verify、生产 Registry 准入的正式接线由 #5069 负责。
+[整批迁移已取消](../../docs/adr/0061-keep-deploy-logic-in-this-repository.md)。[生产预检取源](production-preflight-source.ts)从派单提交核对 Registry 准入与容量校验器。
 固定环境 Git 提交、受保护生产派单、实际目标和 Registry 准入仍由各自现有调用方复核。
 
 ## 生产 release 等价核对
 
 在 clean checkout 中，使用固定的私有环境版本、release revision、Kubernetes 版本和具名 kubeconfig。
-先生成该环境的 values（渲染迁入本仓库之前，按部署仓库的 `scripts/render-values.mjs` 生成），再只读获取该 release 的普通 manifest、Hook 和 metadata。
+按[实际采用的渲染器](#受保护执行器的渲染契约)生成该环境的 values，再只读获取该 release 的普通 manifest、Hook 和 metadata。
 使用同一 release 名称及 namespace 渲染公共 chart，核对前后 metadata 的 revision 未发生变化。
 
 ```bash

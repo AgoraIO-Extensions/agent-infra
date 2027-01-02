@@ -4,11 +4,15 @@
 并核对准确 source 的必需检查。公共多槽位 writer 和槽位配置须已审合。p3 使用下述版本化配置包，
 其他槽位继续沿用私有 helm 环境数据。相关发布操作遵循
 [工作流 Spec §10.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)
-和 [ADR-0061](../../docs/adr/0061-keep-deploy-logic-in-this-repository.md)。
+及[目标授权](../../docs/architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)。
 
 ## 输入
 
 ### p3 版本化配置包
+
+1.0 的 p3 只验证 Codex。按[原安装与预留](../../docs/agents/development-harness.md#p3-单次发布的双侧核对)
+沿用已有准备和原件。配置包核验不产生投递权，缺少单款核准或撤下能力就停在首次受影响的写入前。
+原交付的[只读材料比对](PREVIEW-CURRENT-MATERIALS.md)不代替当期核权。
 
 p3 不再依赖私有 Helm Git 远端。原安装者在受保护安装机上准备一个已审合的离线 JSON 配置包，
 包固定 `schemaVersion: 1`、`slot: "p3"`、UUID `version`、配置来源 `sourceSha`、安装身份、可选的
@@ -39,7 +43,11 @@ ordinary diff 包含时，provision 命令不接受调用方填写的阶段或 p
 首次 `prepare-namespace` 只投递 lane 和安装身份两个文件。完整部署要求新鲜 NetworkPolicy 证据，
 包缺失、版本漂移、错槽、错误安装、材料冲突或 UID 不一致均在写入前拒绝。
 
-- 选一个 `p2`–`p5`，准备目标提交的私有 helm checkout，传入其 `agent-infra` 目录。
+### 其他槽位的私有仓库输入
+
+下面是使用私有 Git 来源的预装路径。p3 的版本包不需要重新安装 SSH 来源，p1 的既有入口见[Runner 输入](runners/PREVIEW-INPUT-PROVISION.md)。
+
+- 按派单选择 `p2`、`p4` 或 `p5`，准备目标提交的私有 helm checkout，传入其 `agent-infra` 目录。
   安装器只读该提交的槽位、安装及证书声明与现役共享准入基线。
 - 在受保护 private inbox 中保留该槽获准的 Bitbucket AI/helm 仅读仓库 key 和已核对的
   `known_hosts` 原文件。核对 Bitbucket 登记的只读权限和该 key 的 OpenSSH 公钥指纹。
@@ -59,6 +67,8 @@ ordinary diff 包含时，provision 命令不接受调用方填写的阶段或 p
 | `storageClass` | 审合环境数据中的本槽位 PVC StorageClass |
 
 ## 执行与回读
+
+以下 `preview-input-installation.ts` 示例针对上节的私有 Git 来源。已采用版本包的 p3 不按此例重建。
 
 公共 GitHub HTTPS 来源校验支持调用环境中的 `https_proxy`、`HTTPS_PROXY`、`all_proxy`、
 `ALL_PROXY`、`no_proxy` 和 `NO_PROXY`。安装器保留变量的原名与原值，由 Git/libcurl
@@ -117,39 +127,10 @@ readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 
 
 ### p3 轮换同一仓库的只读授权
 
-该历史入口只服务于旧安装的审计和撤回。新建或更新的 p3 使用下述版本化配置包，
-不再读取、保留或轮换私有 Helm SSH 凭据。
-
-同槽位写队列空闲时，由原安装者在受保护环境操作。先在 Bitbucket 核实新公钥指纹及其权限，
-确认它是原 AI/helm 仓库的只读仓库授权。只有仓库读权限的实测和授权范围复核都通过后才执行。
-安装器用新 key 和原 `known_hosts` 对准确私有 main 执行只读查询。权限范围以 Bitbucket 的授权记录为准。
-
-保留 inbox 内原描述文件、原计划和对应的已安装回执，均为 0600。保留原描述文件引用的旧 key
-和主机记录以离线核对，旧授权无需联网。用独立的 0600 描述文件引用新 key 与原主机记录，
-沿用原安装者、目标、仓库和 StorageClass，并使用当前已审合的私有 main。
-选用新路径保存轮换计划与回执，保留原档案。
-
-```bash
-umask 077
-set -o noclobber
-node deploy/ack/preview-input-installation.ts rotate-plan p3 "$helm_root" "$public_sha" \
-  "$new_descriptor" "$rotation_plan" "$original_descriptor" "$original_plan" "$original_receipt"
-node deploy/ack/preview-input-installation.ts rotate-apply p3 "$helm_root" "$public_sha" \
-  "$new_descriptor" "$rotation_plan" "$original_descriptor" "$original_plan" "$original_receipt" >"$rotation_receipt"
-node deploy/ack/preview-input-installation.ts rotate-readback p3 "$helm_root" "$public_sha" \
-  "$new_descriptor" "$rotation_plan" "$original_descriptor" "$original_plan" "$original_receipt"
-```
-
-原安装者先核对计划内准确公私来源、集群和槽位身份、原安装证据、前后公钥指纹，
-以及具名 `p3-input-source` 的 UID 与 resourceVersion。原安装必须已完整回读且符合现役准入，
-所需权限仅使用安装者已有的具名 patch 权限。必须由同一计划条件更新这一个 Secret 的
-`helm-deploy-key`。回读比对原 UID、保留字段及新来源，已发布的输入无需重投。
-
-若版本争用、对象缺失或归属不明、来源不匹配、需同时迁移其他对象，或发生未确认写入，停止本次 apply，
-持原计划执行独立回读。回读显示 `installed` 时，可确认已采用新来源。回读仍为旧状态时，
-先核对原请求已结束及原对象状态，再决定是否复核新计划。采用结果未知时保持停写。
-独立回读成功后，在 Bitbucket 撤回旧授权，再核实撤回状态、新公钥指纹及原仓库的只读授权。
-后续普通预装使用新描述文件。
+本节保留原入口的查账定位。旧 `rotate-plan`、`rotate-apply`、`rotate-readback` 以原描述、安装计划、
+实际身份和 `p3-input-source` 的 UID、resourceVersion 核对当时的只读来源。
+若原操作未决，只核原件、原回执和实际归属。当前 p3 的[版本化配置包](#p3-版本化配置包)
+不读取、保留或轮换私有 Helm SSH 凭据，不执行旧轮换命令。
 
 ### 失败首装恢复的库存权限
 
@@ -190,14 +171,16 @@ p2 或 p3 启用 Agent Workload ECI 时，另由原安装者沿[有限准入入�
 
 ## p3 输入来源只读核对
 
-原发布方从受保护 `main` 手动运行 `Deploy preview`，选择 `p3` 和 `check-input-source`。
-填写按普通准备流程准入的公有仓库分支和完整 `source_sha`，保持 `replace` 与 `check_access` 为 false，其他选项留空。
+原发布程序将 `check-input-source` 提交到受保护 `main` 的 `Deploy preview`，绑定 p3、获准分支及完整 `source_sha`，
+不选择 `replace` 或 `check_access`。已有来源检查和接续沿[原编号](../../docs/agents/development-harness.md#原-p3-来源检查的下载失败接续)核对，不手动补派。
 本次派单进入原 p3 队列，仅首次 attempt 有效。原发布 runner 在 `preview-inputs` 环境具名读取
 `p3-input-source`，核对安装标记、版本绑定、内容摘要及槽位。成功只记录
 `PREVIEW_INPUT_SOURCE_CHECK_OK`、槽位、run 和 attempt。来源核对不访问私有 Git，
 也不读取目标 Secret、投递输入、构建镜像或执行 Apply。部署与验收仍须分别取得现场回执。
 
 ## 空历史失败首装恢复
+
+以下为普通槽位流程。p3 具名首装不使用 `recovery_target` 替代原预留或已完成的准备。
 
 原槽位已 `ready`，唯一失败首装的 Helm 历史已按获准流程处置，状态 Secret 仍为 `changing` 且 `freshDestroy=false` 时，
 发布方先确认最新 main 提交的 CI 已通过，再从受保护 `main` 的 `Deploy preview` 选择 `deploy`。

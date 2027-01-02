@@ -5,9 +5,9 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 
 # 验收
 
-验收环境与签收规则见[工作流 Spec §10.2](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
-用测试账号走产品正式入口。验收 Worker 只读集群。试点验收按原派单和实装回执核验，不向旧生产派发 `accept`。
-以下针对预览和旧生产的命令须先核实目标、授权和冻结状态。冻结期间不在旧生产验收。
+按[部署目标与授权](../../../docs/architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)和[现场 AC 规则](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)确认派单。
+验收 Worker 只读集群。业务验收会提交真实任务，使用获准的账号、版本和操作范围。
+只验证指定目标，未指定或目标不明时回原 Item 核对，不自行转到别的环境。
 
 ## 1. 读 AC 与环境
 
@@ -15,24 +15,22 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 
 - 已关闭、带 `acceptance:pending` 的 Issue：只验标为 `（现场）`、未勾选、也没有标「失败，转 #」的 AC。
 - 未关闭的现场 Issue（交付物是现场操作，或为下游取证而保持开放）：验全部未勾选的 AC。
-- 派单写明「生产 accept 冒烟」时没有 Issue：跳到第 3 步执行一次生产 `accept`，把运行编号和结论交回主会话。
-
-派单写了 AC 编号和环境时，只验这些 AC，按派单的环境；没写时，能在预览槽位验证的用槽位，明确要求生产的用生产。
+- 派单限定了 AC 时只验这些项。现场变更、故障注入、恢复与部署写入交原发布岗位，验收方核验实际结果。
 
 按原 Item 和 Dispatch 交回结果。核对 Issue、AC、环境、已部署 source SHA、
-实际版本、Helm revision、回执来源和有效期。生产须有具名版本，p1 没有具名版本时用完整 source SHA 标识。
+实际版本、Helm revision、回执来源和有效期。生产须有具名版本，预览按所选槽位和完整 source SHA 标识。
 已有预留或请求时沿用原编号。受理未知、暂停或副作用待核时，保留原请求、派单和证据，只读对账，不重复执行。
 
 完成条件：每条待验收 AC 都对应到一个环境。
 
 ## 2. 确认部署包含所需提交
 
-1. 读目标队列和部署证据：`node deploy/release/queue-status.mjs --target <production|p1–p5> --json`。
-   生产按 [release 第 1 步](../release/SKILL.md#1-读目标状态)读回实际版本，预览只核对本次所选槽位。
-2. 读实际运行版本：
-   - 预览：`gh workflow run deploy-preview.yml -f slot=<所选槽位> -f command=status`，在运行结果里读 source SHA 与 Helm revision。
-   - 生产：`gh workflow run deploy-production.yml -f command=status`，读版本与 Helm revision。
-3. Issue 或其 sub-issue 有交付 PR 时，确认每个合入提交都已部署：本仓库的提交用 `git merge-base --is-ancestor <合入 SHA> <部署的 source SHA>`；
+1. **平台上线试点**按[试点执行手册](../../../deploy/ack/runners/PILOT-EXECUTOR.md)回读同一 tag、实际应用 SHA、
+   镜像、配置版本、原生运行与尝试、实装 Helm revision 和受保护验证结果。不派旧生产 `status`、`verify` 或 `accept`。
+2. **预览与旧生产**的队列按[发布第 1 步](../release/SKILL.md#1-读目标状态)核对。独立获准的预览使用
+   [Deploy preview](../../../.github/workflows/deploy-preview.yml) 的 `command=status` 并明确指定同一 `slot`，
+   核对实际 source SHA、Helm revision 和安装。旧生产只在授权恢复后按原有 `status` 回读。
+3. Issue 或其 sub-issue 有交付 PR 时，确认每个合入提交都已部署：本仓库的提交用 `git merge-base --is-ancestor "$merge_sha" "$deployed_sha"`；
    部署仓库的提交与目标环境部署回执记录的部署仓库提交核对。
    没有交付 PR 时（只做现场验证或现场操作的 Issue），按 AC 写明的版本要求核对；AC 没写版本的，以当前部署版本验证并记录版本。
 
@@ -45,20 +43,29 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 ## 3. 取证
 
 - 按 AC 写明的方式验证，保存可回读的结果：请求与响应摘要、Session 或 Execution 标识、截图、日志位置。
-- 业务验收使用 `gh workflow run deploy-preview.yml -f slot=<所选槽位> -f command=accept`，或
-  `gh workflow run deploy-production.yml -f command=accept`。预览按所选槽位排队，`status`、`accept` 与回执都使用同一槽位。
-  生产可替换排队中的写入，运行 `accept` 前按 [release 第 1 步](../release/SKILL.md#1-读目标状态)核对完整队列。
-  有排队或进行中的生产写入，或队列不可读时，记为未就绪。
-- 签收前用本次验收回执记录的 source SHA 与 Helm revision 重新核对第 2 步的所需提交；验收开始前槽位或生产已换成不包含
-  所需提交的版本时，该 AC 记为未就绪，不算通过或失败。
+- **1.0 Codex**。按[模板验收](../../../docs/prd/PRD-agent-platform-M1.md#10-模板验收)使用真实 Web 新会话。
+  对话、原生 `/compact` 和带新参数的受控 Skill 各按原操作追到 API、Worker、RuntimeHost、Paseo SDK、
+  会话专用 daemon 与内置 Codex，核对原线程、实际模型与事件。压缩要看手动压缩事件和效果。
+  Skill 分别记录加载、参数生效、实际调用与结果。刷新、重连或恢复不产生重复执行。
+  旧 Driver、菜单、模拟或只有普通回答均不能代签。[加载未核实](../../../packages/agent-runtime/README.md#原生命令与-skill-的证据)就不能记 Skill 生效通过。
+- [正式试点](https://github.com/AgoraIO-Extensions/agent-infra/issues/6001)核原账号和目标同一版本。
+  保留本人付费授权、同账号两会话隔离和网络证据。只用正式目标已有权限内的 Skill，不搬入 p3 包、凭据或授权。
+  [正式采用](https://github.com/AgoraIO-Extensions/agent-infra/issues/5978)要求的只读 Connection 另核该目标的真实权限，
+  不扩大访问范围。回滚演练按[试点顺序](https://github.com/AgoraIO-Extensions/agent-infra/issues/6015)办理，验收方不发起部署。
+- [p3 预览](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810)另核最小只读调用、撤权拒绝、
+  候选撤下后新会话恢复和临时授权收尾。只验 Codex，不启动[旧四款计划](../../../deploy/ack/ACCEPTANCE-COMMAND.md#p3-四模板付费用途准备与接续)
+  或多模板 Task。原有多款绑定不能变成单款许可，遇到强制前置时报告实际阻断点。
+- 另行获准的[多模板 Task 冒烟](../../../deploy/ack/TASK-ACCEPTANCE.md)不用于 1.0 单款验收。普通槽位用 `deploy-preview.yml` 的 `command=accept`，明确指定同一槽位。
+  旧生产 `deploy-production.yml` 的 `command=accept` 仅在旧链获准恢复后适用。
+  写队列有在途请求或不可读时记为未就绪。
+- 签收前用验收回执的 source SHA 与 Helm revision 复核所需提交。换版后不再包含所需提交时记为未就绪。
 - 身份步骤先按 [AGENTS.md](../../../AGENTS.md#何时停下来问人) 使用本机已登录会话。
   仅剩用户本人才能完成的身份动作时，写清打开哪个页面、做哪一步，交回主会话。已关闭的 Issue 由上线负责人汇总，
   未关闭的在原事项记录人工步骤，用户完成后继续。
 - 证据和普通本地状态只写脱敏事件与必要的原路径引用。禁止保存凭据值、含密截图或用户会话正文。
   工具中出现凭据按 [AGENTS.md](../../../AGENTS.md#何时停下来问人) 记录事件。
 
-完成条件：每条 AC 都有通过或失败的证据，或已交回主会话等用户的一步。环境或前置能力尚未就绪、无法取证时
-（不是被测能力本身失败），记为未就绪并写明缺什么，不算失败。
+逐条记录通过、失败或未就绪。环境或前置能力尚不能取证时，写明所缺条件和恢复动作。
 
 ## 4. 记录结果
 
@@ -66,7 +73,7 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 - 失败的 AC：不修代码、不重跑部署。写一条 Issue 评论，包含脱敏结论、证据链接、部署版本与 Helm revision，然后交回主会话；
   主会话新开 Issue 后，把该 AC 标为「失败，转 #新 Issue」。
 - 未就绪的 AC：不勾选、不评论，在交回主会话的结果里写明缺什么。
-- 已关闭的 Issue：现场 AC 均已通过或转出新 Issue 后，`gh issue edit <n> --remove-label acceptance:pending`。
-- 未关闭的 Issue：全部 AC 通过后关闭，评论里写明部署版本与证据位置。
+- 已关闭的 Issue：现场 AC 均已通过或转出新 Issue 后，`gh issue edit "$issue" --remove-label acceptance:pending`。
+- 未关闭的现场 Issue：核对全部 AC 和实际操作证据后再按原分工关闭，评论里写明部署版本与证据位置。
 
 完成条件：Issue 正文的勾选、标签与评论和实际结果一致。

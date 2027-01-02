@@ -2,7 +2,7 @@
 
 ## 状态
 
-方案与 M1.1 范围已确认；本文待产品与工程最终评审。当前 M1 行为不变。
+方案与 M1.1 范围已确认，设计记录随 [#3876](https://github.com/AgoraIO-Extensions/agent-infra/pull/3876) 合入。与 [Pi 会话检查点](0060-checkpoint-session-workspaces.md)分别验收，不能据此扩大 M1。
 
 ## 背景
 

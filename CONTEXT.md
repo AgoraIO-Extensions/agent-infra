@@ -1,5 +1,7 @@
 # Agent 平台 M1 领域上下文
 
+[标准模板范围](docs/prd/PRD-agent-platform-M1.md#4-标准模板)、[运行与交付术语](GLOSSARY.md)和[模块导航](docs/agents/domain.md)分别说明产品承诺、用语和实现入口。
+
 ## Builder
 
 Builder 是运行在标准模板 Agent 上的普通任务能力。它通过现有 Connection 读取和修改代码，使用隔离分支和临时工作区提交可审计的 PR；镜像由仓库已有 CI 或用户自己的构建流程提供。Platform 不为 Builder 增加独立 API、构建服务、凭证或生命周期。
@@ -32,20 +34,18 @@ Agent 专属资源是只归属某个 Agent 的运行和持久化资源，包含�
 
 镜像发布是从一个已合入的源码提交构建 Platform、标准模板和 Runtime 镜像，并产出带不可变 digest 的发布回执。它不改变任何运行环境或 Agent，和标准模板发布、配置发布是不同的概念。
 
-_Avoid_：单说“发布”、上线、部署
+记录结果时写明发布的对象和版本。
 
 ## 部署
 
-部署是把选定的镜像及对应配置应用到具体运行环境。生产 lane 使用正式发布的镜像，预览 lane 使用选定分支提交构建的镜像。
-
-_Avoid_：发布、上线
+部署是把选定的镜像及对应配置应用到具体运行环境。试点、普通预览、p3 与暂停的旧链分别按[部署目标与授权](docs/architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)处理。
+镜像构建、同步、部署、模板采用和现场验收各有自己的回执。
 
 ## 预览 lane
 
-预览 lane 是使用受保护 `main` 上的执行器部署本仓库所选提交的固定槽位。普通部署的来源选择和逐个 PR 的回执核对见
-[release 第 4–5 步](.agents/skills/release/SKILL.md#4-部署)。
-每个槽位使用独立的 Kubernetes namespace、数据库和存储。预览验收与版本记录见
-[工作流 Spec §10.5](docs/architecture/SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)。
+预览 lane 是由受保护 `main` 上的执行器管理的固定槽位。普通部署使用所选分支和派单 `main` 历史共有的**完整提交**，
+核对方法见[发布指引](.agents/skills/release/SKILL.md#4-部署)。
+每个槽位使用独立的 Kubernetes namespace、数据库和存储。[p3 验证](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-codex-候选的通道核验)不能替代正式采用。
 
 ## 渠道绑定
 

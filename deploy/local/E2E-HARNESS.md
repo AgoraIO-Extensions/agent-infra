@@ -8,7 +8,7 @@
 Connection 服务由独立仓库部署，本地平台不再启动其健康检查脚手架；真实 Connection 联调仍需单独配置消费者授权。
 目录同步服务使用本次运行自己的镜像、私有源适配、读取 Token、TLS 和数据库角色；Worker
 通过本次运行创建且带 ownership 标记的 kind `Service`/`EndpointSlice` 访问它。禁止把旧项目
-的目录容器或 EndpointSlice 接到当前 namespace。LDAP 与企业目录源的 host 映射只放在仓库外
+的目录容器或 EndpointSlice 接到当前 namespace。[OIDC 身份服务](oidc-identity.md)与企业目录源的 host 映射只放在仓库外
 的 env 文件，不能提交到 Git。
 
 ## 固定环境
@@ -41,10 +41,9 @@ Docker context 所在 VM 的系统时钟不能回拨：Worker 签发的 Runtime 
 
 ## 镜像来源
 
-四个标准 Runtime 模板（Codex、Claude、OpenCode、Pi）、Runtime Host 和 Sandbox/Base
-分别保留镜像 Digest，由 release tag、smoke dispatch 或 full release dispatch 触发的
-`publish-images` workflow 发布。Web、API、Worker 和目录同步属于业务镜像，只在 release tag
-或 full release dispatch 时发布；本地 E2E 从固定源码构建这四个业务组件。
+[本地 Harness](e2e-harness.mjs) 的基础设施集合包含 RuntimeHost、Codex、Claude、OpenCode、Pi 和 `custom-agent-base`。
+它按集合核对镜像来源，不定义[1.0 支持范围](../../docs/prd/PRD-agent-platform-M1.md#4-标准模板)。Web、API、Worker 和目录同步从固定源码本地构建。
+工作流的发布条件和架构见[自动发布](../runtime/README.md#自动发布)。
 
 源码解包保留 Git archive 的规范权限，不继承调用者的 `umask`，避免非 root 服务无法读取配置。
 业务镜像及其私有依赖 overlay 使用固定 `SOURCE_DATE_EPOCH=0`，先导出规范化文件时间戳的
@@ -52,7 +51,7 @@ Docker context 所在 VM 的系统时钟不能回拨：Worker 签发的 Runtime 
 失败后清理。该策略避免时钟变化引起无变化源码重建的 digest 漂移；同输入 digest 不一致、
 来源、架构和 Registry 原始字节校验仍然拒绝，不能用新镜像覆盖旧的成功绑定。
 
-发布流程仅保留 `main` 浮动 tag 时，先从固定源码对应的成功 workflow run 下载
+复用已发布镜像时，从固定源码对应的成功 workflow run 下载
 `published-indexes-<sourceRevision>-<attempt>` artifact，并设置
 `E2E_HARNESS_PUBLISHED_INDEXES_FILE=/absolute/path/to/published-indexes.jsonl`。
 该文件必须来自已确认的官方发布 run。Harness 要求六个 Runtime 镜像的 `commitSha`
@@ -63,8 +62,8 @@ Docker context 所在 VM 的系统时钟不能回拨：Worker 签发的 Runtime 
 源码 tag。缺少镜像时，只在指定的 `PLATFORM_LOCAL_DOCKER_CONTEXT` 中从干净临时
 worktree 构建和推送 Runtime 集合，不触发 Worker 或目录同步的发布构建。
 
-GitHub workflow 为基础设施镜像发布 `linux/amd64` 和 `linux/arm64`，并生成多架构 index。
-tag 只用于定位，Helm、Worker 和 Agent 配置始终使用不可变 Digest。
+[发布工作流](../runtime/README.md#自动发布)当前只生成 `linux/amd64` 的 index。单独构建其他架构的能力不证明发布回执包含该架构。
+Tag 只用于定位，Helm、Worker 和 Agent 配置使用不可变 Digest。
 
 构建代理须覆盖 Docker 客户端的 registry 授权请求与 builder 的基础镜像下载；
 `E2E_HARNESS_BUILD_PROXY` 传入的 build args 只覆盖构建步骤。可以为本次具名 Docker
@@ -156,7 +155,7 @@ Agent 默认 Relay Key 的 `/models`。Relay 负责模型白名单，保存时�
 
 ## 文件数据面（分阶段）
 
-文件 E2E 仍由 #3060 跟踪，Harness 的 `verify` 不执行它。需要显式启用时才设置：
+[文件 E2E](../../docs/architecture/FILE-storage-deployment.md#验收)单独取证，Harness 的 `verify` 不执行它。需要显式启用时才设置：
 
 开启前必须先按[旧 Runtime 镜像检查与迁移顺序](../../docs/architecture/FILE-storage-deployment.md#启用前检查旧-runtime-镜像)
 盘点全部已保存 Agent 镜像和现存 Sandbox，把旧镜像迁移到包含 #3256 修复的已验证镜像，
@@ -240,7 +239,7 @@ Agent 默认 Relay Key 的 `/models`。Relay 负责模型白名单，保存时�
 
 API/Worker 的私有 `configuration.mjs` 是部署 adapter，不是业务代码或 Secret 容器。
 可复制 [`environment.mjs`](./environment.mjs) 到同一私有目录：基础 URL、开关和文件路径
-用环境变量读取，敏感值只通过 `_FILE` 读取。LDAP、目录、Registry、Model Catalog、
+用环境变量读取，敏感值只通过 `_FILE` 读取。OIDC、目录、Registry、Model Catalog、
 Kubernetes policy、签名和 keyring 仍由受审阅 factory 组装；它们不能通过任意字符串环境变量
 绕过类型和当前事实校验。Worker 的 `templateModelBindings` 使用 Harness 提供的
 `AGENT_INFRA_RUNTIME_IMAGE_REPOSITORY` 与 `AGENT_INFRA_RUNTIME_IMAGE_DIGEST`，并继续由

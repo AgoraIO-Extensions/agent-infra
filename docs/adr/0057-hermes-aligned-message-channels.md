@@ -2,7 +2,7 @@
 
 ## 状态
 
-待文档评审，关联 [Spec #4580](https://github.com/AgoraIO-Extensions/agent-infra/issues/4580) 与
+设计随 [#4590](https://github.com/AgoraIO-Extensions/agent-infra/pull/4590) 合入，关联 [Spec #4580](https://github.com/AgoraIO-Extensions/agent-infra/issues/4580) 与
 [文档任务 #4582](https://github.com/AgoraIO-Extensions/agent-infra/issues/4582)。
 本 ADR 修订 [ADR-0033](0033-in-flight-messages-wecom-ordering-and-streaming-progress.md) 的企微默认模式、
 附件合并窗口、`/new`、流式收口与主动最终结果取舍；既有 Web 默认、持久等待和 supplementary 幂等责任保留。
@@ -26,13 +26,13 @@ Hermes 提供相近的交互行为，然而其 Adapter、共享 Base、busy 与 
 - 企微先采用，未来获准 IM 复用共用行为并分别核查成熟 SDK 与真实能力；本次不接入新渠道。
   不引入 Python sidecar、完整 Hermes Runner、OpenClaw 宿主兼容层或其他未经确认的渠道快捷命令。
 
-一个结论只在以下文档中完整定义，本 ADR 记录取舍和来源，不能覆盖它们：
+产品以 PRD 为准。下表列出设计来源与操作入口，适用范围见[文档依据](../../AGENTS.md#source-of-truth)。
 
-| 权威 | 内容 |
+| 来源 | 内容 |
 | --- | --- |
 | [平台 PRD §10.3、§10.5](../prd/PRD-agent-platform-M1.md#103-企微会话) | IM/Web/API 默认、个人当前会话模式、停旧清队、历史与用户结果去向 |
 | [工程 Spec §12.5](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#125-执行中消息的补充指令与排队)、[§14.2](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#142-企微) | 策略/持久批次、跨轮次前驱、旧内容关闭、累计流、唯一最终结果及能力门禁 |
-| [Runtime HLD §8.1](../architecture/HLD-agent-runtime-M1.md#81-消息与命令幂等) | 原子受理/stop、lease/fence、取消屏障、未知接受结果与真实终态 |
+| [Runtime HLD §8.1（冻结参考）](../architecture/HLD-agent-runtime-M1.md#81-消息与命令幂等) | 原子受理/stop、lease/fence、取消屏障、未知接受结果与真实终态 |
 | [企微部署](../architecture/WECOM-text-deployment.md#共用执行与回复) | 装配、固定提示、分传输的窗口/主动能力证据和验收资源 |
 | [CONTEXT](../../CONTEXT.md#渠道会话) | 渠道绑定、渠道会话、忙时模式等领域词汇 |
 
@@ -67,7 +67,7 @@ Hermes 基线为提交 `ccd8fab2fa1d830a46cfeefe47c155d5d6a9aeea`。下表是行
 
 下表记录固定源码、上游可观察结果和平台目标。实跑输出来自固定提交的 Gateway/企微 Adapter、
 合成输入与受控发送或时钟。只归一化 ID、时间戳及资源名，保留次数、内容、final 标志和相对顺序。
-表中平台目标待后续实现与验收。
+表中平台目标需按各自实现与实测结果核实。
 
 | 切片与场景 | 固定上游依据及结果 | 平台可观察预期 |
 | --- | --- | --- |

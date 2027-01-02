@@ -1,5 +1,7 @@
 # 隔离 ACK 的 Pi 工作区检查点故障验收
 
+本页只记录原 p1 的 Pi 存储专项。不作为 [1.0 Codex 发布](../../docs/prd/PRD-agent-platform-M1.md#4-标准模板)前置。
+
 本入口用于 [#4992](https://github.com/AgoraIO-Extensions/agent-infra/issues/4992) 的两个 Pod 丢失时点。
 原发布方在 p1 隔离窗口完成同源部署、Apply/Verify，并回填 App 提交、Helm revision、namespace UID、
 各实际镜像摘要和 [S3 Adapter 契约回执](../../docs/architecture/FILE-storage-deployment.md#会话工作区检查点)。
