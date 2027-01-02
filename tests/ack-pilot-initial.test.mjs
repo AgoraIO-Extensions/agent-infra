@@ -26,6 +26,7 @@ import {
 import { attach, mount } from "./support/pilot-control-boundary.mjs";
 import { fixture } from "./support/pilot-control-fixture.mjs";
 import "./support/pilot-initial-admission.mjs";
+import "./support/pilot-initial-check.mjs";
 import "./support/pilot-initial-direct.mjs";
 import {
 	privateScope,
@@ -512,6 +513,77 @@ test("pool and initial inspection require distinct logins and exact groups", (t)
 		`PILOT_INITIAL_NOT_INSTALLED_NEXT ${slot(first)}`,
 	);
 	assert.deepEqual(f.attempts, []);
+});
+
+test("initial check: compare the legacy audit filter against all original 17 object declarations", async (t) => {
+	const { stagingWorkloadAuditCovered, parseProductionBaselineAuditEvent } =
+		await import("../deploy/ack/production-baseline-audit.ts");
+	const { resources, collection } = await import(
+		"../deploy/ack/runners/pilot-initial-records.ts"
+	);
+	const { legacyAuditFilter } = await import(
+		"../deploy/ack/runners/pilot-initial-check.ts"
+	);
+	setup(t, false, undefined, { reviewed: true });
+	const items = names(initialMaterial());
+	const covered = items.filter((item) =>
+		stagingWorkloadAuditCovered(
+			namespace(item)
+				? resources[item.kind]
+				: `${resources[item.kind]}.${item.apiVersion.split("/")[0]}`,
+			namespace(item),
+		),
+	);
+	const missing = items.filter((item) => !covered.includes(item));
+	assert.equal(legacyAuditFilter.total, items.length);
+	assert.equal(legacyAuditFilter.maximum, covered.length);
+	assert.equal(
+		legacyAuditFilter.cluster,
+		covered.filter((item) => !namespace(item)).length,
+	);
+	assert.equal(
+		legacyAuditFilter.material,
+		covered.filter((item) => namespace(item) === "agent-infra-deployer").length,
+	);
+	assert.equal(legacyAuditFilter.omitted.count, missing.length);
+	for (const item of missing) {
+		assert.equal(item.kind, legacyAuditFilter.omitted.kind);
+		assert.equal(namespace(item), legacyAuditFilter.omitted.namespace);
+	}
+	for (const request of covered) {
+		const objectRef = {
+			namespace: namespace(request),
+			resource: resources[request.kind],
+		};
+		const at = "2026-12-31T00:00:00Z";
+		const event = parseProductionBaselineAuditEvent({
+			auditID: slot(request),
+			stage: "ResponseComplete",
+			verb: "create",
+			responseStatus: { code: 201 },
+			requestURI: collection(request),
+			user: { username: "synthetic" },
+			objectRef,
+			requestReceivedTimestamp: at,
+			stageTimestamp: at,
+			requestObject: request,
+			responseObject: {
+				...request,
+				metadata: {
+					...request.metadata,
+					uid: "response-only",
+					resourceVersion: "99",
+				},
+			},
+		});
+		assert.deepEqual(event.objectRef, objectRef);
+		assert.equal(event.requestObject, undefined);
+		assert.equal(event.responseObject, undefined);
+		assert.equal(event.objectResponse, undefined);
+	}
+	t.diagnostic(
+		JSON.stringify({ legacyAuditFilter, projected: covered.length }),
+	);
 });
 
 test("zero inventory and permanently barred name, independently witnessed first reservation and live role readbacks", async (t) => {

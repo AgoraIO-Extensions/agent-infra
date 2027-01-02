@@ -1,18 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { verify, X509Certificate } from "node:crypto";
-import { type BigIntStats, closeSync, constants, fstatSync, globSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { hostname } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { checkPilotWindow } from "../pilot-current.ts";
 import { pilotBytes, pilotDigest, pilotJson } from "../pilot-version.ts";
-import { commitment, validDigest } from "./pilot-origin.ts";
+import { validDigest } from "./pilot-origin.ts";
+import { measureProgram, nodeDigest } from "./pilot-initial-measure.ts";
 import type { InitialRequest } from "./pilot-initial-run.ts";
 
 const purpose="pilot-initial/1";
-const root=fileURLToPath(new URL("../../../",import.meta.url));
 const roles={
 	operator:["prepare","inspect","create","reconcile","verify"],
 	installer:["pool","readback"],writer:["readback"],custodian:["readback"],
@@ -84,37 +81,6 @@ export function signedBody(envelope:any, expected:Pin) {
 	return canonical(body);
 }
 
-// Recompute the executable's identity and the actual reviewed source set.
-// No filename or include list comes from an approval or an installer.
-const measured=new Map<string,{identity:string;digest:string}>();
-function fileDigest(path:string) {
-	const identity=(stat:BigIntStats)=>{
-		assert(stat.isFile());
-		return [stat.dev,stat.ino,stat.ctimeNs,stat.size].join("/");
-	};
-	assert(realpathSync(path)===path);
-	const before=identity(lstatSync(path,{bigint:true}));
-	const previous=measured.get(path);
-	if(previous) {
-		assert(previous.identity===before);
-		return previous.digest;
-	}
-	const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
-	try {
-		assert(before===identity(fstatSync(fd,{bigint:true})));
-		const digest=pilotDigest(readFileSync(fd));
-		assert(before===identity(fstatSync(fd,{bigint:true})) && before===identity(lstatSync(path,{bigint:true})));
-		measured.set(path,{identity:before,digest});
-		return digest;
-	} finally {closeSync(fd);}
-}
-function codeDigest() {
-	const files=globSync(["deploy/ack/**/*.{ts,mjs}","deploy/release/**/*.{ts,mjs}",
-		"packages/contracts/src/**/*.ts","packages/image-registry/src/**/*.ts","package.json","pnpm-lock.yaml"],{cwd:root}).sort();
-	assert(files.includes("deploy/ack/runners/pilot-initial-run.ts"));
-	return commitment(files.map(path=>[path,fileDigest(join(root,path))]));
-}
-
 export function managedGrant(input:InitialRequest) {
 	const bytes=execFileSync("/usr/bin/osascript",["-l","JavaScript","-e",managedQuery],{
 		cwd:"/",env:{HOME:"/nonexistent",LC_ALL:"C"},timeout:5000,maxBuffer:128*1024,stdio:["ignore","pipe","pipe"],
@@ -158,7 +124,7 @@ export function managedGrant(input:InitialRequest) {
 		keys.add(key.publicKeySha256);
 	}
 	exact(grant,{purpose,sequence,change:input.change,host:hostname(),uid,role,actor,action:input.action,unavailable,
-		codeSha256:codeDigest(),nodeSha256:fileDigest(process.execPath),issuers:grant.issuers,target,notBefore,expires,
+		codeSha256:measureProgram().sha256,nodeSha256:nodeDigest(),issuers:grant.issuers,target,notBefore,expires,
 		route:role==="operator"?"original-manager":"https-required",stateSha256});
 	checkPilotWindow(notBefore,expires);
 	return {grant,rawSha256:pilotDigest(bytes)};
