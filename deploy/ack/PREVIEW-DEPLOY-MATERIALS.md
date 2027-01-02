@@ -1,5 +1,10 @@
 # 预览部署的非 Git 材料
 
+1.0 只投递获准的 Codex 范围。先核[原安装、预留与许可](../../docs/agents/development-harness.md#p3-单次发布的双侧核对)和
+[普通预检](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)。
+历史多模板材料和已停用的签件按原号保留，不能删项、改签或挪用其他模板的额度。
+需整组输入的旧程序不能直接承接单款任务。
+
 此供应路径沿用 [工作流 Spec §10.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)。
 配置与候选由 p3 版本化配置包选定，材料 Secret 仍独立供应，包只保留安装身份，不包含材料 Secret 的原始内容。
 新槽位的 Git 配置只提交配置和具名材料引用。p1 历史的 Git 材料仍可被原安装读取。
@@ -35,7 +40,7 @@ resourceVersion 替换 `agent-infra-preview-control/<slot>-deploy-material-sourc
 
 ```bash
 AGENT_INFRA_KUBECONFIG=/absolute/path/authorized-kubeconfig node deploy/ack/preview-deploy-materials.ts \
-  provision p2 /absolute/path/approved-private-config <private-commit> /absolute/path/private/inbox/<file>
+  provision p2 "$approved_config" "$private_commit" "$inbox_file"
 ```
 
 私有配置目录为已批准提交的 `agent-infra` 子目录。命令核对私有 helm SSH origin、受信远端 `main` 的当前提交、所选槽位的干净配置和受信集群 UID，并从已批准的 Git 对象读取配置引用。inbox 文件为 `files` 所列的接收路径到规范 Base64 的
@@ -109,18 +114,18 @@ node --import <受信接入模块> deploy/ack/preview-deploy-materials.ts \
 
 ### p3 两次中止后的独立测量
 
-[本次接替](https://github.com/AgoraIO-Extensions/agent-infra/issues/6178)仅适用原安装和原派单。
+下文记录[原接替](https://github.com/AgoraIO-Extensions/agent-infra/issues/6178)的版本与审批条件。原四款实测安排已被[Codex 单款决定](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810)取代，不续用旧时限或许可。
 `p3-remaining-6045.json` 对应原创建与唯一领取，`p3-measurement-6045.json` 只对应第二组。
-两组永久停新。另审的 `.github/p3-next-measurement-6045.json` 必须是受保护主线的独立新增，
-缺件、撤回或失效时不回退。先核两段原历史，再核本次受评与实合、唯一成功门禁和当前主线。
+两组永久停新。原方案另以 `.github/p3-next-measurement-6045.json` 记录新组，核对两段历史、受评与实合、门禁和主线。
+缺件、撤回或失效时不回退。
 
 原安装者在受信装配中按创建组、第二组的顺序分别给出原稿、运行目录和当时的失败答复。
 答复只核原持有人保留的语义，不能由中断标记推断或补造标准错误输出。分别核首次采样前的控制流、
 创建身份、四份条件删除和核空结果，第二组还要核原目录身份和未闭的首次探测。
-原供方只按创建组查回已领事实，仍用同一未交整供收件位。原签发方逐对核两份相邻原文、
-四款未用和当期授权，发布方分别核两组停新、无在途及无未决撤回。任一未知即停。
+原供方按创建组查回已领事实，保留同一未交整供收件位。原四款许可和核对结果只作历史对账，不能改签为 Codex 的当期许可。
+发布方仍须核实两组停新、无在途、无未决撤回。任一未知即停。
 
-新组在固定独立目录排他进入一次。更换运行号、输入或目录不产生新资格。四节点实测、逐次撤策、
+原设计只允许新组在固定独立目录排他进入一次。更换运行号、输入或目录不产生新资格。四节点实测、逐次撤策、
 组装及清退核空后，封包原址和字节用于配置写及整供前核对。配置写答和同件回读齐备后才可整供。
 消费进程只读查回该次交付，失答只对账。旧目录及原件保持只读，实际办理另需当期许可和各方实核。
 
@@ -133,8 +138,8 @@ attempt 和归档摘要。具名长期材料独立绑定所选槽位已核准的
 绑定到实际 namespace。材料只在该次 runner 的受保护目录以 `0600` 文件使用，随该次工作目录清理。
 在写入边界检查源对象 UID 和 resourceVersion 未变，失败或漂移不发布成功。新槽位缺源时报告未就绪。
 
-镜像 Prepare 通过受信 SSH 的 `git archive` 只读取所选 lane 文件。
-非 p1 输入发布器也以远端归档逐路径读取。部署输入只含列明的环境配置和应用配置文件。
+p3 使用[安装者投递的版本包](PREVIEW-INPUT-INSTALLATION.md#p3-版本化配置包)，不读取私有 Git。
+仍使用私有 Git 来源的槽位中，镜像准备通过受信 SSH 的 `git archive` 只读取所选 lane 文件，非 p1 输入发布器按远端归档逐路径读取。部署输入只含列明的环境配置和应用配置文件。
 新槽位的 `deploy-materials.json` 必须列出 `secrets.json` 的全部引用、Relay 密钥及已声明的应用私有材料。
 材料源须与描述文件的路径集合完全一致。启用 Skill Hub 时才要求 Skill 包准入签名材料。启用内置 MinIO 后，
 即使仅使用 File Exchange，也必须提供其具名存储 Secret 的两个键。基础内部签名、OIDC、目录及数据库材料仍为必需。
@@ -175,7 +180,7 @@ Prepare 发布和已获准的 Agent 当前修订。测试者须持有该 Agent �
 Browser declaration schema 解析并以 JSON 序列化后的 SHA-256。选用已包含本能力的 App 和执行器，
 分别沿普通预览的来源资格核对精确提交和同源回执。
 
-四模板普通预检仍执行原 Claude Native 校验。具名 Claude Paseo 使用同一安装的独立单 Agent
+原多模板预检执行 Claude Native 校验，以下为独立的浏览器候选路径，不用于 1.0。具名 Claude Paseo 使用同一安装的独立单 Agent
 测量，经正式模型和容量校验后派生 API/Worker 的只读配置。正式部署以原 Helm revision、
 预检归档及安装回读为准。交接时提供槽位与 namespace UID、App SHA、Prepare run/attempt、
 目标 Agent 与配置修订、Claude digest、采用归档和正式部署回执。候选只适用于原安装的
@@ -202,22 +207,22 @@ Worker 从固定标记读回部署完成回执。原始 Scope 仅挂载到 Worke
 从已核准且可用的 p3 普通安装开始。先核对同一 Preview Prepare 发布、正式目录和目标 Agent 当前修订。
 由原安装者沿[版本包流程](PREVIEW-INPUT-INSTALLATION.md#p3-版本化配置包)核对
 `environments/p3/operator/paseo-stdio-candidate.json`。本次按[逐版复用和撤下](../../docs/agents/development-harness.md#p3-逐版复用和撤下)核对启用条件。
-同一份材料只选择一个目标。
+同一份材料只选择一个目标。1.0 中 `templateId` 和 `provider` 均须为 `codex`。
 
 | 对象 | 内容 |
 | --- | --- |
 | `scope` | `schemaVersion: 1`、`namespace: agent-infra-preview-p3`、精确 App `source`、Prepare `releaseRun` 和 `attempt`、毫秒时间戳 `validUntil`、获准员工 `userIds` |
 | `target` | `slot: p3`、实际 `clusterUid`、`namespaceUid`、`installationId`、`agentId`、数字 `configurationRevision` 与 `runtimeRevision`、正式镜像 `imageDigest` |
-| `target` 的运行参数 | `templateId` 和 `provider` 均取 `codex`、`claude`、`pi`、`opencode` 中的同一个值。使用 `transport: paseo-sdk-pod`、`paseoVersion: "0.17.4"`、`sessionLayout: session-sandbox` |
+| `target` 的运行参数 | 旧 Schema 还接受其他模板，不能用这些枚举推断授权。使用 `transport: paseo-sdk-pod`、`paseoVersion: "0.17.4"`、`sessionLayout: session-sandbox` |
 | 可选 `readOnlyConnectionAction` | `schemaVersion: 1`、已核准的 `serviceRef`、`contract: {ref, revision}`、`effect: READ`、带精确版本的 `actionId`、原发现工具的 `executeToolSha256` |
 
 文件不填写 `installedRun` 或 `installedAttempt`，由单一部署写入者按实际安装运行派生。
 动作仅投影给 Worker。摘要使用 `paseoReadOnlyExecuteToolDigestV1` 对原发现
 `execute_action` 声明计算。Connection 安装、工具发现、执行授权、原操作和审计按原业务门禁核对。
 
-Claude 同时沿原流程提供 Worker 的具名浏览器 Scope 和 `browser_declaration`，并在 stdio 目标中填写同一
+原 Claude 候选另有 Worker 的具名浏览器 Scope 和 `browser_declaration`，在 stdio 目标中填写同一
 作用域的 `browserScopeSha256`。该摘要使用原 Claude target 与去掉 `claudePaseo` 的 Scope 计算。
-原浏览器隔离准入独立核对。其他三个模板的选择文件省略浏览器投影。
+Codex 的选择文件省略该浏览器投影。原发布请求中核定的构建声明仍随共享镜像来源核对。
 
 写入者先验证正常目录与网络，再在原预检 Job 中测量所选正式镜像和具体 Provider。预检检查
 Session 的私有内存挂载、固定转接文件以及实际模型日志，保留同次容量与安装归档。
@@ -225,8 +230,7 @@ Session 的私有内存挂载、固定转接文件以及实际模型日志，保
 状态输出的候选摘要、有效期和 `sourceRun` 可用于对应正式载荷，另核准入登记已打开。
 离线渲染及预检回执用于核对装配。实际原生工具调用和授权由 [#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 现场核验。
 
-撤下时删除选择文件。Claude 同时从受保护配置移除原具名浏览器 Scope，再按普通受保护
-`deploy` 提交并核对同槽部署。候选登记先关闭，新决定立即拒绝，原决定排空前写入保持未完成。
+撤下时按已核准的配对版本移除选择文件，经[原受保护发布入口](../../docs/agents/development-harness.md#p3-逐版复用和撤下)核对同槽部署。候选登记先关闭，新决定立即拒绝，原决定排空前写入保持未完成。
 按原 Worker Pod 和容器退出、原 Session 集合及授权失效回读确认撤下。待状态恢复为 `deployed` 且
 当前部署已无候选回执，再在新会话核对正式路径。保留原 release 证据，已有会话仍使用原记录进行读回和停止。
 任何未知结果保留在原发布或原操作上，沿原状态重查。只有已安装的同一精确归档与运行符合门禁时才可补全采用。
@@ -304,7 +308,7 @@ runner 才在提交意图落盘后从模型 Pod 逐解析器核 A、AAAA、CNAME
 `64d2e246` 也曾在 pending 通过前拒绝。该版单独核对首装和具名 runner 时，两者均在 V4 请求前报
 `PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN`。这些旧拒绝不能证明更早的取件或写入未受理。
 
-**本次 p3 普通首装（`19779f8a`）。** 依[工程 Spec §10.4.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)
+**历史诊断（`19779f8a`）。** 依[工程 Spec §10.4.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)
 区分本机停派、原运行取消和业务撤权。按原 run/attempt、作业及 Execution 核对最早失败步骤和已受理效果。
 
 1. 先核原发布组的当次用途和原签发及材料方的试跑授权。由[原材料引用](#受保护配置引用)核同一安装与实际 UID、
@@ -318,23 +322,21 @@ runner 才在提交意图落盘后从模型 Pod 逐解析器核 A、AAAA、CNAME
    尝试、结果及用量，分别核终态与每件资源的清理。外层即使记下 `"submitted":"accepted"`，也不能凭它证明模型受理或结清。
    后续 `readInitialAccount` 固定抛错，外层还要求已结和非空用量，均按实现缺口处理。用量未报或费用待核不抹去已证结果。
 4. `"submitted":"unknown"`、`unavailable`、零退出码或取消请求均不能单独证明效果。受理、结果或清理未明只在原权限内按原号核回，
-   不进下一款。外层不换包、换号或换目录补派，内层不因转发中断重启，不重交 V4 或先续权再查，不用浏览器采样或历史归档补证。
+   停止新请求。外层不换包、换号或换目录补派，内层不因转发中断重启，不重交 V4 或先续权再查，不用浏览器采样或历史归档补证。
 
-**本次 p3 普通首装的 Native 试跑。** 上述固定拒绝和读账抛错只描述 `19779f8a`。现按
-[工程 Spec §10.4.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)核原签发与用权。
+**1.0 的 p3 首装**按[普通 V4 模型预检](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)只核 Codex。
+[签件解析](preview-initial-trial.ts)、[安装核对](preview-initial-measurement.ts)和[批次执行](preview-template-preflight.ts)
+仍包含原四款校验，不是单款投递入口。按原安装、UID、配置和材料版本核 `initialTrialSha256`、原授权和实际付款人。
+不能从已有文件、Key 摘要或 V4 Grant 推定用权。实际装配未核清或无法按单款执行时报告阻断，不起额外作业。
 
-1. 原签发方提供同一安装、配置版和材料版的静态原件。按包内 `initialTrialSha256` 核原字节，写方核四款 Native 的整组及逐款绑定。
-   不把签发重排、改写成受理答复或在封存后补入。缺据不从环境、作业、父进程消息或 Key 摘要推定授权。
-2. [runner](template-model-preflight-runner.mts) 沿原入口写入独占意图并复核签名、实例和出站策略。
-   [提交前](preview-initial-measurement.ts)按本进程核过的原包摘要读取签发，唯一匹配本款选择与原付款绑定。
-   开读 Key 前及交付前核当期权限与期限，缺证、失效或撤回即停新投。此路径无需注入独立受理回调。
-3. 每款只交付一次 V4 Turn。同一 Turn 内每次 Responses 或 Messages 仍按原授权和指定 Key 由 Sub2API 鉴权计费。
-   按原意图和操作、尝试逐笔核回结果、用量和清理，费用未明单列。失答只查原号，不重发。
+原 [runner](template-model-preflight-runner.mts) 的独占意图、实例、出站策略、授权与期限复核保留。
+Codex 预检限一次 V4 Turn。按原操作与尝试核实受理、结果、用量、费用和清理，失答只查原号。
+员工个人及 Agent 默认用途另按原申请核对。预检不能签收员工 Web 新会话的 Paseo 效果。
 
 `terminal-evidence` 区分绑定的 Runtime 终态（`TEMPLATE_PREFLIGHT_RUNTIME_*`）、模型事实
 （`TEMPLATE_PREFLIGHT_MODEL_FACT_*`）、回复不匹配（`TEMPLATE_PREFLIGHT_REPLY_MISMATCH`）、
 事件读取、重放或绑定校验失败，以及证据读写失败。
-普通预览可从原生 Claude Pod 的原轮次中读取已有传输诊断，细分已观察到的模型事实 unknown。
+另有授权的 Claude 历史排查可从原生 Claude Pod 的原轮次中读取已有传输诊断，细分已观察到的模型事实 unknown。
 只有会话、轮次、模型配置和单个主模型请求的事实一致，且仍在原读证据时限内，才报告
 `TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN_UPSTREAM_HTTP_5XX`（观察到上游 HTTP 5xx）、
 `TEMPLATE_PREFLIGHT_MODEL_FACT_UNKNOWN_TRANSPORT`（传输异常）或

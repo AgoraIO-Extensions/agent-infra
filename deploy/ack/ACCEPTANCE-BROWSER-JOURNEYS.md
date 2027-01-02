@@ -1,6 +1,6 @@
 # Owner 浏览器验收
 
-`acceptance-browser-journeys.ts` 提供原 `accept --browser` 的可调用流程。调用方在启用原开关时传入四模板
+`acceptance-browser-journeys.ts` 提供[交互式 `--browser`](ACCEPTANCE-COMMAND.md) 的可调用流程。调用方按所选模板传入
 API 结果、选定的 App 工作树、受信 HTTPS 来源、私有证据目录和验收取消对象。OIDC 路径传入由
 `signInEmployee` 核验的 Owner。流程在打开页面前核对员工来源及 Owner 角色。兼容路径传入调用方已验证的会话 Cookie
 和解析地址，由流程创建独立 Chromium。

@@ -6,4 +6,4 @@
 
 读取可以取消。同一页面上的其他请求仍可继续。已经发出的写入按生命周期等待结果，浏览器与宿主资源由 `closeAcceptanceBrowsers` 关闭。
 
-验收 Pod、宿主部署编排和正式验收命令的接线后续按对应环境完成。合成验证由独立 Chromium 上下文和本机回环服务提供，使用 `AGENT_INFRA_TEST_REAL_OIDC_BROWSER=1` 启用浏览器专项。
+[交互式登录](ACCEPTANCE-LOGIN.md)按所选环境装配浏览器和桌面。合成验证由独立 Chromium 上下文和本机回环服务提供，使用 `AGENT_INFRA_TEST_REAL_OIDC_BROWSER=1` 启用浏览器专项。

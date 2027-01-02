@@ -4,7 +4,13 @@
 
 本文已冻结（2026-12-21，留档 tag [`docs-freeze-2026-12-21`](https://github.com/AgoraIO-Extensions/agent-infra/tree/docs-freeze-2026-12-21)），只作参考；与代码不一致时以代码和主 Issue 的 `AC-N` 为准，授权与隔离边界见 [AGENTS.md](../../AGENTS.md#source-of-truth)。
 
-本文定义 Connection M1 的独立 Direct MCP/API GitHub Pilot。产品行为以 [Connection M1 产品需求](../prd/PRD-connection-M1.md) 和 [Agent 平台 M1 产品需求](../prd/PRD-agent-platform-M1.md) 为准；跨系统工程边界以 [M1 工程架构 Spec](SPEC-agent-infra-M1-engineering-architecture.md) 为准。
+记录的是[独立 Connection 的 GitHub Pilot](../prd/PRD-connection-M1.md#10-首个-github-pilot-验收)，
+不用于界定平台单账号上线试点或其他 Provider 的测试范围。
+[Connection PRD](../prd/PRD-connection-M1.md)与[平台 PRD §9](../prd/PRD-agent-platform-M1.md#9-connection-集成)
+规定产品行为。客户端身份传递、安装交付与跨系统授权见[工程 Spec §13](SPEC-agent-infra-M1-engineering-architecture.md#13-connection-架构)。
+服务端代码与发布契约在[独立仓库](SPEC-agent-infra-M1-engineering-architecture.md#5-单仓库结构)。
+[平台 Web 的 OIDC 登录](../prd/PRD-agent-platform-M1.md#11-依赖与边界)与[Connection 自行确认的 LDAP Principal](../prd/PRD-connection-M1.md#6-principalconsumer-与授权)分别处理。
+同一邮箱、Owner 身份或 Agent 关联不能代替使用者授权。
 
 Connection 是独立系统、独立部署单元、独立数据库和独立授权权威。Agent Platform 通过各 Agent 的 Consumer 使用 Connection，不是其代理、issuer、Grant store、Provider executor 或审计权威。旧 Platform Tool Gateway、delegated assertion 和 Platform policy fence 不属于当前架构。
 
@@ -59,7 +65,7 @@ Direct MCP Client 使用已注册 Consumer 的标准 MCP OAuth Authorization Cod
 
 ### 5.1 Principal
 
-Connection 使用部署批准的 LDAP profile，以 `issuer + stable uid` 映射 Principal。LDAP 必须使用 TLS；客户端校验证书链和服务端 hostname，拒绝匿名 bind，并为 bind、查询和响应设置 deadline。DN、filter 和用户名输入必须按 LDAP 语法转义，禁止字符串拼接注入。密码只存在于单次验证过程，不进入持久化、Token、Cookie、日志、错误、审计或模型上下文。邮箱、显示名和登录名不能作为授权键。若具名 LA3 Pilot 获准使用明文 LDAP，必须固定到该具名环境的专用 private endpoint、批准的网络路径和明确的环境配置，并由具名 Security/SRE Owner 记录风险接受；禁止动态 endpoint、TLS downgrade 或 fallback，并在启动门禁中拒绝进入其他环境。
+Connection 使用部署批准的 LDAP profile，以 `issuer + stable uid` 映射 Principal。LDAP 必须使用 TLS；客户端校验证书链和服务端 hostname，拒绝匿名 bind，并为 bind、查询和响应设置 deadline。DN、filter 和用户名输入必须按 LDAP 语法转义，禁止字符串拼接注入。密码只存在于单次验证过程，不进入持久化、Token、Cookie、日志、错误、审计或模型上下文。邮箱、显示名和登录名不能作为授权键。[原 LA3 Pilot 的限定例外](../adr/0005-use-one-account-backed-connection-authority.md)仅记录当时的批准范围。该例外要求固定到该具名环境的专用 private endpoint、批准的网络路径和明确的环境配置，并由具名 Security/SRE Owner 记录风险接受。禁止动态 endpoint、TLS downgrade 或 fallback，并在启动门禁中拒绝进入其他环境。
 
 Principal 状态由 Connection 自己复核。LDAP 不可用、结果非法、Principal 撤销或 recovery generation 不匹配时，敏感操作 fail closed。
 
@@ -77,7 +83,7 @@ OAuth client 准备只在
 定义；获准 v2 登记后端的服务凭据保管例外沿同节及 §13.5.3，v1 无秘密合同保持。
 登记认证及 Agent 服务凭据都不成为 MCP 或用户 Grant 权限，Connection 的当前身份、
 实例与授权检查不变。
-Connection 尚未发布原 OAuth 事务回读合同时，Platform 的动态手工安装可按工程 Spec
+仅在原 OAuth 事务回读合同尚未获准使用且各项例外条件仍有效时，Platform 的动态手工安装可按工程 Spec
 [§13.5.1 的 M1 限时例外](SPEC-agent-infra-M1-engineering-architecture.md#1351-字段与配置来源)，
 用 EP-1060 实例回读和一致性约束代替主体映射核对；Connection 侧的行为和检查不变。该例外以
 Connection 实例绑定不变式为外部前提：DEVICE 实例只接受首个批准它的 Principal。该前提不在

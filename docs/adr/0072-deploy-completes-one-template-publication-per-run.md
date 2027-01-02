@@ -5,7 +5,7 @@
 [#5509](https://github.com/AgoraIO-Extensions/agent-infra/issues/5509)。规则只在
 [工作流 Spec §10.3.3](../architecture/SPEC-ai-native-development-workflow.md#1033-标准模板自动发布)与
 [工程 Spec §10.4.2](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1042-标准模板自动发布)维护，本 ADR 只记录理由。
-本 ADR 取代 [ADR-0052](0052-automate-template-publication-with-purpose-bound-service-authority.md) 中「真实管理员批准精确目录发布」与
+本 ADR 限于[旧生产执行器](../architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)，取代 [ADR-0052](0052-automate-template-publication-with-purpose-bound-service-authority.md) 中「真实管理员批准精确目录发布」与
 「在切换目录前准备」两点。
 
 改变模板镜像的版本此前要多次运行：
@@ -49,4 +49,4 @@ digest）在受保护的生产 `deploy` 中已经由派单、评审过的版本�
   回到旧镜像须发布新 tag。
 - 私有部署仓库中手写的发布 ID、`publicationAdminIngress`、`publication-admin-prepare.json` 与 `publication-forward.json` 不再被读取，
   清理由私有部署仓库另行处理。
-- 合入后第一次含模板变化的生产 `deploy` 须在一次运行内完成发布（#5509 AC-7）。
+- 原现场项要求合入后第一次含模板变化的生产 `deploy` 在一次运行内完成发布（#5509 AC-7）。

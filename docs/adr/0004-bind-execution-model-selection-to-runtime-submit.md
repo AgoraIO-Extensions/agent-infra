@@ -1,5 +1,9 @@
 # 将 Execution 有效模型选择绑定到 Runtime submit
 
+本文记录 V2 引入选择的原因，文中的“新接受”指当时的兼容阶段。
+标准模板后续采用 [V4 submit](../../packages/contracts/src/runtime/host-v4.ts) 和
+[按 Execution 交付的模型授权](0016-bind-relay-key-to-execution.md)，原生能力调用另按其版本协商。
+
 Platform 在接受消息时固化该 Execution 的有效 `modelOptionId` 和 `reasoningLevel`。RuntimeHost submit V2 把版本化选择作为 `RuntimeInputV1` 之外的必填对象传给 Host 和 Driver；Host 将其纳入请求摘要，但不查询 ModelCatalog 或解析 Platform 默认值。Driver 只按 Agent Pod 已装配的 active Runtime 配置映射并在原生执行入口显式应用选择；无法映射或原生 Runtime 明确拒绝时返回稳定、脱敏的 unsupported 结果，不能静默回退。
 
 原 submit V1 在兼容期保持可执行和可恢复。由于原生 per-turn override 可能影响后续 Turn，V1 Driver 每次提交都显式应用已配置的默认模型和 reasoning。新接受的 Execution 使用 V2；V1 的退役由后续 breaking-change 决策处理。

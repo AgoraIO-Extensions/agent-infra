@@ -54,7 +54,7 @@
 - 删除只服务完整 spec 比对的归一化：ACS ephemeral-storage 额度与默认值、资源与 emptyDir 的数量别名改写、默认 toleration 过滤、
   空 `imagePullSecrets` 补齐、容器额外字段的默认值表。`withoutAcsStorageDefaultV1` 与 `withoutAcsPodStorageAllowanceV1` 仍用于 runner、
   容量回执与 Worker 业务 Session 的资源核对，保留。
-- `deploy/ack/workload-capacity.ts` 只按部署策略核对回执中的资源，没有完整 spec 比对，不改；它仍由私有入口从 App 源加载（#5530）。
+- `deploy/ack/workload-capacity.ts` 只按部署策略核对回执中的资源，没有完整 spec 比对，不改；当时私有入口从 App 源加载，后续[预检容量取源](../../deploy/ack/RUNTIME-PREFLIGHT.md#模板预检缓存状态)按入口区分。
 - `EXECUTOR_LAYOUT_DRIFT_IMAGE_PULL_SECRETS` 与 `EXECUTOR_LAYOUT_DRIFT_CONTAINER_KEYS` 不再产生，但留在固定错误码列表中，与部署仓库
   报告保留容量失败时使用的固定列表一致。
-- 白名单增减字段须先修改工程 Spec。
+- 原决策要求白名单变动先改工程 Spec。现在按[工程边界](../../AGENTS.md#engineering-baseline)判断需要更新的范围。

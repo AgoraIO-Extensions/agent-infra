@@ -1,5 +1,8 @@
 # 按目录协议绑定标准模板模型配置
 
+协议与认证方式仍由受信目录指定。下文 V2/V3 的静态凭据绑定已由
+[ADR-0016](0016-bind-relay-key-to-execution.md) 取代。模型与档位的来源见 [ADR-0030](0030-source-standard-template-models-from-relay.md)。
+
 [#437](https://github.com/AgoraIO-Extensions/agent-infra/issues/437) 引入 Claude Native，成为
 共享模型配置的首个非 Responses 消费方。现有候选验证固定使用 Responses，Runtime V2
 配置又不携带目录 profile；仅改 Driver 或探测 URL 无法保证预检与实际执行使用同一协议和

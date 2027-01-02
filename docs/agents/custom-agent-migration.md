@@ -21,7 +21,7 @@
 
 `platform-adapter` 的协议为 ACP。镜像还需完成平台 RuntimeHost 接入、执行授权及会话隔离；
 仅提供 ACP 进程、健康检查或镜像 Label 不足以接入生产链路。按
-[Runtime HLD](../architecture/HLD-agent-runtime-M1.md#32-自定义-agent)完成验证。
+[工程 Spec §10.5](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#105-自定义-agent-runtime-manifest)和[Runtime 契约](../../packages/contracts/src/runtime/)核对。
 [Custom Agent Base Image](../../deploy/images/custom-agent-base/README.md)不包含这些组件。
 
 ## 准备输入和本地基线
@@ -29,7 +29,7 @@
 1. 固定应用源码版本，选定一个真实业务用例，记录输入、预期结果及本地运行结果。
    使用可公开的合成业务材料；固定回复、健康检查和登录页不能代替业务执行。
 2. 由自己的构建流程生成 OCI 镜像，提供
-   [Runtime Manifest](../architecture/HLD-agent-runtime-M1.md#4-runtime-manifest)，
+   [Runtime Manifest](../../packages/contracts/src/workload/runtime-manifest.ts)，
    推送到部署批准的 Registry，记录目标架构及不可变 Digest。
 3. 将配置映射到环境变量和 Secret。保留 `AGENT_INFRA_*` 前缀，凭据不进入镜像、源码和报告。
    自定义 Agent 的模型配置由镜像及其 Owner 管理。

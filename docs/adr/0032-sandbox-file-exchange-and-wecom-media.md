@@ -15,9 +15,9 @@
 
 ## 背景
 
-[平台 PRD §12.1](../prd/PRD-agent-platform-M1.md#121-附件和结果文件) 要求：四个标准模板在 Web 和平台托管企微都支持附件与结果文件；企微按 Channel 能力和企微接口限制收发文本、图片和文件。ADR-0031 之后，Agent 在 Session Sandbox 内用原生工具处理文件。实际行为与这些要求的差距如下：
+[平台 PRD §12.1](../prd/PRD-agent-platform-M1.md#121-附件和结果文件) 在原方案中要求四个标准模板在 Web 和平台托管企微都支持附件与结果文件；企微按 Channel 能力和企微接口限制收发文本、图片和文件。[原生工具决策](0031-enable-native-tools-inside-session-sandbox.md)之后，Agent 在 Session Sandbox 内用原生工具处理文件。实际行为与这些要求的差距如下：
 
-- **附件**：ADR-0014 §3 要求附件只物化到 Runtime 专属临时目录。Codex 只接受图片，作为临时 `localImage` 交给模型，其他类型直接拒绝；其余 Driver 也只接受图片。原生工具读不到工作区外的附件，PDF、表格这类文件到不了 Agent。
+- **附件**：[旧文件桥接](../architecture/ADR-0014-runtime-execution-file-bridge.md)决策 3 要求附件只物化到 Runtime 专属临时目录。Codex 只接受图片，作为临时 `localImage` 交给模型，其他类型直接拒绝；其余 Driver 也只接受图片。原生工具读不到工作区外的附件，PDF、表格这类文件到不了 Agent。
 - **结果文件**：四个 Driver 只会把 apply_patch、Write/Edit 或 ACP diff 产生的单个 UTF-8 文本文件隐式发布为 `text/plain`，每次执行一个。shell 生成的图片和二进制文件发不出去，每改一次代码却会收到一个文件。
 - **原生协议**：固定 Codex 版本的最终回答 `agentMessage` 只有文本，Claude、Pi 也是如此。只有 ACP 的 `agent_message_chunk` 能携带 `image`、`resource_link` 块。
 - **企微**：长连接入站没有取下载解密所需的 `aeskey`，也没有 media resolver；出站会丢弃结果文件，却返回 `sent`。回调模式带结果文件时整条回复失败。固定版本的企微 SDK `@wecom/aibot-node-sdk@1.0.7` 已提供 `downloadFile`、`uploadMedia`、`replyMedia`。
@@ -51,7 +51,7 @@
    - ACP Agent 的 `image` 块直接发布；指向工作区内文件的 `resource_link` 按引用处理。
    - 停止 apply_patch、Write/Edit 和 ACP diff 的隐式发布。
 3. **发布属于平台中介操作。**
-   - 结果发布是 ADR-0031 定义的“平台文件与接口操作”。每个引用先持久记录 intent，再经运行期文件交换核对当前授权，最后记录完成、失败或 unknown。unknown 沿原意图核实，不盲目重发。事实中不含路径和文件内容。
+   - 结果发布是[原生工具决策](0031-enable-native-tools-inside-session-sandbox.md)定义的“平台文件与接口操作”。每个引用先持久记录 intent，再经运行期文件交换核对当前授权，最后记录完成、失败或 unknown。unknown 沿原意图核实，不盲目重发。事实中不含路径和文件内容。
    - 附件读取是 Turn 提交准备的一部分，沿用 Execution Grant 和文件交换的当前授权，不另记工具事实。
 4. **`result.file` V2。**
    - 新增 V2 事件，在 V1 字段之外携带规范化的 `workspaceReference`，可为 null。该值在分配结果意图时写入 File 记录，Store 持久化前核对两者一致。
@@ -82,8 +82,8 @@
 
 ## 影响
 
-- ADR-0014 的以下条款对标准模板 Session Sandbox 的业务附件不再适用：§3 只物化到临时目录、§5 只接受 Driver 写死的媒体类型、§6 终态清理。Host 自己的临时副本仍按 §6 清理。§1、§2、§4 和 V4 文件交换不变。
-- 工程 Spec 原先把“企微媒体映射、具体 Driver 文件桥接”列为后续整装，改由 §15.4.4 与 §14.2.3 规定；四模板文件 E2E 由 #3230 验收，完成前不能宣称已交付。
+- [原文件桥接](../architecture/ADR-0014-runtime-execution-file-bridge.md)的以下条款对标准模板 Session Sandbox 的业务附件不再适用：§3 只物化到临时目录、§5 只接受 Driver 写死的媒体类型、§6 终态清理。Host 自己的临时副本仍按 §6 清理。§1、§2、§4 和 V4 文件交换不变。
+- 工程 Spec 原先把“企微媒体映射、具体 Driver 文件桥接”列为后续整装，改由 §15.4.4 与 §14.2.3 规定；原四模板文件 E2E 归属 #3230，当前模板范围见[平台 PRD §4](../prd/PRD-agent-platform-M1.md#4-标准模板)。
 - 隐式发布停止后，编辑代码不再产生结果文件。之前依赖这一行为的 Driver 测试，改为验证引用发布。
 - 企微用户能直接收发图片和文件，Web 回答中能内联看到 Agent 发的图片。两者都依赖部署声明三方 FileLimits；声明缺失时按 Spec 拒绝，固定环境的装配由 #3060 负责。
 

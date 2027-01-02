@@ -1,6 +1,7 @@
 # 有人值守的 Owner 验收查看器
 
-部署负责人在已有授权的工作站交互终端运行 `deploy/ack/accept-viewer.sh <run-id> <attempt> owner`。
+在有授权的工作站交互终端，将 `run_id` 和 `attempt` 分别设为本次验收的运行号和尝试编号，
+运行 `deploy/ack/accept-viewer.sh "$run_id" "$attempt" owner`。
 `AGENT_INFRA_KUBECONFIG` 沿用工作站现有配置。脚本只查询该次运行和尝试的 Owner 查看器，成功取得非空数据后
 才准备转发。浏览器只接收指向工作站回环地址的 URL，桌面密码只显示在当前交互终端。
 

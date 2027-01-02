@@ -37,6 +37,6 @@ Agent 级 Pod/PVC 加目录或原生 thread 分离，不能提供跨 Runtime、�
 | [#1255](https://github.com/AgoraIO-Extensions/agent-infra/issues/1255) | 按 Sandbox 落实部署批准的出站策略与真实 CNI 正负验证，消费 Spec §13.5 配置，不改 Connection 授权。 |
 | [#1253](https://github.com/AgoraIO-Extensions/agent-infra/issues/1253)，原 #194 | 回读同版本真实资源、三入口、至少两个 Runtime 的正负与恢复证据；缺项保持未验收。 |
 
-实施前各 owner 交接具体文件/符号及当前 main 差额；契约检查和架构评审不授予替其他 owner
-修改共享代码的权限。Connection profile 接线仍属 #1270/#1271/#1272，受保护客户端仍属 #851。
+以上为原实施分工，含 #1270/#1271/#1272 的 Connection profile 接线和 #851 的受保护客户端。
+当前责任按[认领与交接](../architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)核实。
 文档通过不代表新 Schema、资源、迁移或运行隔离已实现，不关闭完整 M1/Pilot 或父票验收。

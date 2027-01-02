@@ -2,10 +2,10 @@
 
 ## 状态
 
-产品与工程合同修订候选，primary 为
-[#851](https://github.com/AgoraIO-Extensions/agent-infra/issues/851)。
-须经 Platform API/Web、Runtime 与 Connection 契约原 owner 共同评审，按既有门禁合入后再实施。
-文档不批准机器权限、真实 Token 启用或未发布服务接口，也不接管 Connection 原实现及 tickets。
+标题沿用 [#851](https://github.com/AgoraIO-Extensions/agent-infra/issues/851) 的原方案。
+[按需启用](https://github.com/AgoraIO-Extensions/agent-infra/pull/4158)取代“创建即登记”，
+[v2 服务凭据交付](https://github.com/AgoraIO-Extensions/agent-infra/pull/4467)只适用于获准登记后端。
+未选择启用的 Agent 不发起关联。
 
 2026-11-16 修订（[#4157](https://github.com/AgoraIO-Extensions/agent-infra/issues/4157)）：
 负责人决定 Connection 改为 Owner 按需启用，登记从“每个 Agent 创建时”改为“Owner 启用时”，
@@ -26,7 +26,7 @@ Connection 对应对象。按 Agent 共用固定 clientId 也无法表达用户�
 
 ## 决策
 
-Web 审批通过与 API 正式创建采用相同 Core 登记规则，经原创建事务和既有 outbox 完成
+原方案在 Web 审批通过和 API 正式创建时使用相同 Core 登记规则，经创建事务和既有 outbox 完成
 Consumer 登记、回执核实及持久关联。Connection 独立批准受限机器登记身份；本平台只保存
 自己的外部关联和交付事实，不复制其 Grant 或凭据权威。实际用户在各自安装中经 OAuth＋PKCE
 取得独立凭据，由受保护 Host 直连 MCP，登记不代替本人确认或业务授权。
@@ -38,7 +38,7 @@ Consumer 登记、回执核实及持久关联。Connection 独立批准受限机
 产品行为只在 [Platform PRD §9.1](../prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth)
 维护；完整登记、回执、OAuth 准备及失败合同只在工程 Spec
 [§13.5.7](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1357-agent-关联与-oauth-安装准备)
-维护。本 ADR 不单独覆盖两份 PRD、工程 Spec 或 HLD。
+维护。
 
 ## 取舍与验证
 

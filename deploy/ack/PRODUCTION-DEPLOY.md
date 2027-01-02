@@ -1,25 +1,24 @@
 # 生产部署执行器
 
-`Deploy production` workflow 在 ACK 集群内的临时 runner（标签 `agent-infra-deploy`）上运行派单提交的执行器，
-加载命令需要的 App 源模块和 Helm 部署仓库的环境配置。命令对应的模块和私有入口的两项门禁例外见
-[工作流 Spec §10.3「源码传输」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)。
+本页说明[暂停的旧生产链](../../docs/architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)。
+现有生产安装的 Codex Web 试点走[试点执行手册](runners/PILOT-EXECUTOR.md)，不使用下列命令。
+
+[Deploy production](../../.github/workflows/deploy-production.yml) 在 ACK 临时 runner 上运行派单提交的执行器。
+App 模块、私有输入和受保护检查的来源见[工作流 §10.3](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)。
 
 ## 运行
 
-```bash
-gh workflow run deploy-production.yml --ref main -f command=diff
-gh workflow run deploy-production.yml --ref main -f command=deploy -f version=v1.2.3 -f helm_commit=<部署仓库 main 历史中的 40 位提交>
-gh workflow run deploy-production.yml --ref main -f command=rollback -f revision=<Helm revision>
-```
+原流程从受保护 main 每次选择一项 `command`。`deploy` 用已核实的 `version`，可用 `helm_commit`
+指定部署仓库 main 历史中的完整提交。`rollback` 必须单独指定目标 `revision`，不能接在部署命令后依次运行。
 
-| 命令 | 计划（只读） | 写入 |
+| 命令 | Plan 作业 | 写入或业务影响 |
 | --- | --- | --- |
 | `status` | release history 与 Pod | 无 |
 | `receiver-permission-check` | [接收端的生产身份拒绝核对](external-service-acceptance/README.md#生产身份拒绝核对) | 无 |
 | `diff` | 下一次 deploy 的变更，若待测则显示预检状态与镜像核对结果 | 无 |
 | `verify` | Worker 已加载的容量元组与 profile | 无 |
-| `accept` | 业务验收冒烟 | 由已授权的主验收主体通过正式 Task API 创建并核对业务样本 |
-| `deploy` | 审批检查（迁入本仓库前为 `deploy.sh prod gate`）与 diff | 审批后写入、执行 `verify` 并回读已部署 revision |
+| `accept` | 在 Plan 作业执行真实业务验收 | 由已授权的主验收主体通过正式 Task API 创建并核对业务样本 |
+| `deploy` | 适用的审批检查与 diff | 审批后写入、执行 `verify` 并回读已部署 revision |
 | `rollback` | 校验目标 revision 与历史单 Agent 兼容性 | 批准后复核并按需撤销旧单 Agent 授权，再执行 `helm rollback`；仅当被回滚的版本确有部署仓库提交时，部署负责人随后在部署仓库 revert 该提交 |
 
 生产 `accept` 在确认选定 release 和已部署 revision 后，从当前受保护执行器启动
@@ -89,7 +88,7 @@ pnpm 为 8,784,864 字节。既有生产运行记录了 helm-diff 的归档大�
 第 6、7 条、[ADR-0067](../../docs/adr/0067-drop-the-per-version-preflight-cutover-declaration.md) 与
 [ADR-0068](../../docs/adr/0068-measure-production-templates-at-least-once.md)。
 
-需要签收业务 AC 时，单独运行 `gh workflow run deploy-production.yml --ref main -f command=accept`。
+旧链业务冒烟由[独立验收 Worker](../../.agents/skills/acceptance/SKILL.md)按派单使用 `command=accept`。
 它绑定当前已部署的版本与 Helm revision，复用该环境主验收主体仍有效的 OIDC 登录证据。
 回执显示已验证的实际主体数、通过的模板数及四模板业务结论。
 
@@ -215,7 +214,7 @@ API、Worker 行数，Summary 显示为 `Image bindings` 一行；使用部署�
 
 ## 具名 Agent 卷回收
 
-Agent 卷回收不在本 workflow 中运行。发布负责人从受保护 `main` 派发
+Agent 卷回收不在本 workflow 中运行。[获准的原发布 Worker](../../AGENTS.md#交付方式)从受保护 `main` 派发
 [`maintain-agent-volumes.yml`](../../.github/workflows/maintain-agent-volumes.yml)，规则见
 [工作流 Spec §10.3.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#1035-具名-agent-卷回收维护)，命令与材料见
 [Agent 卷回收操作说明](../../docs/architecture/AGENT-volume-reclamation-deployment.md#已获批生产批次)。它的 Plan 与 Apply 使用下文
@@ -225,9 +224,7 @@ Agent 卷回收不在本 workflow 中运行。发布负责人从受保护 `main`
 
 原正式运行在 Helm upgrade 和 smoke 成功后中断于激活时，部署负责人可按原运行续做。
 
-```bash
-gh workflow run deploy-production.yml --ref main -f command=deploy -f resume=<原运行ID>/<原attempt>
-```
+原部署续做使用 `command=deploy` 和 `resume=<原运行 ID>/<原 attempt>`，不指定新版本。
 
 恢复输入只接受原运行和 attempt。Plan 使用原 GitHub 制品、原审批、受保护运行日志及原 Helm
 revision 证明部署来源，回读现有服务和模板发布状态。Apply 沿相同审批条件复检，并用原发布 ID
@@ -268,7 +265,7 @@ smoke 通过后，执行器准备每个新 ID 并激活，再执行 `verify`。
 `name` 与 `key`，用当前 kubeconfig 在管道中核对结构，只输出结论：
 
 ```bash
-kubectl -n agent-infra get secret "$SECRET_NAME" -o jsonpath="{.data.${SECRET_KEY//./\\.}}" \
+kubectl --kubeconfig "$AGENT_INFRA_KUBECONFIG" -n agent-infra get secret "$SECRET_NAME" -o jsonpath="{.data.${SECRET_KEY//./\\.}}" \
   | base64 -d | node -e '
     const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")).deployment ?? {};
     const ref = (v) => typeof v === "string" && /^[A-Za-z0-9._~:-]{1,128}$/.test(v);
@@ -350,8 +347,8 @@ ConfigMap 的具名 `get`，首次交付还需在生产 workload namespace 创�
 
 ```bash
 pnpm build
-HISTORY_RECEIPT_TEST_IMAGE='sha256:<已核对的 API 镜像 ID>' \
-HISTORY_RECEIPT_TEST_DOCKER_CONTEXT='<本地 Docker context>' \
+HISTORY_RECEIPT_TEST_IMAGE="$api_image_id" \
+HISTORY_RECEIPT_TEST_DOCKER_CONTEXT="$docker_context" \
 node --test --test-name-pattern='exact API image reads the signed bytes' \
   tests/production-deploy-1.test.mjs tests/production-deploy-2.test.mjs tests/production-deploy-3.test.mjs
 ```
@@ -470,7 +467,7 @@ Apply 回执的 `secretBaseline.updated` 与 `removed` 记录相对 `.secrets/pr
 set +x
 set -o pipefail
 file=material/installation.json
-kubectl -n agent-infra-deployer get secret production-secret-baseline -o json |
+kubectl --kubeconfig "$AGENT_INFRA_KUBECONFIG" -n agent-infra-deployer get secret production-secret-baseline -o json |
   node -e '
     try {
       const { data } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
@@ -531,12 +528,9 @@ kubectl -n agent-infra-deployer get secret production-secret-baseline -o json |
 验收结果按无模板结论、无已核验主体、模板失败的顺序分类。若同一回执同时缺少模板结论和主体，
 公开步骤记录 `ACCEPT_STAGE_NO_TEMPLATE_RESULTS`。请按同一次运行的受保护回执确定原 Task 受理状态，再决定如何接续。
 
-部署入口的原始输出保存在集群内，用运维 kubeconfig 读取：
-
-```bash
-kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<plan|apply> \
-  -o jsonpath='{.data.output\.log\.gz}' | base64 -d | gunzip
-```
+原始输出只保存在受保护的集群日志中。按回执中的命名空间、原 run、attempt 和阶段定位
+`deploy-log-<run>-<attempt>-<plan|apply>`，由有权的运维人员在受控环境核查。
+共享记录只保留脱敏错误码、阶段和原件引用，避免直接打印或复制 Secret 和原日志。
 
 执行器通常保留 30 份输出，优先保留本次回执的日志。只有既有独占 `deploy-production` 队列执行裁剪；
 独立读运行保存本次日志并留待独占队列清理。
@@ -558,7 +552,7 @@ kubectl -n <回执中的命名空间> get secret deploy-log-<run id>-<attempt>-<
 - 收窄部署身份时，由安装方在执行器 namespace 预建空的 Opaque Secret
   `production-secret-baseline`，清单省略 `data` 与 `stringData`。执行器对该名称只需 `get` 和 `patch`。
 - 集群侧的 runner controller、两组 runner scale set、runner namespace 的 NetworkPolicy、OIDC 身份的
-  RBAC 与部署 Secret 在 runner 安装逻辑迁入本仓库之前，由 Helm 部署仓库的 `agent-infra/runners/` 安装，说明见该目录的 README。
+  RBAC 与部署 Secret 按安装采用的版本和[安装入口](runners/README.md)核对。历史私有安装说明只适用于对应版本。
 
 启动校验、模块来源和随新派单生效的范围见
 [工作流 Spec §10.3「源码传输」](../../docs/architecture/SPEC-ai-native-development-workflow.md#103-生产部署执行器)。

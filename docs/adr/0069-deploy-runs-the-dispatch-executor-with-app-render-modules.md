@@ -43,10 +43,12 @@ ADR-0065 决定 1（#5442，PR #5484）让 `deploy`、`diff`、`verify`、`accep
   （如 #5437 的 scope 契约识别），否则这些 tag 的补测以 `PREFLIGHT_PROTECTED_APP_DRIFT` 停止。
 - 部署仓库私有入口从 `$AGENT_INFRA_CHART_DIR/..` 运行发布与 Eval 渲染入口。执行器把 App 源 chart 复制进一个只替换 `chart`、
   其余条目指向派单提交 `deploy/ack` 的目录，私有入口不需要修改。
-- 私有入口在渲染时从 App 源检出加载标准模板镜像仓库准入 `deploy/ack/standard-template-registry-preflight.ts`，
+- 原私有入口在渲染时从 App 源检出加载标准模板镜像仓库准入 `deploy/ack/standard-template-registry-preflight.ts`，
   预检结果复用时加载容量匹配 `deploy/ack/workload-capacity.ts`，并要求该目录是 App 源提交的干净检出。执行器无法在不弄脏检出、
   不绕过这项核对的前提下替换它们，所以这两项门禁的修复在私有入口修改前仍随新 tag 生效。改为从派单提交加载由
-  [#5530](https://github.com/AgoraIO-Extensions/agent-infra/issues/5530) 跟进，并按迁移期私有入口只收发版必需修复的规则判断。
+  [#5530](https://github.com/AgoraIO-Extensions/agent-infra/issues/5530#issuecomment-7727120323) 评估，未按该票整体切换。
+  本仓库的[生产 Registry 准入](../../deploy/ack/PRODUCTION-TEMPLATE-REGISTRY.md)和[预检容量校验](../../deploy/ack/RUNTIME-PREFLIGHT.md#模板预检缓存状态)
+  已按派单提交取源。回查时先分清实际调用的是哪一个入口。
 - 删除 `deploy/ack/app-executor.json`。含该文件的 tag（v0.1.25、v0.1.26）中的执行器不再运行；本变更合入前派发的运行重跑时
   仍按 ADR-0065 运行。
 - ADR-0067 与 [ADR-0068](0068-measure-production-templates-at-least-once.md) 中按 tag 生效的执行器规则，改为自本变更合入后的派发起生效。

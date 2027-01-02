@@ -2,9 +2,8 @@
 
 ## 状态
 
-架构修订候选，primary 为 [#1415](https://github.com/AgoraIO-Extensions/agent-infra/issues/1415)，
-实施沿 [#851](https://github.com/AgoraIO-Extensions/agent-infra/issues/851)。先完成架构、安全与
-维护评审并按现有门禁合入，再实施生产 Driver。本文不批准客户端运行、不修改 Connection
+原设计已随 [#1416](https://github.com/AgoraIO-Extensions/agent-infra/pull/1416) 合入，归属 [#1415](https://github.com/AgoraIO-Extensions/agent-infra/issues/1415)，
+实施见 [#851](https://github.com/AgoraIO-Extensions/agent-infra/issues/851)。按[实际绑定](../../packages/agent-runtime/README.md#protected-connection-mcp-compatibility)区分原生工具声明和预览候选。本文不批准客户端运行、不修改 Connection
 产品或部署，也不签收 token、凭据保护、Provider 行为或完整 M1 conformance。
 
 ## 决策

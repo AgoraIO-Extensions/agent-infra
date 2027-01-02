@@ -1,8 +1,9 @@
 # #4109 POC 能力缺口交接
 
-这份交接记录把 #4109 的非现场证据分为四条独立链路。它不授权修改现场部署、放宽 Runtime 隔离、复制外部凭据或代替 Connection owner 的批准。
+以下证据、责任分工和建议对应 [#4109](https://github.com/AgoraIO-Extensions/agent-infra/issues/4109) 的原 POC 版本。
+现行交付范围见[平台 PRD](../prd/PRD-agent-platform-M1.md#4-标准模板)，当前接入按[使用者授权](../prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth)核对。
 
-| 缺口 | 当前证据 | 根因判断 | Owner / 下一步 |
+| 缺口 | 当时证据 | 根因判断 | 原分工与建议 |
 | --- | --- | --- | --- |
 | Native shell | Codex Agent 真实任务产生 5 个 `codex:commandExecution` 的 `operation_failed` 事件；Agent 报告 `bwrap: No permissions to create new namespace`，连 `pwd` 都未执行 | 运行时 Pod/节点的 user namespace / bwrap 能力不足；不是 PR 文本或命令内容问题。镜像构建只检查工具存在，不能证明运行时内核准入 | Runtime/SRE owner：在获批的 Runtime preflight 环境按 [Runtime 预检](../../deploy/ack/RUNTIME-PREFLIGHT.md) 复核 bwrap namespace；原失败保持原状，不能以特权或 CAP_SYS_ADMIN 绕过。 |
 | Skill Hub 发布 | 草稿保存及回读通过；发布、最小包对照和重试都返回 `DEPENDENCY_UNAVAILABLE` | 现场配置同时缺少完整 scanner wiring、版本化对象存储、稳定 signer、固定 Agent Version 和 Worker materialization。历史 live 配置把 scanner 指向未挂载的 `/app/deployment/clamav-db`。已有实现入口包括 [Skill scanner wiring](https://github.com/AgoraIO-Extensions/agent-infra/pull/4024)、[source-bound delivery](https://github.com/AgoraIO-Extensions/agent-infra/pull/4003) 和 [bucket hook](https://github.com/AgoraIO-Extensions/agent-infra/pull/4019)，但本环境没有完成正式装配回读 | Platform/Helm owner：启用正式 Skill Hub values，保证 scanner 使用 `/opt/agent-infra/skill-scanner/{bin/clamscan-wrapper,db}`，提供 namespace-local object storage、稳定 signer、公钥/trust revision、Worker materialization 与同一 Agent Version；执行真实发布→安装→绑定→Runtime 加载回读。 |

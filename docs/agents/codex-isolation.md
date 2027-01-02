@@ -1,9 +1,9 @@
 # Codex 原生双用户隔离验收
 
-本入口用于 [#404](https://github.com/AgoraIO-Extensions/agent-infra/issues/404)，依据
+本入口验证原 Codex Native 的 [#404](https://github.com/AgoraIO-Extensions/agent-infra/issues/404)，依据
 [PRD 多用户隔离](../prd/PRD-agent-platform-M1.md#72-多用户隔离)和
-[Runtime HLD](../architecture/HLD-agent-runtime-M1.md#6-数据归属与标识)。
-它不批准新的隔离架构，也不替代 Pod/真实环境验收。
+[原生隔离边界](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#109-codex-原生-conversation-隔离边界)。
+[1.0 正式采用](../prd/PRD-agent-platform-M1.md#10-模板验收)在 Paseo 的实际部署上另核原线程、恢复和隔离。
 
 ## 运行
 

@@ -1,6 +1,9 @@
 # ACK 独立 executor 排空验收
 
-场景和通过判据见 [Runtime HLD §10.3.1](../../docs/architecture/HLD-agent-runtime-M1.md#1031-排空通道的实例身份交付)。
+[独立 executor 专项已停止](../../docs/adr/0041-propose-credential-free-codex-session-executor.md#状态)。
+以下保留[原验收场景](../../docs/architecture/HLD-agent-runtime-M1.md#1031-排空通道的实例身份交付)和回退接口供查账，
+不属于 M1 或平台试点的操作步骤。原入口通过 `ACK_KUBECONFIG` 选择已批准的访问身份。
+
 部署负责人为批准的窗口准备独占验收 namespace、两个合成 Sandbox 和候选镜像。
 准备阶段应固定场景夹具和原始取证路径。业务 Stop 使用原产品 API。
 
@@ -16,24 +19,24 @@
 `schemaVersion: 1`、`scenario`、`sandbox`、原 `podUid` 和批准的 Kubernetes Job
 `jobSpec`。Job 的时间窗口覆盖本次场景，使用该候选镜像，`backoffLimit` 设 0。
 
-A 通过获准的只读 kubeconfig 执行以下命令。参数为验收 namespace 与计划名。
+原独立验收方通过获准的只读 kubeconfig 执行以下命令。参数为验收 namespace 与计划名。
 
 ```bash
-node deploy/ack/session-executor-acceptance.mjs list --plan <namespace>/<plan>
-node deploy/ack/session-executor-acceptance.mjs read --plan <namespace>/<plan> --run <run>
+node deploy/ack/session-executor-acceptance.mjs list --plan "$namespace/$plan"
+node deploy/ack/session-executor-acceptance.mjs read --plan "$namespace/$plan" --run "$run"
 ```
 
 只有部署负责人使用写入 kubeconfig 发起批准的场景。命令复核原 Pod UID、隔离范围、
 generation、fence 和镜像后，创建同名唯一 Job。结果不明时先回读原运行引用。
 
 ```bash
-node deploy/ack/session-executor-acceptance.mjs run --plan <namespace>/<plan> \
-  --scenario <scenario> --target <sandbox>
+node deploy/ack/session-executor-acceptance.mjs run --plan "$namespace/$plan" \
+  --scenario "$scenario" --target "$sandbox"
 ```
 
 场景夹具从原启动或原 Stop 的受信来源收集摘要后，部署负责人用
 `executor-run-<ref>` 的不可变 ConfigMap 交付 `data.receipt.json`。回执须带计划的原 UID、
-窗口、目标元组及固定状态。字段由只读入口校验。A 的授权限制在批准的计划和回执
+窗口、目标元组及固定状态。字段由只读入口校验。原验收方的授权限制在批准的计划和回执
 ConfigMap 名称。若缺少回执或原业务 Execution，分别按照 HLD 判为待核实或不适用。
 
 确认排空时，`read` 读取原 Pod 的 executor 和 `runtime` 容器日志，前后核实 Pod UID。
@@ -64,7 +67,7 @@ attempt、启动引用或已提交事实不能互相签收。缺证或混合范�
 实例 V2 的生产者只接受部署配置 `workload.policy.executorInstanceStartupApprovals` 中
 与实际不可变镜像匹配的记录。每条含 `schemaVersion: 2`、完整 `imageDigest` 和
 已评审契约验证的 `verificationRef`。缺失记录不准入 V2，不以 Pod 健康推断支持。
-沿用现有启动开关及全部 Pod 字段名；本文件不授权启用，#4274 门禁仍适用。
+沿用现有启动开关及全部 Pod 字段名；保留原实例身份保护，不能据此启用该路径。
 
 回退操作遵循 [HLD 的混合版本与回退规则](../../docs/architecture/HLD-agent-runtime-M1.md#1031-排空通道的实例身份交付)。
 部署负责人先以兼容版本将上述 approvals 置为空列表，冻结新 V2 启动和新业务提交，
@@ -73,7 +76,7 @@ attempt、启动引用或已提交事实不能互相签收。缺证或混合范�
 
 ```bash
 node packages/platform-store/src/executor-instance-rollback-preflight.mjs \
-  --database-url-file <只读连接文件> --namespace <namespace> --consumer-protocol 1
+  --database-url-file "$readonly_url_file" --namespace "$namespace" --consumer-protocol 1
 ```
 
 文件须为当前运维用户持有的普通文件，无组或其他用户权限、硬链接和符号链接。

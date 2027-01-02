@@ -15,4 +15,4 @@ SDK 核验使用已验证派单树的挂载模块。有本次实测证明时，�
 其余允许的直接验证使用同一 kubeconfig 检查 Ready Worker 的实际容量。预览环境从所选清单读出 Web Ingress 类作对照。
 
 当前仍复用所选部署仓库的 `deployment-release.mjs`、`image-registry.mjs`、`template-placement.mjs`
-及 SDK 计划所需的 `standard-template-registry-gate.mjs` 读取入口。生产共用命令切换按主 Issue 接续。
+及 SDK 计划所需的 `standard-template-registry-gate.mjs` 读取入口。在[原生产执行器](production-deploy.ts)中按实际命令和发布版本核对调用路径。

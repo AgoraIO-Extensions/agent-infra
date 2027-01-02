@@ -2,16 +2,16 @@
 
 ## 状态
 
-提案，归属 [#4199](https://github.com/AgoraIO-Extensions/agent-infra/issues/4199)，同属
+原提案已随 [#4380](https://github.com/AgoraIO-Extensions/agent-infra/pull/4380) 合入，归属 [#4199](https://github.com/AgoraIO-Extensions/agent-infra/issues/4199)，同属
 [#4157](https://github.com/AgoraIO-Extensions/agent-infra/issues/4157) 与
 [#4155](https://github.com/AgoraIO-Extensions/agent-infra/issues/4155) 的交付线。用户于
 2026-11-22T09:3xZ 选定内存访问保护二选一（[#4199 评论 7077345348](https://github.com/AgoraIO-Extensions/agent-infra/issues/4199#issuecomment-7077345348)）。
 §10.14 对 `container-boundary` 的限定例外按 2026-11-22T11:0xZ 的用户决定写入，见“后果”。
-须经非实现方独立评审后合入。完整条件只在
+完整条件只在
 [工程 Spec §13.5.4“初始受保护 Host profile”](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1354-runtime-driver-直接消费标准-mcp)
-维护；本 ADR 只记录取舍、等价性依据和残余风险，不单独覆盖两份 PRD、工程 Spec 或 HLD。
+维护；本 ADR 只记录取舍、等价性依据和残余风险，不单独覆盖两份 PRD和工程 Spec 的相应边界。
 它增补 [ADR-0019](0019-run-standard-mcp-in-protected-runtime-driver.md) 的初始 Linux 内存准入，
-不改变 ADR-0019 的其他决定。
+其余受保护直连要求保持。
 
 ## 问题
 
@@ -32,24 +32,22 @@ Host 因此按原规则 fail closed，ECI Session 上的 Connection 安装与调
 第 2 项另有前提：`fs.suid_dumpable` 不为 `1`；进程不改变自身凭据；进程不运行在由工具
 UID 创建的 user namespace 中；Pod 不共享 PID namespace。核实方法见工程 Spec §13.5.4。
 第 2 项只在 Pod 只属于一个 Session 时适用，该条件必须由 Worker 签发、Host 已验证的 scope
-证明（四个模板的 Session Pod 都由 Worker 签发 Session 级 attestation，形式与 Host 的验证见工程 Spec
-§13.5.4，这里不重复）。这一证明适用于 Runtime Host；
+证明。Codex 的 SDK 与 Native 路径分别按[工程 Spec §13.5.4](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1354-runtime-driver-直接消费标准-mcp)核对。该证明适用于 Runtime Host。
 安装供应 initializer 没有 attestation，其放置依据与例外范围见工程 Spec §13.5.4。只有
 Agent 级 scope、没有 attestation 或普通 env 不够，这些情形只能用第 1 项。
 2026-11-23 增补（#4349）：原文写“非 Codex 模板目前没有 attestation”，使 Claude、OpenCode、Pi
-在没有 Yama 的 ECI 上只能走第 1 项而恒不可用。现在由 Worker 为它们也签发同形的 Session 级
+在没有 Yama 的 ECI 上只能走第 1 项而恒不可用。该次修订由 Worker 为它们也签发同形的 Session 级
 attestation，把本决定的第 2 项用到这三个模板。不新增门禁，也不放宽任何现有检查。
 
 两项都不成立时，仍按原规则 fail closed。无论选哪一项，最终镜像都须在目标放置上逐项通过负例。
 
 [#5975](https://github.com/AgoraIO-Extensions/agent-infra/issues/5975) 的
-[p3 通道核验](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-四款候选的通道核验)
+[p3 通道核验](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-codex-候选的通道核验)
 调整的是本次原生启动与协议管道归属的证明范围。凭据持有进程仍须满足上述准入，并保留独立的最终镜像负例。
 
 独立 executor 的工具启动隔离（工程 Spec §11.2.1）不在本决定范围内。它要保护的 upstream
 `exec-server` 由 execve 启动，启动后恢复 dumpable，Host 设置的 non-dumpable 管不到它。该路径
-仍要求 Yama `1`、`2` 或 `3`，M1 不启用，现场项见
-[#4374](https://github.com/AgoraIO-Extensions/agent-infra/issues/4374)。
+仍要求 Yama `1`、`2` 或 `3`，M1 不启用，原 [#4374 现场专项已停止](https://github.com/AgoraIO-Extensions/agent-infra/issues/4374#issuecomment-7912188611)。
 
 ## 等价性依据
 
@@ -90,13 +88,12 @@ attestation，把本决定的第 2 项用到这三个模板。不新增门禁，
   权限。未采用。
 - **让 non-dumpable 同时覆盖 app-server。** app-server 是 upstream Codex 二进制，由 execve 启动
   后恢复 dumpable，non-dumpable 管不到它，暴露见工程 Spec §10.14 的限定例外。
-  要覆盖它，需要走工程 Spec §10.11 的 upstream 原生补丁受控例外，或让二进制
-  对执行者不可读，两者都需另行设计。本决定不包含这一项。
+  当时讨论的上游变更和隔离设想未在本决定中采用。官方发行物边界见[工程 Spec §10.11](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1011-codex-上游原生补丁与执行屏障)。
 
 ## 后果
 
 - Host 与 initializer 要在启动时设为 non-dumpable、每次读取受保护材料前回读，并核对前提；
-  `standard-mcp-protection.ts` 的判定改为二选一。这些由独立的实现 PR 完成，本文档 PR 先合入。
+  `standard-mcp-protection.ts` 的判定改为二选一。实现见[保护检查](../../apps/agent-runtime-host/src/standard-mcp-protection.ts)。
 - 回归测试用真实的同 UID 攻击子进程做负例。ECI 负例在目标放置上逐项验证工程 Spec §13.5.4
   列出的访问，并回读 `fs.suid_dumpable`、`/sys/kernel/security/lsm`、Seccomp 状态，以及
   unprivileged user namespace 能否创建。
@@ -104,8 +101,8 @@ attestation，把本决定的第 2 项用到这三个模板。不新增门禁，
   对 app-server 的 loopback token 与 Driver 协议管道的暴露，与选用 Yama 还是 non-dumpable
   无关（Yama 只限制 ATTACH mode），由 `container-boundary` 本身产生。用户于 2026-11-22T11:0xZ
   选方案 (c)（[#4199 评论 7078202782](https://github.com/AgoraIO-Extensions/agent-infra/issues/4199#issuecomment-7078202782)）：
-  M1 把它记为限定例外，写入工程 Spec §10.14（范围只以该处为准），根治移到
-  [#4381](https://github.com/AgoraIO-Extensions/agent-infra/issues/4381)。取舍：
+  M1 把它记为限定例外，写入工程 Spec §10.14（范围只以该处为准），原定根治专项
+  [#4381 已取消](https://github.com/AgoraIO-Extensions/agent-infra/issues/4381#issuecomment-7912538125)，风险仍保留。取舍：
   - 采用 (c)：同一用户、同一 Session、本次执行的范围内接受暴露，Codex 的 shell 与文件编辑照常可用。
   - 未采用 (b)：按 §10.14 在 `container-boundary` 下关闭受影响的原生工具。M1 的 Codex 基本不能
     运行 shell 与文件编辑。

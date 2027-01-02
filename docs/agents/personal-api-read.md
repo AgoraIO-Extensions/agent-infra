@@ -23,7 +23,7 @@
 
 成功返回 200；无效凭证为 401，主体禁用或缺少读取范围为 403，不可见或不存在 Agent 为相同的
 404，非法请求为 400，依赖不可用为 503。读取响应使用 `Cache-Control: no-store`。
-完整错误代码以工程 Spec 和 OpenAPI 为准。
+完整错误代码见 [V2 OpenAPI](../../packages/contracts/artifacts/openapi/pilot-browser.v2.openapi.json) 和实际响应。
 
 生成 SDK 的 `getPersonalApiIdentityV2` 与 `getAgentV2` 可传入个人 Bearer 作为 `auth`，
 并省略浏览器凭据。浏览器调用单 Agent 时沿用会话认证；显式提供会话凭据的 SDK 调用方需选择

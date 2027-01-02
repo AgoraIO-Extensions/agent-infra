@@ -34,7 +34,7 @@ Agent 配置每保存一次（只改可用范围除外）都会产生新的配�
    - Runtime 输入：`source`、`modelConfiguration`、`environment`、`secrets`、Skill 绑定、Owner（Secret 激活绑定 Owner）、默认 Relay Key（含无 Key 配置迁移）。
    - 非 Runtime 输入：`channels`、`channelRevision`。
    - 可用范围维持现状，不产生配置修订。
-   - Core 用固定集合实现分类，新增字段默认属于 Runtime 输入。要把某个字段改为非 Runtime 输入，须先证明 Worker、RuntimeHost 与 Session Sandbox 都不消费它，并同步更新本 ADR 与工程 Spec。
+   - Core 用固定集合实现分类，新增字段默认属于 Runtime 输入。要把某个字段改为非 Runtime 输入，须先证明 Worker、RuntimeHost 与 Session Sandbox 都不消费它，涉及[六类边界](../../AGENTS.md#engineering-baseline)的变更按仓库规则先更新工程 Spec。
 
 3. **按版本域分别比较。**
    - 以下比较改用 Runtime 修订：

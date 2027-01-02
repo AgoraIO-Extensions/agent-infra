@@ -38,18 +38,30 @@ HTTP 只记录一次响应头建立阶段的结果与实测耗时：2xx/3xx 为 
 
 原事件消费者在同一锁定事实历史中按 operation/attempt/usage 字段判断首次出现，事务确认后才调用该方法。重放、stale 和持久失败不新增；未知恢复可补首次获得的字段，已观测字段和原终态不重计。新 attempt 单独统计，消费者重建仍从原历史去重，不维护额外缓存。指标表示首次持久确认的已知字段观测，不作账单权威；进程退出与 exporter 故障可能丢失遥测，不能宣称跨进程 exactly-once 导出。旧仅提供 `record` 的调用方保持兼容，完整正式进程 telemetry 对象直接支持用量消费。
 
-Issue #962 提供基础消费者 Adapter。实际进程装配、collector、四模板及 Connection 验收、SSE/资源采样、查询与告警继续按各自 Issue 的实际证据验收；用量消费不证明真实 Codex 或 Connection 全链通过。
+Issue #962 提供基础消费者 Adapter。实际进程装配、collector、[获准模板](../../docs/prd/PRD-agent-platform-M1.md#4-标准模板)及 Connection 验收、SSE/资源采样、查询与告警继续按各自 Issue 的实际证据验收；用量消费不证明真实 Codex 或 Connection 全链通过。
 
 Trace 队列最多保留 512 个 Span，每批最多导出 32 个；Trace 和 Metric 各最多并发一个 OTLP 请求，导出超时为两秒，`close()` 最多等待五秒。关闭超时后不再发起新的导出，状态保持 `closing`，直到 SDK shutdown 真正结束才变为 `closed`；此前已发出的请求仍受各自的导出超时约束。日志目的地阻塞或报错时，后续日志会丢弃并计入 `status().droppedLogs`。同步采集异常计入 `status().captureFailures`，导出回调只记录失败次数和时间，不记录原始错误。故障计数需要独立的进程健康入口；故障中的 exporter 无法可靠导出自己的故障指标。
 
 ## 分阶段耗时统计
 
-`tests/stage-latency.mjs` 只读汇总受理、认领、授权、准备、路由、提交、事件持久化、首字、终态和渠道送达各阶段的 n/p50/p90/max，并输出按执行的明细（#3378）。输入是 Worker 的 `operation` 日志和 `tests/stage-latency.sql` 在只读事务中导出的时间点；两者都只含标识与时间，不含正文。
+[阶段时延工具](../../tests/stage-latency.mjs)汇总受理、认领、授权、准备、路由、提交、事件持久化、首字、终态和渠道送达各阶段的 n/p50/p90/max。
+用获准的只读身份，在同一环境选择目标 Worker 和数据库。下例从仓库根目录运行，需要 Bash、jq 和已选定的只读 PostgreSQL service。
+在[本机记录目录](../../docs/agents/development-harness.md#本机状态与回执)下新建独立子目录，仅保留分析所需的受限字段。
 
-```sh
-kubectl logs deploy/<platform-worker> --since=30m > worker.log
-psql -tA -v minutes=30 -f tests/stage-latency.sql > facts.json
-node tests/stage-latency.mjs --logs worker.log --facts facts.json
+```bash
+set -euo pipefail
+umask 077
+sample_dir=$(mktemp -d "${RECORDS:?}/stage-latency.XXXXXXXX")
+kubectl --kubeconfig "${ACK_KUBECONFIG:?}" -n "${NAMESPACE:?}" logs \
+  "deployment/${WORKER_DEPLOYMENT:?}" --since=30m |
+  jq -Rc 'fromjson? | objects | select(.msg == "operation" and (.executionId | type == "string")) |
+    {msg,executionId,time,durationMs,stage} + (if has("operationRef") then {operationRef} else {} end)' \
+  > "$sample_dir/worker.log"
+PGSERVICE="${PGSERVICE:?}" psql -X -v ON_ERROR_STOP=1 -tA -v minutes=30 \
+  -f tests/stage-latency.sql > "$sample_dir/facts.json"
+node tests/stage-latency.mjs --logs "$sample_dir/worker.log" --facts "$sample_dir/facts.json"
 ```
+
+多副本时单个 Pod 的日志只覆盖部分执行，按原实例和时间窗口核对覆盖面。对外只报告脱敏汇总。
 
 受理→认领取首次授权开始时间，包含等待 Sandbox 就绪的时间；`terminal_persist_lag` 是 Runtime 产生终态事件到 Platform 保存它的间隔。

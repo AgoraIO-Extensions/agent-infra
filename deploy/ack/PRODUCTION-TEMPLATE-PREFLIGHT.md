@@ -1,6 +1,8 @@
 # 生产模板预检实测命令
 
-生产 Apply 在既有租约内完成跳过判定、确认受保护 Plan 和尝试上限后，可调用：
+下文的普通和留存批次属于旧生产链，与[单账号上线试点](runners/PILOT-EXECUTOR.md)分开。不作为 [1.0 Codex 发布](../../docs/prd/PRD-agent-platform-M1.md#4-标准模板)前置。
+
+[旧生产 Apply](PRODUCTION-DEPLOY.md) 在既有租约内完成跳过判定、确认受保护 Plan 和尝试上限后，可调用：
 
 ```bash
 node deploy/ack/production-template-preflight.ts \
@@ -30,3 +32,10 @@ Kubernetes 身份和安装标记，再使用原部署输入解析与镜像投影
 运行与挂载核验复查派单和 App 来源，沿用各自原有的容量元组、挂载和账本判定。
 受保护运行核验在输出声明和诊断前再次复核来源。无 SDK 的挂载核验仍可在无归档与无需读集群时完成。
 正式生产入口接线、最终远端归档与采用复核由原 Apply 调用方负责。
+
+## 代码和证据入口
+
+- [目标检查](TEMPLATE-PREFLIGHT-TARGET.md)与[运行目录](TEMPLATE-PREFLIGHT-RUN.md)决定作用范围和临时材料的归属。
+- [普通批次](TEMPLATE-PREFLIGHT-CURRENT-RUN.md)按[实测任务](TEMPLATE-PREFLIGHT-MEASUREMENT.md)检查候选，成功后[整批采用](TEMPLATE-PREFLIGHT-ADOPTION.md)。
+- [留存准备](TEMPLATE-PREFLIGHT-RETAINED-PREPARATION.md)、[调度与失败](TEMPLATE-PREFLIGHT-RETAINED.md)、[留存归档](TEMPLATE-PREFLIGHT-RETAINED-STORAGE.md)按目标保留结果。
+- [只读核验](TEMPLATE-PREFLIGHT-VERIFY.md)区分[挂载检查](TEMPLATE-PREFLIGHT-MOUNT.md)和[运行容量](TEMPLATE-PREFLIGHT-LIVE.md)，不能代替实际测量或验收。

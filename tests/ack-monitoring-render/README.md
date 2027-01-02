@@ -43,7 +43,8 @@ YAML
 
 ## 执行对照
 
-将 `arc_archive` 设为[固定版 ARC 上游包](../../../deploy/ack/runners/README.md)的绝对路径。
+将 `arc_archive` 设为[固定版 ARC 上游包](../../deploy/ack/runners/README.md#渲染对照)的绝对路径。
+两项输入独立，缺旧模板不能用本次候选冒充原版。只核 ARC 时，使用[安装步骤的独立测试](../../deploy/ack/runners/ARC-INSTALLATION.md)。
 
 ```sh
 ARC_SCALE_SET_CHART="$arc_archive" LEGACY_MONITORING_CHARTS="$legacy_charts" \

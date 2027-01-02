@@ -1,10 +1,10 @@
 # 从当前可信状态建立发布基线的可行性
 
-[#5783](https://github.com/AgoraIO-Extensions/agent-infra/issues/5783) 的独立设计评审稿。依据主线 `4bc58f1ceff6288f090b7dacf10d88483f3c000f` 和原设计中引用的冻结执行器。按已公开的脱敏材料，**当前不能建立新的生产基线**。下文的条件用于判断一项独立的当前基线提案能否成立。现行一次性确认仍按其自己的历史证据要求判断。[原一次性确认设计](PRODUCTION-BASELINE-CONFIRMATION-5758.md)
+[#5783](https://github.com/AgoraIO-Extensions/agent-infra/issues/5783) 的独立设计评审稿。依据主线 `4bc58f1ceff6288f090b7dacf10d88483f3c000f` 和原设计中引用的冻结执行器。按已公开的脱敏材料，**当时的材料不足以建立新的生产基线**。下文的条件用于判断一项独立的当前基线提案能否成立。下文的「现行」指评审所用版本。此提案未替代[原一次性确认设计](PRODUCTION-BASELINE-CONFIRMATION-5758.md)，不能据此[恢复旧链或启动试点](SPEC-ai-native-development-workflow.md#部署目标与授权)。
 
 ## 现行约束与待评估方案
 
-现行规则要求证实成功锚点所采用的原安装、Helm r176 存储对象及其连续性，并核对所有相关旧运行的效果和终态。普通回读的设计替代证明只适用于固定三次失败 Apply 的这个写入域，须在每条实际可达路径及其有效时段共同证明下游无相关写入能力、旧调用者和在途操作无法采用返回值。仓库中的当前执行器仍要求逐笔资料。纯测量未知只有按现行预检合同可证永远无法影响采用时才可保留。 [工程 Spec §10.4.4](SPEC-agent-infra-M1-engineering-architecture.md#1044-旧生产-apply-的效果与终态) · [工程 Spec §10.4.1](SPEC-agent-infra-M1-engineering-architecture.md#1041-标准模板验证生命周期) · [工作流 Spec §10.2](SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)
+现行规则要求证实成功锚点所采用的原安装、Helm r176 存储对象及其连续性，并核对所有相关旧运行的效果和终态。普通回读的设计替代证明只适用于固定三次失败 Apply 的这个写入域，须在每条实际可达路径及其有效时段共同证明下游无相关写入能力、旧调用者和在途操作无法采用返回值。仓库中的当前执行器仍要求逐笔资料。纯测量未知只有按现行预检合同可证永远无法影响采用时才可保留。 [工程 Spec §10.4.4](SPEC-agent-infra-M1-engineering-architecture.md#1044-旧生产-apply-的效果与终态) · [工程 Spec §10.4.1](SPEC-agent-infra-M1-engineering-architecture.md#1041-标准模板验证生命周期) · [工作流的部署目标与授权](SPEC-ai-native-development-workflow.md#部署目标与授权)
 
 待评估方案从一组独立可证的**当前状态与生效边界**出发。假设能独立识别当前安装和实际采用，确认所有持久影响均已纳入并符合现行安全条件，且旧操作和结果无法再改变这些事实，则只依赖原历史逐笔还原的追溯信息可以保留为未知。历史中的失败、矛盾和已知效果仍须如实记录。历史对象曾否被替换与当前对象身份是两道不同判断。若历史连续性会决定归档的安装身份、迁移或权限的来源、某个操作归属或兼容性，仍须取得该项历史原件或等效的独立绑定。对现行 §10.4.4 仍要求的历史事实，方案成立也须经另行决定才可能缩减其要求。[当前安装和采用读取](../../deploy/ack/production-adoption.ts) · [现行执行器](../../deploy/ack/production-deploy.ts)
 
@@ -59,7 +59,7 @@
 
 三次旧回执都记录过 176 → 176、预检复用、密钥基准更新和删除为空及模板 `changed=[]`。原诊断日志和 scope 写入按已知效果保留。新增验收只有在独立闭合业务效果和日志保留之后，其未留存的诊断细节才可以作为追溯未知。各旧运行还缺足以证明原安装和 Helm 对象连续性、结果库实际写入与采用、全部普通回读路径及派生事务的权威证据。公开源码能说明这些可能的边界，脱敏结果不足以排除它们。 [固定历史与三次原件结论](PRODUCTION-BASELINE-CONFIRMATION-5758.md#固定历史) · [新增验收与冻结入口](PRODUCTION-BASELINE-CONFIRMATION-5758.md#新增验收运行) · [#4666 已公开记录](https://github.com/AgoraIO-Extensions/agent-infra/issues/4666)
 
-独立于设计可行性，现有工作流仍要求匹配既有发布授权，检查队列、冻结候选、暂停或回滚状态和末次 Plan 失败的修正，核实同一受保护 Plan、独立 Verify、原批准及首次副作用前的原门禁。兼容阶段继续绑定同一已采用 App 和版本。现行 #5758 特例还须有用户明确委托且委托覆盖当日冻结提交，并按其规则逐项核验历史材料、两次 Verify 与一次消费。评审结果本身只表明设计得到评估。 [工作流 Spec §10.2](SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归) · [工作流 Spec §10.3.4](SPEC-ai-native-development-workflow.md#1034-plan-与-apply-的分工) · [原一次性确认绑定](PRODUCTION-BASELINE-CONFIRMATION-5758.md#绑定指定-plan-和一次写入)
+独立于设计可行性，现有工作流仍要求匹配既有发布授权，检查队列、冻结候选、暂停或回滚状态和末次 Plan 失败的修正，核实同一受保护 Plan、独立 Verify、原批准及首次副作用前的原门禁。兼容阶段继续绑定同一已采用 App 和版本。现行 #5758 特例还须有用户明确委托且委托覆盖当日冻结提交，并按其规则逐项核验历史材料、两次 Verify 与一次消费。评审结果本身只表明设计得到评估。 [工作流的部署目标与授权](SPEC-ai-native-development-workflow.md#部署目标与授权) · [工作流 Spec §10.3.4](SPEC-ai-native-development-workflow.md#1034-plan-与-apply-的分工) · [原一次性确认绑定](PRODUCTION-BASELINE-CONFIRMATION-5758.md#绑定指定-plan-和一次写入)
 
 ## 离线对照
 

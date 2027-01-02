@@ -1,7 +1,7 @@
 # ADR-0065：部署执行器跟随 App 版本，派单与 Plan 的提交固定，离线检查在 Plan 完成
 
 状态：2026-12-08 负责人在地图 [#5446](https://github.com/AgoraIO-Extensions/agent-infra/issues/5446) 中确认（Q2–Q5）；
-工作流 Spec §10.3 随本变更评审，实现依次见 #5441、#5442、#5443。
+旧生产链的原实现依次见 #5441、#5442、#5443。
 本 ADR 部分取代 [ADR-0061](0061-keep-deploy-logic-in-this-repository.md) 的「执行提交」。
 2026-12-11 负责人在 [#5443](https://github.com/AgoraIO-Extensions/agent-infra/issues/5443) 修订决定 3 的实施顺序：
 生产测量 job 仍由部署仓库的预检入口构造期间，「受保护装配比对」在 Apply 登记补测意图之前执行，预检命令批迁移后
@@ -27,7 +27,7 @@
 
 ## 决定
 
-1. **执行器跟随 App 版本。** `deploy`、`diff`、`verify`、`accept` 使用要部署的 App 源提交中的执行器：带 `version`
+1. **执行器跟随 App 版本（已由 ADR-0069 取代）。** `deploy`、`diff`、`verify`、`accept` 使用要部署的 App 源提交中的执行器：带 `version`
    时为该 tag 的源提交，不带时为生产已部署 revision 的源提交。预览槽位的 `deploy` 与 `accept` 按同一规则，分别取本次
    所选的 source 与槽位已部署 revision 的 source。`status`、`rollback`、具名退场、Agent 卷运维等不渲染
    App 的命令继续使用派单提交。App 源提交必须在受保护 main 上，codeload 下载与 commit、tree 校验不变。规则自第一个
@@ -52,15 +52,12 @@
 
 ## Consequences
 
-- 部署某个 tag 时使用该 tag 自己的执行器，包括它的已知缺陷。执行器的修复随新 tag 进入 `deploy`、`diff`、`verify`、
-  `accept`，需要时按[工作流 Spec §10.2](../architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)
-  的紧急修复发版；`status`、`rollback` 等命令仍用派单提交，修复合入 main 后即生效。
-- workflow 文件、job 门禁、Environment 与身份仍来自派单提交，部署步骤由 App 源提交中的执行器完成，两边支持的派发输入
-  可能不同。App 源提交中的执行器遇到不支持的输入时拒绝运行。
+- 原决定 1 让 tag 携带自己的执行器和已知缺陷。派单 workflow 与 App 版本支持的输入可能不同，
+  修复也需要新 tag。后续 [ADR-0069](0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md) 改用派单提交编排。
 - 不同版本的执行器会先后读写同一份集群内状态，例如预检结果库、密钥基准与部署日志。改变这些格式时，须让较旧的
   执行器拒绝新格式，不能误读。
 - 运行期间本仓库 main 前进不再使部署或具名退场失败。部署仓库 main 上涉及生产路径的改动仍要求重新 Plan；
-  `values.schema.json`、`deploy.sh` 与 `scripts/` 在迁移完成、部署仓库不再提供后，从生产路径清单移除。
+  原拟随[整批迁移](0061-keep-deploy-logic-in-this-repository.md)移除私有目录的安排已取消。
 - Plan 要在审批前完成渲染和各项离线检查，耗时变长；离线可查的失败在审批前报出，不必等审批和 Apply。需要补测时，
   Plan 只报告预检状态与镜像核对结果，正式完整 diff 在 Apply 补测后生成。Apply 发现输入与
   Plan 绑定不一致时拒绝写入，须重新派发。

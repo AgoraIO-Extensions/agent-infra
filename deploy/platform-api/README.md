@@ -21,7 +21,8 @@
 不能选用标准模板身份。正式凭据持有和发送边界见
 [工程 Spec §6.3.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#631-私有标准模板镜像准入)。
 
-ACK 通用 chart 的 `standardTemplateRegistry` 提供同一份 endpoint、host、四个仓库和
+以下说明 ACK 通用 chart 的共享镜像准入配置。多仓库清单不扩大[1.0 业务支持范围](../../docs/prd/PRD-agent-platform-M1.md#4-标准模板)。
+`standardTemplateRegistry` 提供同一份 endpoint、host、四个仓库和
 `authentication.{realm,service}`，并通过 `credentialsSecretRef.{name,key}` 引用已有的
 `{username,password}` JSON Secret。只有 API、Worker 只读挂载该 key 到
 `/var/run/agent-infra/standard-template-registry/credentials.json`（0440，不使用 subPath）。
@@ -241,7 +242,8 @@ Agent 版本”。取值不符合规则时 API 以 `PLATFORM_DEPLOYMENT_CONFIGUR
 ## 标准模板浏览器发布验收
 
 普通用户经 `GET /api/v3/deployment/configuration` 读取每个模板的浏览器状态。V2 返回既有的创建资格。
-正式部署通过现有只读角色挂载采纳[四模板浏览器发布回执](../../tests/local-real-e2e/README.md#四模板浏览器发布回执)。未采纳时，目录显示缺少回执。
+启用该能力的部署通过现有只读角色挂载采纳[原浏览器套件的发布回执](../../tests/local-real-e2e/README.md#四模板浏览器发布回执)。
+未采纳时，目录显示缺少回执。保留原始格式与实测范围，不将整套场景列为 1.0 发布前置。
 
 - 在 `configuration.api` 提供按原始字节编码的 `browser-conformance-receipt.json`，保留其 V2 内容。
 - 同一角色的 `browser-conformance-adoption.json` 引用原文件的 SHA-256。每个已采纳的模板记录该次现场的 Runtime driver 和 transport、声明摘要、验证及到期时间（Unix 毫秒），并保留发布镜像的原始 OCI manifest/config JSON 文本。声明摘要是按共享 `BrowserCapabilityDeclarationV1Schema` 解析后进行 JSON 序列化所得 UTF-8 字节的 SHA-256。输入字段见[采纳记录契约](../../packages/contracts/src/runtime/browser-release-adoption.ts)。

@@ -1,6 +1,8 @@
 # ACK Directory 身份 fail-closed 接入交接
 
-本页对应已关闭的 [#3783](https://github.com/AgoraIO-Extensions/agent-infra/issues/3783)。LDAP 只是临时身份方案，后续迁移 OIDC；本页归档 B lane 的私有候选、脱敏回执和发布准备。用户已明确跳过 live login、TLS adoption 与有效账号正向回归，因此不再等待企业身份负责人、测试账号或当前 LDAP 契约。既有 clean rebuild 结果不证明私有身份 adapter 安全接线；本页仅记录 fail-closed 边界和未来 OIDC 迁移验收要求。
+这里保留 [#3783](https://github.com/AgoraIO-Extensions/agent-infra/issues/3783) 的 LDAP 私有候选、脱敏回执和当时的迁移计划。
+该次未做 live login、TLS adoption 与有效账号正向回归，clean rebuild 也未验证私有身份接线。
+当前网页登录见[OIDC 配置与账号迁移](../local/oidc-identity.md)，当前身份检查见[员工身份与权限](../../packages/identity/README.md)。
 
 ## 最终路径
 
@@ -48,11 +50,13 @@ node verify-offline.mjs --read-only
 
 ## 后续 OIDC 迁移责任
 
-LDAP→OIDC 迁移的 owner 需要在未来 OIDC 方案中提供等价的 current-account reader、身份键映射、active/disabled/unknown 语义、时效/超时与异常拒绝合同，并补 linked 正向、TLS/登录态和 picker/authority 回归。B lane 已有 artifacts、候选 hash、CAS/rollback 和 deny-only 测试归档，不要求用户重发。
+原 LDAP→OIDC 迁移计划要求提供等价的 current-account reader、身份键映射、active/disabled/unknown 语义、时效/超时与异常拒绝合同，并补 linked 正向、TLS/登录态和 picker/authority 回归。B lane 已有 artifacts、候选 hash、CAS/rollback 和 deny-only 测试归档，不要求用户重发。
 
-当前用户决定跳过的 live checks 不由本票代签；归档中的 `liveAdopted=false` 保持事实。无论 LDAP 临时方案还是 OIDC，私有 adapter 都不得恢复 Directory-only fallback，历史记录不恢复有效性。
+该次决定跳过的 live checks 不由本票代签；归档中的 `liveAdopted=false` 保持事实。无论 LDAP 临时方案还是 OIDC，私有 adapter 都不得恢复 Directory-only fallback，历史记录不恢复有效性。
 
 ## 如何验收
+
+以下是原候选的验证方法。保留已完成和未执行项的区别。
 
 1. 先锁定 source、当前私有 API/Worker 文件 SHA、Secret UID/RV 和 imageID。候选只改身份资格
    解析，存量 identity binding、grant、Provider 配置与用户数据不写入。

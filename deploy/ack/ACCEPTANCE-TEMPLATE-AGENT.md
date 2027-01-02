@@ -1,6 +1,6 @@
 # 模板验收的 Agent 申请与就绪
 
-Codex、Claude Code、Pi 和 OpenCode 各用受信 Owner 的 Web 会话预览候选并提交申请。
+[普通交互式验收](ACCEPTANCE-COMMAND.md)只为所选模板使用受信 Owner 的 Web 会话预览候选并提交申请。
 同一模板运行沿用具名申请的一枚 `Idempotency-Key`、申请人、模板和默认 Relay Key。
 服务端针对该申请分配的 Agent 分别确认预览和提交的默认付费用途，提交时也验证所选模型及推理档位。
 个人 Relay Key 走单独的本人设置及浏览器会话执行准入，已有个人设置保留。
@@ -11,4 +11,4 @@ Codex、Claude Code、Pi 和 OpenCode 各用受信 Owner 的 Web 会话预览候
 
 批准后沿 Owner 会话读取该 Agent，核对 Agent、模板、名称和唯一 Owner。管理状态为 `available`、
 服务状态为 `ready` 才进入现有业务会话和回读。取消等待已发送的写入结案后清理。
-独立功能验收优先复用已有 feature Agent 或其原申请。p3 四模板组合运行复用同次通过的 Codex Agent。
+独立功能验收优先复用已有 feature Agent 或其原申请。旧 p3 组合流程复用同次通过的 Codex Agent，不能代替 1.0 受控 Skill 的实际生效验证。

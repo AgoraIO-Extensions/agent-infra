@@ -1,8 +1,8 @@
 # 由集群内 runner 执行生产部署，标准镜像从内部 Registry 拉取
 
-状态：工作流 Spec §10.3 与 §10.4 随本变更评审；实现见 [#4502](https://github.com/AgoraIO-Extensions/agent-infra/issues/4502) 的子 Issue。
-本决定适用于 agent-infra 自身的生产部署。其部署仓库分工已被 [ADR-0061](0061-keep-deploy-logic-in-this-repository.md)
-取代，包括开头「执行 Helm 部署仓库的既有入口」与「按 tag 部署与 chart 分工」一节。
+原生产链设计已随 [#4509](https://github.com/AgoraIO-Extensions/agent-infra/pull/4509) 合入，实施记录见 [#4502](https://github.com/AgoraIO-Extensions/agent-infra/issues/4502)。
+仓库分工曾由 [ADR-0061](0061-keep-deploy-logic-in-this-repository.md) 修订，其整批迁移计划后来取消。
+下文的审批、机池与验收主体属于原链。试点和旧链的执行边界见[部署目标与授权](../architecture/SPEC-ai-native-development-workflow.md#部署目标与授权)。
 
 生产 lane 的 Helm 部署本身只需约 1 分钟，但每次升级都由 Agent 会话手工串联预热、部署、验证和验收，
 并手写交接，会话停顿会让一次升级拖到数小时。标准镜像从 GHCR 冷拉也慢且不稳定：2026-11-24 在生产
@@ -39,8 +39,7 @@ GitHub 侧新增一个只能写入单个 project 的 Registry 推送凭据。镜
 
 ## 按 tag 部署与 chart 分工
 
-> agent-infra 自身的部署逻辑由本仓库提供，私有 helm 仓库的 `agent-infra/` 目录提供环境输入，见
-> [ADR-0061](0061-keep-deploy-logic-in-this-repository.md)。版本解析规则沿用下文。
+原设计的 chart 分工后来调整。保留以下旧生产版本解析规则供回查。
 
 版本从成功的 `Publish images` 正式 tag 回执解析，渲染引用的全部 digest 必须通过内部 Registry
 检查；不再使用 `lane.json` 固定 App source 或镜像。空版本保留已部署 release 的版本与镜像，

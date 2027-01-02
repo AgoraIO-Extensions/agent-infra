@@ -8,10 +8,10 @@
 锁顺序、容量和预留池上限保持不变。
 资源口径与告警语义统一引用 #4176 / Spec §18.2，不在本 ADR 另定义指标名。
 
-提案，归属 [#3773](https://github.com/AgoraIO-Extensions/agent-infra/issues/3773)。
+[#3773](https://github.com/AgoraIO-Extensions/agent-infra/issues/3773) 的设计已随 [#3775](https://github.com/AgoraIO-Extensions/agent-infra/pull/3775) 合入。
 产品范围以 [PRD §3](../prd/PRD-agent-platform-M1.md#3-agent-运行方式)为准，预留、领取、
 回收和预算的完整合同只在[工程 Spec §10.1.1](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#新会话预留实例)定义。
-本文不表示预热已实现、部署或达到秒级；实现必须在本设计评审后单独交付。
+[Store 的预留逻辑](../../packages/platform-store/src/session-sandbox-reserves.ts)与现场命中率、延迟分别取证。
 
 采用按 Agent 及已验证配置准备的新会话预留实例。提前生成最终 Session/Sandbox ID 对，
 Pod 使用最终身份，真实用户领取时保持 ID、Pod 和原工作区不变。Pi 检查点试点的预留按
@@ -52,7 +52,7 @@ env、卷与 immutable Secret，但需要独立预留事实和原 Conversation �
 
 ## 首轮验证配置
 
-默认关闭，先为一个获准 Agent/profile 验证，再依次覆盖四个标准模板。试验配置为该 profile
+原试验默认关闭，计划先验一个获准 Agent/profile，再覆盖当时的四个标准模板。这是原性能对照，不是 1.0 的发布条件。试验配置为该 profile
 最小备用 1、最大 2，总备用上限 4、同时创建最多 1；同时记录明确的部署总计算和存储预算。
 资源规格使用已通过容量准入的原规格，不通过减少资源后冒用旧容量证明。配置、缺额和正在创建
 的实例都必须可回读；测试结束把目标归零，只清理未领取预留资源。
@@ -91,7 +91,6 @@ env、卷与 immutable Secret，但需要独立预留事实和原 Conversation �
 3. 部署与业务验收：真实 ACK 中受上限约束的同源对照，完整功能回归、成本与可比耗时；
    未达到目标时保留指标与问题，不以文档、Pod Ready 或合成 receipt 关闭性能父票。
 
-每个实现 Issue 开始前冻结具体文件和 owner；本文不授予替其他 Session 修改源码或占用
-其验收资源的权限。首次全冷部署补满预留池仍需时间，已有回收 Session 的工作区恢复也
+以上为原实施计划，任务分工按[现行交付方式](../../AGENTS.md#交付方式)核实。首次全冷部署补满预留池仍需时间，已有回收 Session 的工作区恢复也
 不因此变成命中；两者在 [#3692](https://github.com/AgoraIO-Extensions/agent-infra/issues/3692)
 分别跟踪。禁用预留后停止新预留和领取，已领取项只沿既有会话生命周期处理。

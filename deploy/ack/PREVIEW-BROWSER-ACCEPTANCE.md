@@ -1,5 +1,7 @@
 # 预览浏览器验收站点
 
+本页是独立的浏览器候选与合成站点验证。不作为 [1.0 Codex 发布](../../docs/prd/PRD-agent-platform-M1.md#4-标准模板)前置。
+
 部署负责人沿 [工作流 Spec §10.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)
 在所选预览槽位启用合成站点。省略 `environments/<slot>/browser-acceptance-site.json` 时原流程保持不变。
 站点的 origin 和证书需有实际登记。站点和业务 API 使用独立 HTTPS origin。
@@ -68,7 +70,7 @@ node deploy/ack/preview-source-sampling.ts "$slot" "$run" "$attempt" "$log_parts
 来源核验后走原私有配置评审，再由原安装者签发短期 operator 并供应登记。原 writer
 部署站点后，仍需收集实际部署验证端、普通 Web 候选会话 Browser 正例和规则外拒绝。
 先后顺序和临时资源收口见
-[工作流 Spec §10.2](../../docs/architecture/SPEC-ai-native-development-workflow.md#预览浏览器站点供应顺序)。
+[工作流 Spec §10.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#预览浏览器站点供应顺序)。
 
 ### 清理已结束采样的临时放置
 
@@ -79,11 +81,12 @@ node deploy/ack/preview-source-sampling.ts "$slot" "$run" "$attempt" "$log_parts
 没有容器状态。若门控已解除，提前核对原挑战已过期，以及 Pod 仍为 Pending、没有分配节点或出现
 容器状态。若已有终态，核对对应的删除意图和对象快照。证据缺失、矛盾或对象漂移时保留对象。
 
-在 **Deploy preview** 的受保护 `main` 上新发起 `cleanup-browser-source`，填原槽位和
-`original_sampling_attempt=<原 run ID>/<原 attempt>`：
+由原发布 Worker 从受保护 `main` 派发 **Deploy preview** 的 `cleanup-browser-source`，
+`original_sampling_attempt` 填旧采样运行与尝试。仅在原槽位确为 p2 且已获准清理时使用下例。
+其他获准普通槽位须把 `p2` 换为原槽位的字面值。[命令检查](../../scripts/checks/guard.mjs)不能从变量排除 p3，p3 不用这个入口。
 
 ```bash
-gh workflow run deploy-preview.yml --ref main -f slot="$slot" -f command=cleanup-browser-source \
+gh workflow run deploy-preview.yml --ref main -f slot=p2 -f command=cleanup-browser-source \
   -f original_sampling_attempt="$original_run/$original_attempt"
 ```
 
@@ -117,7 +120,7 @@ TLS 使用该命名空间的 `browser-acceptance-site-tls`；实际 DNS、证书
 
 ```bash
 AGENT_INFRA_KUBECONFIG=/absolute/path/authorized-kubeconfig node deploy/ack/preview-browser-acceptance-control.ts \
-  configure p2 /absolute/path/approved-private-config <private-commit> /absolute/path/registration.json \
+  configure p2 "$approved_config" "$private_commit" "$registration_file" \
   /absolute/path/original-input-descriptor.json
 ```
 

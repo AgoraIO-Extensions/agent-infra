@@ -4,7 +4,7 @@
 
 ## 装配
 
-Platform API 的 `PlatformApiAssemblyInput.files` 接收部署创建的 ObjectStorage Adapter、文件签名密钥、原 Execution Grant V4 验签公钥与其签名 Worker identity（`runtimeWorkerId`）、服务身份到允许 Agent 的映射，以及当前用户与文件限制查询。配置了文件能力但缺少 `runtimeWorkerId` 时装配必须 fail-closed；缺失整体配置时不注册文件入口，带附件的 Message 被拒绝。生产 deployment builder 已由 #3064 实现；四模板文件 E2E 与固定环境验收仍由 #3060 跟踪，本页不据此声明已全面交付。
+Platform API 的 `PlatformApiAssemblyInput.files` 接收部署创建的 ObjectStorage Adapter、文件签名密钥、原 Execution Grant V4 验签公钥与其签名 Worker identity（`runtimeWorkerId`）、服务身份到允许 Agent 的映射，以及当前用户与文件限制查询。配置了文件能力但缺少 `runtimeWorkerId` 时装配必须 fail-closed；缺失整体配置时不注册文件入口，带附件的 Message 被拒绝。生产装配与[文件验收](#验收)分开核对。
 
 使用 `createS3ObjectStorageV1` 创建 S3 Adapter。bucket 必须启用 versioning，并支持条件创建、按版本读取、版本列举及删除。部署独占一个前缀；所有对象引用均由平台生成。endpoint、region、bucket、prefix、凭证和 SDK 只在 Adapter／部署模块内配置。生产凭证通过部署凭证供应链提供，不写入仓库。
 
@@ -83,7 +83,7 @@ Secret 的所需键。启用此引用时，两份清单中同 namespace 的 Work
 交付，不写入 Git 或共享预览输入归档。更换凭据时用新的 Secret 名触发 API 滚动，使文件数据面
 在启动时重新加载。
 
-文件 Actor 在每次交换时通过与浏览器会话相同的当前身份映射（部署对象暴露的 `resolveCurrentIdentity`）重新从 LDAP 当前目录与 Platform 停用状态解析，不复用浏览器会话或请求中的旧身份；目录、停用记录或组织快照查询失败时拒绝请求，停用账户以 `accountStatus: "disabled"` 拒绝。
+文件 Actor 在每次交换时通过与浏览器会话相同的当前身份映射（部署对象暴露的 `resolveCurrentIdentity`）依据[当前员工目录和平台账号状态](../../packages/identity/README.md)重新解析，不复用浏览器会话或请求中的旧身份；目录、停用记录或组织快照查询失败时拒绝请求，停用账户以 `accountStatus: "disabled"` 拒绝。
 
 附件和结果文件数据面只接受平台路径和 `X-Platform-File-Grant` Header。浏览器同时携带当前会话；Worker 同时携带服务身份。S3 签名地址仅用于平台内部上传，不返回给用户或 Runtime。
 
@@ -341,8 +341,9 @@ Platform API 对执行期文件访问的拒绝一律返回与对象不存在相�
 
 发布验收记录只保留 source commit、配置版本、对象存储实现／镜像 digest、测试命令和结果。禁止记录文件正文、服务凭证、JWS 或内部签名 URL。测试通过不替代后续文件消费者整装与人工验收。
 
-本次（#3064）的自动化覆盖：builder 的合法装配、缺字段／未知字段／相对路径、非 Ed25519／公私钥不匹配／重复密钥、令牌与私钥脱敏、凭证文件严格解析；Worker 的 origin 注入、Secret 引用、半配置／重复／非法 origin、Workload 自带变量拒绝；Runtime Host 的双变量与精确 origin 校验；Helm 渲染与 schema。以下仍未执行，保留为 #3060 的验收项：四模板真实文件 E2E、固定环境浏览器上传／下载／结果写回、生产 S3 bucket 与生产 NetworkPolicy egress 的真实可达性。
+[#3064](https://github.com/AgoraIO-Extensions/agent-infra/issues/3064) 的自动化覆盖包括builder 的合法装配、缺字段／未知字段／相对路径、非 Ed25519／公私钥不匹配／重复密钥、令牌与私钥脱敏、凭证文件严格解析；Worker 的 origin 注入、Secret 引用、半配置／重复／非法 origin、Workload 自带变量拒绝；Runtime Host 的双变量与精确 origin 校验；Helm 渲染与 schema。这组测试未执行原多模板文件 E2E、固定环境浏览器上传／下载／结果写回或生产 S3 与 NetworkPolicy 可达性检查。
+[原文件面整装](https://github.com/AgoraIO-Extensions/agent-infra/issues/3060)只说明对应版本，不能扩大[当前模板范围](../prd/PRD-agent-platform-M1.md#4-标准模板)。
 
-会话 Sandbox 注入（#3276）的自动化覆盖：Sandbox 的 origin 与 Secret 引用注入、未配置不注入、非法配置在写入前拒绝、Pod 与 Secret 中无部署 token、开关文件交换判为漂移并经管理停止/启动重建；Platform API 的 Sandbox 派生凭据接受，以及部署 token、另一 Sandbox、旧 fence、未就绪分配的拒绝（含 PostgreSQL 联测），Agent 级执行的登记令牌路径不回归。固定环境的带附件 Turn 与结果文件回传仍待 #3230 验收。
+会话 Sandbox 注入（#3276）的自动化覆盖：Sandbox 的 origin 与 Secret 引用注入、未配置不注入、非法配置在写入前拒绝、Pod 与 Secret 中无部署 token、开关文件交换判为漂移并经管理停止/启动重建；Platform API 的 Sandbox 派生凭据接受，以及部署 token、另一 Sandbox、旧 fence、未就绪分配的拒绝（含 PostgreSQL 联测），Agent 级执行的登记令牌路径不回归。固定环境的带附件 Turn 与结果文件回传见[原验收记录](https://github.com/AgoraIO-Extensions/agent-infra/issues/3230)。
 
-出站声明（#3289）的自动化覆盖：Agent Workload 与会话 Sandbox 的 NetworkPolicy 在配置 origin 时只多出一条到声明目的地、origin 端口的规则，未配置时没有；缺少、无效、端口不符、网段、多目的地、重复来源及只有声明没有 origin 均在写入前拒绝；Runtime 输入换端口不能扩大规则；Helm 渲染与 schema；本地 `platform.sh` 写入 API 的 kind 地址并在地址变化时重新升级 Worker；Runtime Host 诊断用哨兵值确认不含凭据、URL 与 Grant。固定环境中新会话 Sandbox 到 origin 的可达性，以及 Worker 其他端口与对象存储仍不可达的负向检查，仍待固定环境验收。
+出站声明（#3289）的自动化覆盖：Agent Workload 与会话 Sandbox 的 NetworkPolicy 在配置 origin 时只多出一条到声明目的地、origin 端口的规则，未配置时没有；缺少、无效、端口不符、网段、多目的地、重复来源及只有声明没有 origin 均在写入前拒绝；Runtime 输入换端口不能扩大规则；Helm 渲染与 schema；本地 `platform.sh` 写入 API 的 kind 地址并在地址变化时重新升级 Worker；Runtime Host 诊断用哨兵值确认不含凭据、URL 与 Grant。在目标环境另核新会话 Sandbox 到 origin 的可达性，以及 Worker 其他端口与对象存储仍不可达的负向结果。

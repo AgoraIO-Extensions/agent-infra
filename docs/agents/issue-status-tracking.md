@@ -65,4 +65,4 @@
 4. PR 创建后使用专属后台 watcher。合入后只由一方派发该 PR 的 cleanup，确认活动进程退出并明确交接后再清理；未合入或额外提交保留。
 5. 失败、未运行、环境缺口、诊断通过与正式通过分别记录。受控测试不代签部署、真实 Token、Provider、LDAP、企微或生产 SLO。
 
-正式结论以 [Platform PRD](../prd/PRD-agent-platform-M1.md)、[Connection PRD](../prd/PRD-connection-M1.md)、[工程 Spec](../architecture/SPEC-agent-infra-M1-engineering-architecture.md)、[开发流程](../architecture/SPEC-ai-native-development-workflow.md) 和适用 HLD/ADR 为准。
+以上为采集时的收口记录。查现行约束请从[文档依据](../../AGENTS.md#source-of-truth)进入。

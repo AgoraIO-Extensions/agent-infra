@@ -25,7 +25,7 @@ stdin 及后台完成。固定官方 release 的协议可用不等于存在私�
 Driver/Adapter 消费上游接口，保留原推理循环、工具与文件隔离。普通官方路径不探测或宣称
 不存在的私有 barrier；缺少可靠执行前控制边界的操作不得准入，也不能宣称通过相应 conformance。
 
-明确启用私有 FD callback、Connection bootstrap/recovery 或等价 native lane 时，必须先验证
+原私有 FD callback、Connection bootstrap/recovery 或等价 native lane 的设计要求先验证
 该 target 的 provenance、协议/Schema、工具覆盖和不可由模型/Owner 关闭的 native barrier。
 每次实际尝试先等待 Driver 持久 intent 和当前 Host 授权，结果或 unknown 可靠保存后才交付；
 缺失或无法验证时 fail closed。状态、恢复和测试要求以
@@ -44,7 +44,8 @@ PRD 的正向能力和真实事实要求。官方路径与私有 lane 的验证�
 
 ## 维护与退出
 
-缺少上游接缝时优先提交 upstream contribution。任何 derived/private artifact 的引入必须先
+以下为已被[工程 Spec §10.11](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1011-codex-上游原生补丁与执行屏障)取代的维护设想。
+原方案在缺少上游接缝时优先提交 upstream contribution。任何 derived/private artifact 的引入必须先
 完成独立架构、安全、供应链和维护评审，明确来源、产物证明、维护责任与退出路径；本 ADR
 不授权恢复第三方源码补丁、vendor builder 或下载编译流程。正式上游具备等价能力后，按
 同一故障矩阵验证并更新 pin，不长期复制上游产品或建立通用 Fork 平台。

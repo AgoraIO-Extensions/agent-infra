@@ -2,7 +2,7 @@
 
 ## 状态
 
-提案，归属 [#4480](https://github.com/AgoraIO-Extensions/agent-infra/issues/4480)。Platform 产品结论
+原提案已随 [#4483](https://github.com/AgoraIO-Extensions/agent-infra/pull/4483) 合入，归属 [#4480](https://github.com/AgoraIO-Extensions/agent-infra/issues/4480)。Platform 产品结论
 以 [PRD §9.1](../prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth) 为准，完整技术合同
 以[工程 Spec §§13.5.6–13.5.7](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1356-标准-oauth-安装供应)
 为准；本 ADR 只记录授权边界取舍和新增的受信投递路径。

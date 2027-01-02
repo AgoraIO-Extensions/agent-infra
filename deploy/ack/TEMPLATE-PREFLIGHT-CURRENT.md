@@ -1,6 +1,6 @@
 # 生产普通模板预检
 
-受保护调用方把选定的目标上下文、渲染清单、私有运行目录和所选 App 的准备入口传给 `runCurrentTemplatePreflight`。每项任务使用 `prepareProductionMeasurement` 的输出。普通渲染需要 Codex、Claude、OpenCode 和 Pi 全部四项。渲染允许 ECI 和 ACS 且默认使用 ECI 时，四项仍按普通批次执行，已选的 SDK Codex 使用显式 ECI 容量目标。受支持的 ACS 渲染只接收匹配的单项 SDK Codex。
+受保护调用方把选定的目标上下文、渲染清单、私有运行目录和所选 App 的准备入口传给 `runCurrentTemplatePreflight`。每项任务使用 `prepareProductionMeasurement` 的输出。[旧生产预检](PRODUCTION-TEMPLATE-PREFLIGHT.md)的普通渲染需要 Codex、Claude、OpenCode 和 Pi 全部四项。渲染允许 ECI 和 ACS 且默认使用 ECI 时，四项仍按普通批次执行，已选的 SDK Codex 使用显式 ECI 容量目标。受支持的 ACS 渲染只接收匹配的单项 SDK Codex。
 
 调用方从同一受保护输入提供 `networkPolicy` 中的模型出站规则、DNS 出站规则和允许的 Pod 拓扑标签。执行前分别对照预检任务的网络字段与容量目标字段。容量目标已明确声明的网络字段也必须匹配。
 

@@ -13,9 +13,9 @@ namespace 和镜像拉取配置。示例中的 `DEPLOY_ENVIRONMENT` 为所选环
 `AGENT_INFRA_KUBECONFIG` 指向该环境的私有 kubeconfig。
 
 ```bash
-AGENT_INFRA_KUBECONFIG=/private/kubeconfig \
-  node deploy/ack/warm-nodes-cli.ts --deployment-root /private/deployment/agent-infra \
-    --env "$DEPLOY_ENVIRONMENT" --timeout-minutes 60 --receipt /private/ecs-warm.json
+AGENT_INFRA_STATE_DIR="$HOME/.local/state/agent-infra/records" AGENT_INFRA_KUBECONFIG="$kubeconfig" \
+  node deploy/ack/warm-nodes-cli.ts --deployment-root "$deployment_root" \
+    --env "$DEPLOY_ENVIRONMENT" --timeout-minutes 60
 ```
 
 使用部署仓库内 `lane.json` 的来源及 `releases/` 的三组发布清单，或用 `AGENT_INFRA_RELEASE_FILE` 指向已选定的
@@ -33,7 +33,7 @@ release 和 namespace，且只允许同址或既定的生产历史 namespace。�
   `SIGINT` 或 `SIGTERM` 停止等待，对已确认的 Pod 发出清理请求，退出码为 130。
 - 命令在创建 Pod 前写入初始回执，在结束时收录节点、临时 Pod UID、逐镜像结果及清理状态。默认写入
   `$AGENT_INFRA_STATE_DIR/warm-nodes/`，未设置时为 `~/.local/state/agent-infra/warm-nodes/`。
-  `--receipt` 可指定路径，文件权限为 `0600`。回执只保留结构化身份与镜像证据，供部署负责人在私有目录核对。
+  显式 `--receipt` 优先于状态目录，且会替换所选路径的原文件。按[本机回执规则](../../docs/agents/development-harness.md#本机状态与回执)指定新文件，权限为 `0600`。回执只保留结构化身份与镜像证据，供部署负责人在私有目录核对。
 - 仅当 Pod 和节点 UID 与创建及发现时一致，且 Pod 中请求的镜像和运行时镜像 ID 均匹配同一仓库 digest，才记为命中。
   `NODE_DISCOVERY_UNAVAILABLE` 表示无法确认节点覆盖。`incomplete` 和空节点清单均无法证明全部节点已预热。
 - 清理请求带 Pod UID 前置条件。遇到 `unknown-create-result` 或 `unavailable`，先只读核对回执记录的 Pod，

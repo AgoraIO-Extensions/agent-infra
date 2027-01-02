@@ -1,20 +1,19 @@
 # ACK 重部署工作流
 
-性能样本、分位数口径及后续测量方案见 [ACK 性能报告](ACK-PERFORMANCE-REPORT.md)。
+本文只覆盖另行获准的空环境重建与[原隔离安装维护](#原-sig-core-隔离安装维护)。现有生产安装升级、预览和验收见[部署入口](../README.md)。
+原脚本包含四模板 Runtime 预检、API Agent 创建和浏览器检查，不能用于[1.0 单账号试点](runners/PILOT-EXECUTOR.md)。
+清空环境涉及不可逆操作，须遵循[确认规则](../../AGENTS.md#何时停下来问人)。
 
-本工作流为清空后重建 ACK 提供可重复的 Platform 部署、四模板真实 Runtime preflight、
-API Agent 创建和入口验收入口；每次真实运行仍必须以当前 source/image/config receipt 为准。
-每次运行都要回读空环境数据库、真实登录、当前 Agent 的多轮对话和自有入口结果，
-脚本测试本身不替代这些外部证据。最近一次完整演练的范围与结果见
-[`ACK-REDEPLOY-LESSONS.md`](./ACK-REDEPLOY-LESSONS.md)。
-所有 kubeconfig、Secret、Cookie、浏览器 state 和真实环境输入留在仓库外。
+每轮演练分别核对源码、镜像、配置、空环境数据库、真实登录、多轮对话及自有入口结果。
+[演练记录](ACK-REDEPLOY-LESSONS.md)和[性能报告](ACK-PERFORMANCE-REPORT.md)只说明对应版本。
+所有 kubeconfig、Secret、Cookie、浏览器状态和真实环境输入留在仓库外。
 
 入口脚本是 [`redeploy.sh`](./redeploy.sh)。它只接受 immutable image reference，渲染结果仍包含占位值时直接失败；每次运行把脱敏 receipt 写到外部 `ACK_EVIDENCE_DIR`，不会把会话正文或凭证写入仓库。
 
 ## 部署仓库交付与失败反馈
 
-chart 与部署逻辑由本仓库提供，不再向部署仓库交付 chart 副本；部署仓库现有的自带 chart 在迁移完成时删除，见
-[ADR-0061](../../docs/adr/0061-keep-deploy-logic-in-this-repository.md)。每次运行记录上游 exact source SHA、chart 逐文件 SHA-256、
+[整批迁移计划已取消](../../docs/adr/0061-keep-deploy-logic-in-this-repository.md)。重建时按实际选择核对 chart，不删除私有入口或副本。
+每次运行记录上游 exact source SHA、chart 逐文件 SHA-256、
 同一次 full release 的 run/attempt 和镜像 manifest。`redeploy.sh` 默认使用所在 clean source checkout 的 chart；
 使用其他 chart 目录时显式设置 `ACK_CHART_DIR`。source/image/config、ownership 和实际回读
 门禁继续适用。`run-capsule.ts` 会清除继承的 `ACK_*` 变量，仅在父进程设置该路径不能证明
@@ -247,7 +246,7 @@ credential 和 Agent bindings。`bootstrap-plan` 检查新安装的 ownership，
 
 在目标机器准备 Node 24、`kubectl`、Helm、`curl` 和 Git。先从最终发布 commit 的 clean checkout 构建并发布 `web`、`platform-api`、`platform-worker`、`enterprise-directory-sync`、RuntimeHost 以及四个标准 Runtime 的 amd64 immutable manifest。自定义 Agent 也必须先取得部署批准的 OCI Digest；Tag 不能作为部署输入。
 
-正式 ACK 发布应使用一个明确的 full release run，把 Platform、RuntimeHost、四个标准 Runtime、custom base 以及两组 indexes 绑定在同一源码和同一 workflow receipt bundle 中。先固定要发布的 clean commit，再从 `main` 触发 workflow；workflow 会 checkout `source_sha`，不会使用触发时后来移动的分支头：
+本重建流程用同一次明确的 full release run，把 Platform、RuntimeHost、四个标准 Runtime、custom base 以及两组 indexes 绑定在同一源码和同一 workflow receipt bundle 中。先固定要发布的 clean commit，再从 `main` 触发 workflow；workflow 会 checkout `source_sha`，不会使用触发时后来移动的分支头：
 
 ```bash
 SOURCE_SHA="$(git rev-parse origin/main)"
@@ -270,11 +269,9 @@ index receipts；ACK 只消费这个 run 产生的 immutable bundle。
 gh workflow run publish-images.yml --ref main -f smoke=true
 ```
 
-该命令为每个原生架构依次构建、探测并推送四模板、RuntimeHost 和 custom base，随后验证
-六个双架构索引。标签固定为 `smoke-<run_id>-<attempt>`，不会更新 `main` 或 `latest`。
-tag 发布仍由 tag push 显式触发，并保留原有 latest promotion 门禁；普通 `main` push 不再自动启动重复的 standard build。选择 workflow 的 `source_sha` 后必须回读 run 的 `headSha`、checkout source 和每份 receipt，不能把此时后来前进的 main 当作运行来源。
-Platform 和 template 的架构收据及 index artifacts 均按 source + attempt 隔离，并只从同一 run 下载；失败后完整重跑 workflow，不能只重跑失败架构后混用旧 attempt 收据。
-失败运行中的部分 artifact 只用于诊断；两个架构及索引全部成功后才接受发布结果。
+[发布工作流](../runtime/README.md#自动发布)使用 `smoke-<run_id>-<attempt>` 隔离标签，生成单架构基础设施索引，不更新 `main` 或 `latest`。
+选择 `source_sha` 时，分别核对运行的 `headSha`、checkout source 和每份 receipt。
+同一发布使用同一 run、同一 attempt 的完整回执。失败运行中的部分 artifact 只用于诊断，不能跨 attempt 拼接。
 
 GHCR 包的 source 关联与 `Manage Actions access` 是不同设置。关联名称或可见性不证明
 workflow 能写入；已有包需明确允许本仓库 Actions Write，首次发布按组织创建包规则检查。

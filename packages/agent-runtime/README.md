@@ -1,15 +1,36 @@
 # Agent Runtime 上游版本与兼容性
 
-四个标准模板通过 [`openPaseoRuntime`](src/paseo-runtime.ts) 复用一套 SDK 会话实现。
-维护已有绑定前先按 [Runtime HLD §3.1](../../docs/architecture/HLD-agent-runtime-M1.md#31-标准-runtime)
-核对实际传输、Provider 和调用方。SDK 路径也使用 `SessionRuntimeDriver`，不能按类名判定旧实现。
+[1.0 只支持 Codex](../../docs/prd/PRD-agent-platform-M1.md#4-标准模板)。以下区分仓库中的实际路径。保留的多模板版本和兼容性测试只说明原绑定的行为。
+
+1. 从[可信模板与镜像绑定](../model-catalog/src/projection.ts)核对 `driver`、协议、`transport` 与候选身份。
+   [RuntimeHost](../../apps/agent-runtime-host/src/index.ts) 在 `driver=codex` 时仍有两条路径。
+   `paseo-sdk-pod` 选择 SDK，缺省或 `native` 沿用原生 Driver。两者不能互代。
+2. [`openPaseoRuntime`](src/paseo-runtime.ts) 复用 SDK 会话实现。存在 `stdioCandidate` 时按 Provider 与源码提交核实
+   [固定 Skill](../../deploy/runtime/skills/README.md#paseo-固定-connection-结果包)，不从原 SDK 的启动目录补加载。
+   只有实际接到[内置 Provider 与原线程](src/paseo-native-session.ts)才能判断本次请求走了哪个通道。
+3. [p3 预览](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-codex-候选的通道核验)的许可只覆盖原候选。
+   [正式采用](../../docs/prd/PRD-agent-platform-M1.md#10-模板验收)核对真实新会话中的原生命令和带参 Skill 执行效果。
+   SDK 也使用 `SessionRuntimeDriver`，类名、目录清单或模拟回复均无法证明采用。
+
+## 原生命令与 Skill 的证据
+
+[压缩处理](src/paseo-native-session.ts)区分普通 SDK 和带受控观测的候选。
+[观测入口](src/paseo-session-runtime.ts)按实际候选启用。正式采用要用本次真实请求核对原线程、手动压缩、模型结果和后续回复，
+不能以候选测试或自动压缩代替。
+
+[会话 Driver](src/session-runtime-driver.ts)区分包字节校验、原生接受和实际加载。
+当前 [V2 契约](../contracts/src/pilot/operation-v2.ts)的 `skillLoad.status` 只允许 `LOAD_UNPROVEN`。
+[API](../../apps/platform-api/src/http/conversation-routes.ts)可按协商另给 `skillEvidence`，
+[Web 详情](../../apps/web/src/features/conversation/conversation-screen-details.tsx)仍把实际加载显示为「未核实」。
+即使前两项均已核实、任务成功，也未证明该次调用加载了所选版本。
+[实际加载的证据要求](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#116-skill-hub版本绑定与-worker-装配)仍须满足。
 
 ## Protected Connection MCP compatibility
 
-[Paseo stdio 候选](../../docs/architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)
+[Paseo stdio 候选](../../deploy/runtime/README.md#p3-paseo-stdio-候选入口)
 须通过会话级 `mcpServers` 声明固定入口。OpenCode 选择内置 `opencode`，旧 SDK 自定义
 `agent-infra-opencode` 的 ACP 回执仅适用于原绑定。Host 持有 `StandardMcpClient`，
-每次发送前复核原授权和操作，结果不明时不重发。验收按[实际调用和回读](../../docs/architecture/HLD-agent-runtime-M1.md#1121-paseo-stdio-候选验证)取证。
+每次发送前复核原授权和操作，结果不明时不重发。只有独立获准的调用才按[原始授权和回读](../../docs/prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth)取证。
 
 原有 Codex Native 用动态工具，Claude Native 用进程内 MCP server。下表只列原有 Pi 与
 OpenCode 直连适配。它们仅向原生进程提供短期本地 bearer，Connection token 留在 Host。
@@ -19,7 +40,7 @@ OpenCode 直连适配。它们仅向原生进程提供短期本地 bearer，Conn
 | Pi RPC | `@earendil-works/pi-coding-agent@0.99.0`，commit `4b060d3a98618019adb9985d517516c8e99a2bbe` | 官方 MCP extension 通过 Host-owned loopback bridge 接入，Connection token 不进入 Pi extension 配置 |
 | Generic ACP/OpenCode | OpenCode `1.19.6`，commit `f4e363c8295fa90a03dddc451882fffe8fbce357`；Host ACP SDK `1.4.0`，上游 ACP SDK `0.21.0` | `session/new` 接收 HTTP MCP server，Host-owned loopback bridge 通过显式 `acp-loopback-v1` gate；Connection token 不进入原生进程 |
 
-这些原路径仍须验证固定产物哈希、协议接缝和声明的能力，Pi 的上游限制仍适用。
+维护原路径时核对固定产物哈希、协议接缝和声明的能力，Pi 的上游限制仍适用。
 
 ## Pi RPC 0.99.0
 
@@ -39,11 +60,11 @@ OpenCode 直连适配。它们仅向原生进程提供短期本地 bearer，Conn
 | read/write/edit 文件策略 | [pi-policy.test.ts](src/pi-policy.test.ts) | 3/3 通过；仅验证 read/write/edit 策略判断 |
 | 统一 Host/Grant/Store conformance | [runtime-driver-conformance.test.ts](src/runtime-driver-conformance.test.ts) | 46/46 通过；共享 fixture 覆盖 Pi 与其他 Driver，不代表真实模型或部署授权验收 |
 
-本矩阵只记录固定 Pi 版本与上述测试入口的兼容性。漏洞告警由 GitHub 仓库安全功能维护；标准模板、真实模型、附件、Connection 和生产环境验收仍须按各自的验证入口执行。
+本矩阵保留固定 Pi 版本的原测试记录。合成与离线结果不证明真实模型、附件、Connection 或生产可用。
 
 ## 原生工具
 
-Linux Codex Native 使用 Worker 签配的 `container-boundary` 或经过验证的 `session-executor`。
+Linux Codex Native 的原隔离方式包括 Worker 签配的 `container-boundary`。独立 [`session-executor` 方案已停止](../../docs/adr/0041-propose-credential-free-codex-session-executor.md#状态)。
 `container-boundary` 需要单一 Session 签名才能接收业务 Grant，Agent 级签名用于就绪检查。
 含受保护 Connection 凭据挂载或保留凭据树的卷需要经过验证的独立文件边界，
 Host 不会在同 UID 的 `container-boundary` 中启动 Native Driver。

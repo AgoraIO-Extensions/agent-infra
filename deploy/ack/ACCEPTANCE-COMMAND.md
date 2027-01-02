@@ -1,20 +1,31 @@
 # 交互式验收命令
 
-从受保护派单的 App 工作区执行，传入已选部署根和环境。安装与集群复核使用调用方提供的
-`AGENT_INFRA_KUBECONFIG`。命令在首次目标核对前固定该路径对应的文件，并在每次目标核对及交付 Owner
-前检查同一文件。支持 `p1` 至 `p5` 和 `prod`。
+先核对[目标和验收权限](../../.agents/skills/acceptance/SKILL.md)。本页的[交互式入口](acceptance-command.ts)
+会实际申请 Agent 和发起业务请求。它与[原工作流的 Task 冒烟](TASK-ACCEPTANCE.md)都不能签收
+[1.0 的原生命令与带参 Skill](../../docs/prd/PRD-agent-platform-M1.md#10-模板验收)。
+
+## Codex 与原有验收工具
+
+[1.0 预览](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810)只核 Codex。
+登录后核对本人用途及该 Agent 原申请的默认付费授权。既有 [p3 计划](#p3-四模板付费用途准备与接续)
+仍要求四款，不能为凑齐计划发起其他申请，也不能把普通单款运行当作原计划续办。
+无法保留原申请、原操作和防重证据时，先交原开发处理，不另建一次尝试。
+
+以下为另有授权的**普通交互式验收**用法。部署根和 kubeconfig 均使用已核实的绝对路径。
+命令在首次目标核对前固定配置文件，后续复核同一文件。环境参数支持 `p1` 至 `p5` 和 `prod`，选择不产生授权。
 
 ```bash
-node deploy/ack/acceptance-command.ts --deployment-root "$deployment_root" --env "$environment"
+AGENT_INFRA_STATE_DIR="$HOME/.local/state/agent-infra/records" AGENT_INFRA_KUBECONFIG="$kubeconfig" \
+  node deploy/ack/acceptance-command.ts --deployment-root "$deployment_root" --env "$environment" --templates codex
 ```
 
-默认执行 Codex、Claude、OpenCode 和 Pi。用 `--templates codex,pi` 选择子集，
-用 `--templates none --features files,skills` 单独验文件与 Skill。`--browser` 追加浏览器会话，
-且需要模板旅程。`--keep-agents` 保留本轮 Agent。`--stop-agents` 只停止所选环境中符合原前缀、
-属于当前 Owner 的独有 Agent。`--task-api` 仍由独立 Task 命令运行。
+显式 `--templates codex` 只选一个模板。省略参数会按[解析器](acceptance-inputs.ts)选原有四款。
+`--templates none --features files,skills` 使用独立功能流程，`--browser` 追加浏览器会话且要求有模板。
+`--keep-agents` 保留本轮 Agent。`--stop-agents` 只停止所选环境中符合原前缀、属于当前 Owner 的独有 Agent。
+此入口不接受 `--task-api`。
 
 模板的候选预览与提交共用该申请的幂等键与 Owner Web 会话。管理员按正常 Web 流程审批，命令轮询原申请，
-并在发起会话前核对同一 Agent 已就绪。p3 同时验四个模板与功能时，文件或 Skill 使用同次通过的 Codex Agent。
+并在发起会话前核对同一 Agent 已就绪。原 p3 多款流程中，文件或 Skill 复用同次通过的 Codex Agent。
 申请提交结果未知时，从 Owner 的申请历史核对原操作。具体行为见[模板申请与就绪](ACCEPTANCE-TEMPLATE-AGENT.md)。
 
 p1 固定用受保护 main 派单工作区与通用 chart。p2–p5 和生产在 OIDC 登录或模板浏览器验收需要 Playwright 时，
@@ -29,24 +40,27 @@ p1 固定用受保护 main 派单工作区与通用 chart。p2–p5 和生产在
 读取验收输入前固定部署身份文件。登录与交付 Owner 前复核同一份身份文件、来源与安装目标，
 拒绝读取之后发生的变更。信号取消后等待已发写入和回收结束。
 
-开始验收后将回执写入 `$AGENT_INFRA_STATE_DIR/acceptance/<env>-<time>/receipt.json`，默认状态目录为
-`~/.local/state/agent-infra`。stdout 保留 JSON 和 `receipt:` 路径。结果失败、取消或显式绑定更新时退出 1。
+新建的本机验收按[状态与回执规则](../../docs/agents/development-harness.md#本机状态与回执)选择目录。
+开始验收后按[证据输出](ACCEPTANCE-OUTPUT.md)保存回执，stdout 保留 JSON 和 `receipt:` 路径。结果失败、取消或显式绑定更新时退出 1。
 参数、安装或所选目标复核失败时退出 2 并输出固定错误。结果字段和回收见[运行与回执](ACCEPTANCE-RUN.md)。
 
 ## p3 四模板付费用途准备与接续
 
-同一已绑定 OIDC 员工在 p3 执行 `--prepare-p3-applications`。该命令仅登录及核对输入，
-将四份申请名称、幂等键和确切申请与 Agent ID 固定在状态目录的 `p3-applications/plan.json`。
-计划目录和文件仅本机 Owner 可读写。stdout 只给计划摘要和数量，重读同一计划返回相同摘要。
-发布角色在受保护渠道按计划中的四个 Agent ID 分别核实默认付费用途，员工个人用途单独核实。
-配置交付后，同一员工以 `--use-p3-applications <准备返回的完整摘要>` 接续。两阶段使用同一状态目录、
-同一 `--browser` 与 `--features` 选择，部署安装身份、入口、员工绑定与所交 Key 必须匹配。
-用途配置可正常更新。计划绑定原目录和预先创建的各阶段记录。保留原件至验证结束，
-将计划复制到其他路径或缺少阶段记录时，命令会拒绝接续。
+以下仅用于理解旧版本的参数与回执。它不属于[p3 首装预检](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)。
+[现有命令](acceptance-command.ts)对 `--prepare-p3-applications` 和 `--use-p3-applications`
+都要求同一已绑定 OIDC 员工、完整四款且未指定绑定或停机。二者互斥，不能与单款选择组合。
+[旧计划](acceptance-p3-applications.ts)在 `p3-applications/plan.json` 绑定四份申请名称、幂等键、申请与 Agent ID，
+以及来源、目标和各阶段记录。准备只登录、核输入并写本地计划，输出计划摘要和数量。
 
-接续先以原员工读取原申请，并用原键预览候选以核实当前用途和可用性。首次提交前持久标记已尝试。
-回执丢失时按原申请 ID 只读核对。读不到已尝试的申请时保持未知，等待原记录可核实。
-审批与原 Agent 回读沿用正常 Web 流程，并核对已获批选项和档位。会话、可选浏览器以及文件和 Skill
-验收分别记录首次尝试和成功。
-已有成功标记的步骤在续接回执中以 `resumed` 标示。已完成或结果未知的业务步骤都不会重发。
-该模式保留四个 Agent，并照常撤销临时凭据。
+旧接续使用原计划的完整摘要，核原安装身份、员工、模型授权、原目录及 `--browser`、`--features` 选择。
+申请提交前持久标记尝试，失答后只按原申请 ID 回查。已完成业务步骤记 `resumed`，未决项保留未知，
+不重发。原流程保留 Agent、撤销临时凭据。不能移走、裁剪或补写计划把它改成新的单模板许可。
+
+## 按失败阶段查阅
+
+| 阶段 | 对应接口 |
+| --- | --- |
+| 开始前 | [目标与安装](ACCEPTANCE-TARGET.md)、[配置与输入](ACCEPTANCE-INPUTS.md)、[Owner 绑定](ACCEPTANCE-IDENTITY-BINDING.md) |
+| 登录 | [Owner](ACCEPTANCE-OWNER.md)、[OIDC](OIDC-ACCEPTANCE.md)、[托管桌面](HOSTED-ACCEPTANCE.md)与[值守查看器](ACCEPT-VIEWER.md) |
+| 执行 | [步骤组装](ACCEPTANCE-JOURNEYS.md)、[HTTPS 与 SSE](ACCEPTANCE-HTTP.md)、[会话就绪与回读](ACCEPTANCE-SESSION.md)、[浏览器](ACCEPTANCE-BROWSER-JOURNEYS.md) |
+| 文件与 Skill | [功能验收](ACCEPTANCE-FEATURES.md)、[附件名单](ACCEPTANCE-FEATURE-FILES.md)。名单变化涉及私有配置写入，交原负责人按权限处理。 |

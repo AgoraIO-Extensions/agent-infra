@@ -1,6 +1,10 @@
 # 生产基线一次性确认设计
 
-[#5758](https://github.com/AgoraIO-Extensions/agent-infra/issues/5758) 的 AC-1 设计。适用边界由 [工作流 Spec §10.2](SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)、[§10.3](SPEC-ai-native-development-workflow.md#103-生产部署执行器)、[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#104-模板与自定义镜像升级) 和 [§21.2.1](SPEC-agent-infra-M1-engineering-architecture.md#2121-正式-lane-发布流程) 约束。独立评审后按同一 Issue 交付软件。当前生产继续按既有规则拒绝这组未清的失败。
+[#5758](https://github.com/AgoraIO-Extensions/agent-infra/issues/5758) 针对旧生产链固定历史的一次性确认设计。
+[原执行器约束](SPEC-ai-native-development-workflow.md#103-生产部署执行器)和[历史效果要求](SPEC-agent-infra-M1-engineering-architecture.md#1044-旧生产-apply-的效果与终态)限于原对象。
+另见[基于当前状态的可行性评审](PRODUCTION-BASELINE-FROM-CURRENT-STATE.md)和[离线证据](PRODUCTION-BASELINE-RECOVERY-EVIDENCE-5785.md)。
+
+[旧链暂停期间](SPEC-ai-native-development-workflow.md#部署目标与授权)不执行下列恢复步骤，试点另核现有安装与授权。
 
 ## 固定历史
 
