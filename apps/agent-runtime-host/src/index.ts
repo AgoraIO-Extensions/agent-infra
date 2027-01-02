@@ -104,6 +104,7 @@ import {
 } from "./connection-install-receiver.js";
 import {
 	establishCredentialHolderSessionScopeV1,
+	isSessionLevelScopeV1,
 	protectCredentialHolderProcessV1,
 } from "./credential-holder-protection.js";
 import { openExecutorDrainHostV1 } from "./executor-drain-host.js";
@@ -622,10 +623,9 @@ export async function assembleRuntimeHost(
 		environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE === "session-executor"
 	)
 		runtimeConfigurationInvalid();
-	const sessionScope =
-		binding === "codex" && !paseoSdk
-			? undefined
-			: readSessionScopeAttestationV1(environment, serviceToken);
+	// A Codex SDK scope must never survive a missing or replaced transport
+	// as a Native launch. Native Codex uses its own isolation binding.
+	const sessionScope = readSessionScopeAttestationV1(environment, serviceToken);
 	const openCodeScope =
 		transport === "paseo-sdk-pod" &&
 		environment.AGENT_INFRA_RUNTIME_TEXT_ONLY === "true"
@@ -659,6 +659,21 @@ export async function assembleRuntimeHost(
 			? ("agent-revision" as const)
 			: undefined;
 	if (sdkCodex && !sessionScope && !validationPurpose)
+		runtimeConfigurationInvalid();
+	const pilotCodexSession =
+		sdkCodex &&
+		sessionScope !== undefined &&
+		environment.AGENT_INFRA_RUNTIME_NAMESPACE === "agent-infra";
+	if (
+		pilotCodexSession &&
+		(!archiveReadinessBinding ||
+			archiveReadinessBinding.imageDigest !== environment[providerImageEnv] ||
+			!isSessionLevelScopeV1({
+				kind: "session-scope",
+				agentId: archiveReadinessBinding.agentId,
+				scope: sessionScope,
+			}))
+	)
 		runtimeConfigurationInvalid();
 	// Only Worker-issued, Host-verified Session scope can admit non-dumpable
 	// protection (ADR-0051); an Agent-level or unattested Pod never does.
@@ -712,7 +727,8 @@ export async function assembleRuntimeHost(
 	const sourceCommit = stdioCandidate?.sourceCommit;
 	if (
 		stdioCandidate &&
-		(!paseoSdk ||
+		(pilotCodexSession ||
+			!paseoSdk ||
 			!sessionScope ||
 			stdioCandidate.provider !== runtimeDriverBinding?.template ||
 			!sourceCommit)
@@ -1359,6 +1375,35 @@ export async function assembleRuntimeHost(
 						),
 						...(sdkTemplate === "codex"
 							? {
+									...(pilotCodexSession && {
+										pilotCodexSession: true as const,
+									}),
+									...(pilotCodexSession &&
+										environment.AGENT_INFRA_RUNTIME_INSTALLED_SKILL !==
+											undefined && {
+											workspaceSummary: {
+												read: () =>
+													readCodexInstalledSkillDeployment(
+														environment,
+														messagesConfiguration.configVersion,
+													),
+												authorize: authorizeExternalAction,
+												resolveOriginal: (reference) => {
+													if (!assembledHost) runtimeConfigurationInvalid();
+													return assembledHost.resolveOriginalExecutionBinding(
+														reference,
+													);
+												},
+												awaitAck: (reference, cursor, signal) => {
+													if (!assembledHost) runtimeConfigurationInvalid();
+													return assembledHost.awaitPaseoConnectionEventAck(
+														reference,
+														cursor,
+														signal,
+													);
+												},
+											},
+										}),
 									textOnly:
 										environment.AGENT_INFRA_RUNTIME_TEXT_ONLY === "true",
 									...(sessionScope &&
@@ -1405,11 +1450,12 @@ export async function assembleRuntimeHost(
 			return closingDriver;
 		};
 		await sessionExecutor?.assertCurrent();
-		const signedScope = stdioCandidate
-			? sessionScope
-			: codexIsolationMode === "container-boundary"
-				? environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE
-				: undefined;
+		const signedScope =
+			stdioCandidate || pilotCodexSession
+				? sessionScope
+				: codexIsolationMode === "container-boundary"
+					? environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE
+					: undefined;
 		const matchesRuntimeScope = (claims: {
 			agentId: string;
 			conversationId?: string;

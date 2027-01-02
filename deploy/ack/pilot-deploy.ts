@@ -12,7 +12,7 @@ import {
 } from "./pilot-bootstrap.ts";
 import { backupPilotMigrations, pilotMigrationTargets } from "./pilot-database.ts";
 import { requirePilotDispatch } from "./pilot-dispatch.ts";
-import { checkPilotImages } from "./pilot-images.ts";
+import { checkPilotImages, pilotCodexConfiguration } from "./pilot-images.ts";
 import { pilotDigest } from "./pilot-version.ts";
 import type { PilotRelease } from "./pilot-release.ts";
 
@@ -53,7 +53,8 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 		writeFileSync(valuesFile, text, { mode: 0o600 });
 		const docs = template("--is-upgrade", ...layers);
 		assert(docs.some(item => item.metadata?.annotations?.["helm.sh/hook"] === "test"), "PILOT_SMOKE_MISSING");
-		const { configuration } = JSON.parse(text);
+		const configuration = pilotCodexConfiguration(docs, release, prefix);
+		assert(configuration.configurationRevision === codex.configurationRevision, "PILOT_CODEX_BINDING_INVALID");
 		const records = Object.keys(configuration.api).filter(file => file.startsWith("template-validation-"));
 		if (pending) {
 			assert(!records.length && !Object.hasOwn(configuration.worker, "execution-capacity-profiles.json"), "PILOT_PREVIOUS_ADOPTION");
@@ -66,7 +67,7 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 	const upgrade = () => helm("upgrade", "--install", ...guarded, name, chart, ...layers);
 
 	// Only upgrade the existing release. Database or namespace recovery is a separate operation.
-	render(true);
+	const pending = render(true).bindings;
 	backupPilotMigrations(app, attempt, kubectl);
 
 	console.info("PILOT_UPGRADE_STARTED");
@@ -77,6 +78,8 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 		const started = Date.now();
 		run("node", [join(scripts, "template-preflight.mjs"), ...selection]);
 		const configuration = render(false);
+		assert(configuration.bindings.releaseBindingSha256 === pending.releaseBindingSha256 &&
+			configuration.bindings.workerBindingSha256 === pending.workerBindingSha256, "PILOT_CODEX_BINDING_INVALID");
 		const decode = (data: string) => JSON.parse(Buffer.from(data, "base64").toString("utf8"));
 		const { parseAdoptedTemplateValidationV2 } = await import(pathToFileURL(join(app, "packages/model-catalog/dist/index.mjs")).href);
 		const validation = decode(configuration.api["template-validation-codex.json"]);
@@ -91,6 +94,7 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 		// Publishing the content-addressed API and Worker Secrets rolls the catalog out.
 		upgrade();
 		helm("test", name, ...timeout);
+		return configuration.bindings;
 	} catch (error) {
 		console.error("PILOT_RESTORE_STARTED");
 		helm("rollback", name, previous, "--wait", ...timeout);
@@ -184,7 +188,8 @@ async function runPilot() {
 		console.info("PILOT_INPUT_VERIFIED");
 		clientEnv.AGENT_INFRA_RELAY_KEY_FILE = relayFile;
 		clientEnv.PILOT_REGISTRY = inputs.prefix;
-		await deployPilot({ app, chart, work, attempt, release, run, ...inputs });
+		const bindings = await deployPilot({ app, chart, work, attempt, release, run, ...inputs });
+		console.info("PILOT_CODEX_BINDINGS_VERIFIED", JSON.stringify(bindings));
 	} finally {
 		rmSync(work, { recursive: true, force: true });
 	}

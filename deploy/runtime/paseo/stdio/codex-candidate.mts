@@ -85,6 +85,7 @@ export async function installCodexCandidate(
 	logger: unknown,
 	publish: Parameters<typeof createCodexCompactionObserver>[0],
 	cwd?: string,
+	pilotSkill?: "workspace-summary" | "none",
 ) {
 	const server = new URL("./", import.meta.resolve("@getpaseo/server"));
 	const [{ CodexAppServerAgentClient }, workerProcess] = await Promise.all([
@@ -103,7 +104,7 @@ export async function installCodexCandidate(
 		settings.command.argv[0] !== executable
 	)
 		throw unavailable();
-	const observer = createCodexCompactionObserver(publish, cwd);
+	const observer = createCodexCompactionObserver(publish, cwd, pilotSkill);
 	config.agentClients.codex = new CodexAppServerAgentClient(logger, settings, {
 		appServerProcess: {
 			async resolvePrefix({ runtimeSettings }: { runtimeSettings: unknown }) {

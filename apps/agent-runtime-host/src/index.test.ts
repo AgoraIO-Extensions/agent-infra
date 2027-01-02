@@ -898,6 +898,83 @@ describe("RuntimeHost environment assembly", () => {
 		}
 	});
 
+	it("never routes an SDK Codex Session scope to Native when transport is missing or replaced", async () => {
+		const { values } = await sessionExecutorFixture();
+		values.AGENT_INFRA_RUNTIME_SESSION_SCOPE = "agent-a:conversation-a";
+		values.AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION =
+			sessionScopeAttestationV1(
+				values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN ?? "",
+				"agent-a:conversation-a",
+			);
+		for (const transport of [undefined, "native"]) {
+			const opened = assembleRuntimeHost({
+				...values,
+				AGENT_INFRA_RUNTIME_TRANSPORT: transport,
+			});
+			await expect(opened.then((runtime) => runtime.close())).rejects.toThrow(
+				"RUNTIME_CONFIGURATION_INVALID",
+			);
+		}
+	});
+
+	it("opens the formal Codex SDK Host only for the original Session image and current Worker binding", async () => {
+		const { values } = await sessionExecutorFixture();
+		delete values.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
+		delete values[CODEX_SESSION_EXECUTOR_BINDING_ENV];
+		delete values[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV];
+		const imageDigest = `sha256:${"a".repeat(64)}`;
+		const scope = "agent-a:conversation-a";
+		Object.assign(values, {
+			AGENT_INFRA_RUNTIME_NAMESPACE: "agent-infra",
+			AGENT_INFRA_RUNTIME_SESSION_SCOPE: scope,
+			AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION: sessionScopeAttestationV1(
+				values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN ?? "",
+				scope,
+			),
+			AGENT_INFRA_RUNTIME_TRANSPORT: "paseo-sdk-pod",
+			AGENT_INFRA_RUNTIME_PROVIDER_IMAGE_DIGEST: imageDigest,
+			AGENT_INFRA_RUNTIME_ARCHIVE_READINESS_BINDING: JSON.stringify({
+				agentId: "agent-a",
+				workerId: "worker-a",
+				workloadRevision: 1,
+				fence: 2,
+				imageDigest,
+			}),
+		});
+		runtimeAssemblyMocks.openPaseoRuntime.mockImplementation(
+			actualMessageRuntimes.openPaseoRuntime,
+		);
+		for (const mismatch of [
+			{ AGENT_INFRA_RUNTIME_PROVIDER_IMAGE_DIGEST: `sha256:${"b".repeat(64)}` },
+			{ AGENT_INFRA_RUNTIME_ARCHIVE_READINESS_BINDING: undefined },
+			{ AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION: undefined },
+			{
+				AGENT_INFRA_RUNTIME_SESSION_SCOPE: "other-agent:conversation-a",
+				AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION:
+					sessionScopeAttestationV1(
+						values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN ?? "",
+						"other-agent:conversation-a",
+					),
+			},
+		]) {
+			await expect(
+				assembleRuntimeHost({ ...values, ...mismatch }).then((runtime) =>
+					runtime.close(),
+				),
+			).rejects.toThrow("RUNTIME_CONFIGURATION_INVALID");
+		}
+		const runtime = await assembleRuntimeHost(values);
+		try {
+			expect(runtime.readinessWorkerIdV2).toBe("worker-a");
+			expect(runtime.validationPurpose).toBeUndefined();
+			expect(
+				(await createRuntimeHostApp(runtime).request("/healthz")).status,
+			).toBe(200);
+		} finally {
+			await runtime.close();
+		}
+	});
+
 	it("assembles SDK Codex with ordinary Session scope and no native Driver or executor", async () => {
 		const { values } = await sessionExecutorFixture();
 		delete values.AGENT_INFRA_RUNTIME_ISOLATION_MODE;

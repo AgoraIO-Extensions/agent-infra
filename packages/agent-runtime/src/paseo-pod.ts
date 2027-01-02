@@ -67,6 +67,8 @@ const port = 37651;
 const level = z.enum(["low", "medium", "high", "xhigh", "max"]);
 const requestSchema = z.strictObject({
 	sessionRef: z.uuid(),
+	pilotCodexSession: z.literal(true).optional(),
+	workspaceSummary: z.literal(true).optional(),
 	stdioCandidate: z.literal(true).optional(),
 	paseoFixedSkillSource: PaseoStdioSourceCommitV1Schema.optional(),
 	paseoConnection: z
@@ -109,6 +111,12 @@ export function parsePaseoPodPermit(
 	const permit = requestSchema.parse(raw);
 	if (
 		!permit.levels.includes(permit.effort) ||
+		(permit.pilotCodexSession &&
+			(template !== "codex" ||
+				permit.stdioCandidate ||
+				permit.paseoConnection ||
+				permit.paseoFixedSkillSource)) ||
+		(permit.workspaceSummary && !permit.pilotCodexSession) ||
 		(permit.paseoConnection &&
 			(!permit.stdioCandidate ||
 				permit.browser ||
@@ -247,6 +255,7 @@ export async function selectCodexSkillRoot(
 	home: string,
 	selected: string | undefined,
 	catalog: string,
+	workspaceSummary?: boolean,
 ) {
 	const parent = join(home, ".agents", "skills");
 	const link = join(parent, "agent-infra-deployment");
@@ -258,17 +267,38 @@ export async function selectCodexSkillRoot(
 	const existing = await lstat(link).catch((error: NodeJS.ErrnoException) => {
 		if (error.code !== "ENOENT") throw error;
 	});
-	if (!selected && !existing) return;
+	if (!selected && !existing && workspaceSummary === undefined) return;
 	await directory(join(home, ".agents"));
 	await directory(parent);
 	if (existing) {
 		if (!existing.isSymbolicLink() || !allowed(await readlink(link))) {
-			if (selected) throw failure();
+			if (selected || workspaceSummary !== undefined) throw failure();
 			return;
 		}
 		await rm(link);
 	}
 	if (selected) await symlink(selected, link, "dir");
+	if (workspaceSummary === undefined) return;
+	// The native home survives a daemon restart. Never inherit an expired
+	// package selection or replace a file of unknown origin.
+	const path = join(parent, "workspace-summary");
+	const target = "/opt/codex/agent-infra-skills/workspace-summary";
+	const current = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+		if (error.code !== "ENOENT") throw error;
+	});
+	if (
+		(await readdir(parent)).some(
+			(name) =>
+				name !== "workspace-summary" &&
+				!(selected && name === "agent-infra-deployment"),
+		)
+	)
+		throw failure();
+	if (current) {
+		if (!current.isSymbolicLink() || (await readlink(path)) !== target)
+			throw failure();
+		if (!workspaceSummary) await rm(path);
+	} else if (workspaceSummary) await symlink(target, path, "dir");
 }
 
 export async function codexPodConfig(
@@ -530,6 +560,8 @@ export async function openPiPodDaemon(input: {
 		onPeer(peer: PaseoPodConnectionPeer): void | Promise<void>;
 	};
 	stdioCandidate?: true;
+	pilotCodexSession?: true;
+	workspaceSummary?: true;
 	paseoFixedSkill?: {
 		provider: "codex" | "claude" | "pi" | "opencode";
 		sourceCommit: string;
@@ -558,6 +590,8 @@ export async function openPiPodDaemon(input: {
 	const password = randomBytes(32).toString("base64url");
 	const permit = requestSchema.parse({
 		sessionRef: input.sessionRef,
+		...(input.pilotCodexSession && { pilotCodexSession: true }),
+		...(input.workspaceSummary && { workspaceSummary: true }),
 		...(input.stdioCandidate && { stdioCandidate: true }),
 		...(input.paseoConnection && {
 			paseoConnection: {
@@ -665,7 +699,8 @@ export async function openPiPodDaemon(input: {
 						),
 					}
 				: {}),
-			...(permit.stdioCandidate && input.observeCodexCompaction
+			...((permit.stdioCandidate || permit.pilotCodexSession) &&
+			input.observeCodexCompaction
 				? { codexObservation: openPaseoCodexCompactionChannel(socket) }
 				: {}),
 			...(permit.openCodeWorkspaceRead
@@ -1054,7 +1089,8 @@ export async function runPaseoPodCompanion(
 		let command: readonly string[];
 		let env: Record<string, string>;
 		const observeCodexCompaction =
-			permit.stdioCandidate && template === "codex";
+			(permit.stdioCandidate || permit.pilotCodexSession) &&
+			template === "codex";
 		const fixedSkill = permit.paseoFixedSkillSource
 			? await verifyPaseoFixedSkill(template, permit.paseoFixedSkillSource)
 			: undefined;
@@ -1111,12 +1147,17 @@ export async function runPaseoPodCompanion(
 					: {}),
 			};
 		} else if (template === "codex") {
-			if (permit.stdioCandidate)
+			if (observeCodexCompaction)
 				await verifyCodexPilotInstallation("workspace-summary-v1");
 			const selected = permit.codexSkills
 				? join(piPodPaths.codexSkills, nonce + ".codex-skills")
 				: undefined;
-			await selectCodexSkillRoot(home, selected, piPodPaths.codexSkills);
+			await selectCodexSkillRoot(
+				home,
+				selected,
+				piPodPaths.codexSkills,
+				permit.pilotCodexSession ? Boolean(permit.workspaceSummary) : undefined,
+			);
 			const conflicts = selected
 				? z
 						.array(z.string().regex(/^[a-z0-9][a-z0-9._-]{0,62}$/))
@@ -1351,6 +1392,8 @@ export async function runPaseoPodCompanion(
 			native.child.stdin.write(
 				`${JSON.stringify({
 					provider,
+					...(permit.pilotCodexSession && { pilotCodexSession: true }),
+					...(permit.workspaceSummary && { workspaceSummary: true }),
 					...(permit.stdioCandidate && { stdioCandidate: true }),
 					...(fixedSkill &&
 						template !== "codex" && {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { isRetainedNativeCodexBinding, matchesTemplateDriverProtocol, paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
+import { assertPilotCodexBinding, isRetainedNativeCodexBinding, matchesTemplateDriverProtocol, paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
 import { PaseoStdioCandidateIdentityV1Schema } from "../../packages/contracts/src/runtime/paseo-stdio-candidate.ts";
 import { targetReference } from "../release/image-mirror.ts";
 import { hashRuntimeInputsSecret, privateBytes, runtimeInputsHashAnnotation } from "./private-input.ts";
@@ -407,12 +407,20 @@ export async function runDeployedTemplatePreflightJob(input) {
 	return templatePreflightPassed(job);
 }
 
+export function preparePilotTemplatePreflightJob(input) {
+	const { job, releaseBinding, workerBindings } = input;
+	assert(job.namespace === "agent-infra" && job.templateId === "codex" && !job.paseoStdioCandidate,
+		"PILOT_CODEX_BINDING_INVALID");
+	const bindings = assertPilotCodexBinding(releaseBinding, workerBindings, job.imageDigest, job.imageReference);
+	return { ...prepareDeployedTemplatePreflightJob(input), bindings };
+}
+
 // Only this entry can select the pilot path. Never take an authorization flag
 // from a Job, or let an ordinary deployed/preview caller opt out of reservation.
 export async function runPilotTemplatePreflightJob(file) {
 	const { readPilotCandidate } = await import("./pilot-dispatch.ts");
 	const input = await readPilotCandidate(file);
-	const { job } = prepareDeployedTemplatePreflightJob(input);
+	const { job } = preparePilotTemplatePreflightJob(input);
 	const [preflight, validation] = await Promise.all([
 		loadAppSourceModule(job.worktree, "deploy/ack/template-model-preflight.mjs",
 			["renderTemplatePreflightPod"], "PREFLIGHT_APP_SOURCE_UNSUPPORTED"),

@@ -32,7 +32,10 @@ try {
 	const first = await input.next();
 	if (first.done) throw new Error();
 	const { password, ...binding } = JSON.parse(first.value);
-	if (codexCandidate !== (binding.stdioCandidate === true && binding.provider === "codex"))
+	if (binding.pilotCodexSession && (binding.pilotCodexSession !== true || binding.stdioCandidate || binding.provider !== "codex"))
+		throw new Error();
+	if (binding.workspaceSummary && (!binding.pilotCodexSession || binding.workspaceSummary !== true)) throw new Error();
+	if (codexCandidate !== ((binding.stdioCandidate === true || binding.pilotCodexSession === true) && binding.provider === "codex"))
 		throw new Error();
 	const claudeSkillCandidate = standby && binding.provider === "claude" && binding.fixedSkill !== undefined;
 	if (claudeSkillCandidate) {
@@ -45,7 +48,7 @@ try {
 			binding.fixedSkill?.name !== (piSkillCandidate ? "skill:connection-result" : "connection-result") ||
 			binding.fixedSkill.entryPath !== "/opt/agent-infra-paseo-skills/connection-result/SKILL.md")))
 		throw new Error();
-	if (binding.stdioCandidate === true) {
+	if (binding.stdioCandidate === true || binding.pilotCodexSession === true) {
 		const installed = JSON.parse(await readFile(
 			new URL("./node_modules/@getpaseo/server/package.json", import.meta.url),
 			"utf8",
@@ -76,7 +79,7 @@ try {
 	const observer = codexCandidate && await import("./stdio/codex-candidate.mjs").then(
 		({ installCodexCandidate }) => installCodexCandidate(config, logger, (event) => {
 			process.stdout.write(`${JSON.stringify(event)}\n`);
-		}, binding.workspace),
+		}, binding.workspace, binding.pilotCodexSession ? (binding.workspaceSummary ? "workspace-summary" : "none") : undefined),
 	);
 	const piSkill = piSkillCandidate && await import("./stdio/pi-native-skill.mjs").then(
 		({ installPiCandidate }) => installPiCandidate(config, binding.fixedSkill, logger, publish),
@@ -88,7 +91,7 @@ try {
 		lazyTerminalWorker: true,
 		// Paseo 0.17.4 loads built-ins even with pluginsEnabled disabled. The
 		// OpenCode sandbox gets its sole provider from the Generic ACP override.
-		...(binding.stdioCandidate === true || binding.provider === openCodeProvider
+		...(binding.stdioCandidate === true || binding.pilotCodexSession === true || binding.provider === openCodeProvider
 			? { builtinPlugins: { ids: new Set(), async load() {} } }
 			: {}),
 	});

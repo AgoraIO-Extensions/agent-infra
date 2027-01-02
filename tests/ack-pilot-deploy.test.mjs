@@ -95,6 +95,7 @@ function fixture(t, options = {}) {
 	const migrationReads = [];
 	const revision = options.fresh ? 0 : 9;
 	let adopted;
+	let configuration;
 	const urls = (db, ns = namespace) =>
 		Buffer.from(
 			`postgresql://agent-infra-postgres.${ns}.svc.cluster.local:5432/agent_infra_${db}`,
@@ -143,6 +144,58 @@ function fixture(t, options = {}) {
 						},
 					},
 				];
+				for (const role of ["api", "worker"]) {
+					const name = `agent-infra-${role}`;
+					const data = { ...configuration[role] };
+					if (adopted && role === "worker" && options.staleMount)
+						data["configuration.mjs"] = Buffer.from(
+							Buffer.from(data["configuration.mjs"], "base64")
+								.toString()
+								.replace("paseo-sdk-pod", "native"),
+						).toString("base64");
+					const spec = {
+						containers: [
+							{
+								name: `platform-${role}`,
+								image: `${prefix}/platform-${role}@${digest}`,
+								volumeMounts: [
+									{ name, mountPath: "/app/dist", readOnly: true },
+								],
+								env:
+									role === "api"
+										? [
+												{
+													name: "PLATFORM_API_CONFIGURATION_MODULE",
+													value: "file:///app/dist/configuration.mjs",
+												},
+											]
+										: [
+												{
+													name: "PLATFORM_WORKER_DEPLOYMENT_MODULE",
+													value: "file:///app/dist/deployment.mjs",
+												},
+												{
+													name: "AGENT_INFRA_RUNTIME_IMAGE_REPOSITORY",
+													value: `${prefix}/agent-runtime-host`,
+												},
+												{
+													name: "AGENT_INFRA_RUNTIME_IMAGE_DIGEST",
+													value: digest,
+												},
+											],
+							},
+						],
+						volumes: [{ name, secret: { secretName: name } }],
+					};
+					docs.push(
+						{ kind: "Secret", metadata: { name }, immutable: true, data },
+						{
+							kind: "Deployment",
+							metadata: { name },
+							spec: { template: { spec } },
+						},
+					);
+				}
 				for (const [db, variable, role] of [
 					["platform", "PLATFORM_DATABASE_URL", "platform-api"],
 					[
@@ -260,7 +313,32 @@ function fixture(t, options = {}) {
 					worker["execution-capacity-profiles.json"] = encode({
 						sourceSha: sha,
 					});
-				return JSON.stringify({ configuration: { api, worker } });
+				const binding = {
+					templateId: "codex",
+					driver: "codex",
+					protocol: "openai-responses-v1",
+					imageDigest: digest,
+					...(!options.native && { transport: "paseo-sdk-pod" }),
+				};
+				const template = {
+					templateId: "codex",
+					imageDigest: digest,
+					configurationRevision: codex.configurationRevision,
+					modelBinding: binding,
+				};
+				const selected = {
+					...binding,
+					imageRepository: `${prefix}/agent-runtime-codex`,
+				};
+				api["configuration.mjs"] = Buffer.from(
+					`export const apiInput={templates:[${JSON.stringify(template)}]};`,
+				).toString("base64");
+				worker["configuration.mjs"] = Buffer.from(
+					`const templateModelBindings=${JSON.stringify([selected])};
+export const workloadInput={templateModelBindings};`,
+				).toString("base64");
+				configuration = { api, worker };
+				return JSON.stringify({ configuration });
 			}
 			assert.ok(args[0].endsWith("template-preflight.mjs"));
 			assert.deepEqual(args.slice(1), ["--env", "prod", "--template", "codex"]);
@@ -312,7 +390,13 @@ function fixture(t, options = {}) {
 
 test("pilot backs up both existing prod stores before hooks and publishes only the newly adopted Codex record", async (t) => {
 	const { calls, start } = fixture(t);
-	await start();
+	// Same canonical tuple as sessionSandboxReserveDigestV1, distinct from the image digest.
+	const expected =
+		"660e91b0f4834169625af8e64fa767ec827fcde1fbd9de0edb37c5df38fdf3bf";
+	assert.deepEqual(await start(), {
+		releaseBindingSha256: expected,
+		workerBindingSha256: expected,
+	});
 	assert.deepEqual(calls, [
 		"backup agent_infra_platform",
 		"backup agent_infra_directory",
@@ -321,6 +405,18 @@ test("pilot backs up both existing prod stores before hooks and publishes only t
 		"publish catalog",
 		"test catalog",
 	]);
+});
+
+test("pilot refuses matching native Codex bindings before backup or upgrade", async (t) => {
+	const { calls, start } = fixture(t, { native: true });
+	await assert.rejects(start(), /PILOT_CODEX_BINDING_INVALID/);
+	assert.deepEqual(calls, []);
+});
+
+test("pilot rolls back without publishing if the actual Worker mount diverges from the measured Codex route", async (t) => {
+	const { calls, start } = fixture(t, { current: true, staleMount: true });
+	await assert.rejects(start(), /PILOT_CODEX_BINDING_INVALID/);
+	assert.deepEqual(calls, ["upgrade app", "measure", "rollback"]);
 });
 
 test("missing or unhealthy prod release never starts an install or database bootstrap", async (t) => {

@@ -262,6 +262,65 @@ function fixture(t) {
 	return { file, input };
 }
 
+test("pilot preflight admits only the release Codex SDK pair and renders the same digest with its private companion", async (t) => {
+	const { preparePilotTemplatePreflightJob, renderTemplatePreflightPod } =
+		await import("../deploy/ack/template-model-preflight.mjs");
+	const original = process.env;
+	process.env = { ...original };
+	t.after(() => {
+		process.env = original;
+	});
+	const { input } = fixture(t);
+	const native = { ...input.releaseBinding, transport: undefined };
+	const previous = { ...native, imageDigest: `sha256:${"0".repeat(64)}` };
+	for (const invalid of [
+		{ compute: undefined, releaseBinding: native, workerBindings: [native] },
+		{ workerBindings: [native] },
+		{ releaseBinding: native },
+		{ workerBindings: [previous] },
+		{ workerBindings: [input.releaseBinding, native] },
+		{ workerBindings: [{ ...input.releaseBinding, protocol: "other" }] },
+		{ workerBindings: [{ ...input.releaseBinding, paseoStdioCandidate: {} }] },
+		{
+			job: { ...input.job, imageDigest: previous.imageDigest },
+			workerBindings: [previous, input.releaseBinding],
+		},
+	]) {
+		assert.throws(
+			() => preparePilotTemplatePreflightJob({ ...input, ...invalid }),
+			/PILOT_CODEX_BINDING_INVALID/,
+		);
+	}
+	const { job } = preparePilotTemplatePreflightJob({
+		...input,
+		workerBindings: [previous, input.releaseBinding],
+	});
+	const { pod } = renderTemplatePreflightPod({
+		job,
+		owner: "a1234567",
+		publicKey: "isolated",
+		modelConfig: "{}",
+		serviceToken: "synthetic",
+	});
+	const [host, companion] = pod.spec.containers;
+	assert.deepEqual(
+		pod.spec.containers.map((item) => item.image),
+		[input.job.imageReference, input.job.imageReference],
+	);
+	assert.equal(
+		host.env.find((item) => item.name === "AGENT_INFRA_RUNTIME_TRANSPORT")
+			.value,
+		"paseo-sdk-pod",
+	);
+	assert.equal(
+		companion.env.find((item) => item.name === "AGENT_INFRA_PASEO_PROVIDER")
+			.value,
+		"codex",
+	);
+	assert.ok(companion.command.includes("/opt/paseo/companion.mjs"));
+	assert.ok(!pod.spec.volumes.some((volume) => volume.name === "paseo-stdio"));
+});
+
 test("pilot binds the private job to the prod Codex digest, source and the current runner paths", async (t) => {
 	await authorized(t);
 	const { file, input } = fixture(t);

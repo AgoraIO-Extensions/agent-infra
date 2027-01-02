@@ -652,6 +652,76 @@ it.each(["pi", "codex", "claude", "acp"] as const)(
 	},
 );
 
+it("projects the formal Codex Session identity and rejects preview inputs before creating a Pod", async () => {
+	const namespace = "agent-infra";
+	const digest = `sha256:${"a".repeat(64)}`;
+	const base = sessionSandboxRuntimeInputFixture({
+		...allocation,
+		namespace,
+		imageDigest: digest,
+	});
+	const runtime = {
+		...base,
+		archiveReadinessWorkloadRevision: 1,
+		transport: "paseo-sdk-pod" as const,
+		sessionScopeAttestation: sessionScopeAttestationV1(
+			base.serviceToken,
+			"agent-a:session-a",
+		),
+	};
+	const target = {
+		...allocation,
+		namespace,
+		imageDigest: `registry.example.test/prod/agent-runtime-codex@${digest}`,
+		runtime,
+	};
+	const client = api(namespace);
+	const adapter = createSessionSandboxWorkloadAdapterV1({ client });
+	for (const change of [
+		{ transport: undefined },
+		{ archiveReadinessWorkloadRevision: undefined },
+		{
+			modelConfiguration: JSON.stringify({
+				...JSON.parse(runtime.modelConfiguration),
+				paseoStdioCandidate: {
+					provider: "codex",
+					sha256: "a".repeat(64),
+					validUntil: Date.now() + 60_000,
+					sourceCommit: "b".repeat(40),
+				},
+			}),
+		},
+	]) {
+		await expect(
+			adapter.apply({ ...target, runtime: { ...runtime, ...change } }),
+		).rejects.toMatchObject({ code: "policy" });
+		expect(await client.read("Pod", target.podName)).toBeFalsy();
+	}
+	await adapter.apply(target);
+	const pod = required(await client.read<V1Pod>("Pod", target.podName));
+	const host = required(pod.spec?.containers[0]);
+	expect(host.env).toContainEqual({
+		name: "AGENT_INFRA_RUNTIME_NAMESPACE",
+		valueFrom: {
+			fieldRef: { apiVersion: "v1", fieldPath: "metadata.namespace" },
+		},
+	});
+	expect(host.env).toContainEqual({
+		name: "AGENT_INFRA_RUNTIME_PROVIDER_IMAGE_DIGEST",
+		value: digest,
+	});
+	expect(pod.spec?.containers.map(({ image }) => image)).toEqual([
+		target.imageDigest,
+		target.imageDigest,
+	]);
+	expect(pod.spec?.containers[1]?.env).toEqual([
+		{ name: "AGENT_INFRA_PASEO_PROVIDER", value: "codex" },
+	]);
+	expect(
+		pod.spec?.volumes?.some((volume) => volume.name === "paseo-stdio"),
+	).toBe(false);
+});
+
 it("isolates the SDK Codex companion from Host Secrets and native executor bindings", async () => {
 	const serviceToken = required(allocation.runtime).serviceToken;
 	const target: PvcSessionSandboxAllocation = {

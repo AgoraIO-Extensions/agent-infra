@@ -7,7 +7,7 @@ import {
 	servePaseoConnection,
 } from "./paseo-connection-tool.js";
 import { openPaseoConnectionTurn } from "./paseo-connection-turn.js";
-import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
+import type { PaseoSessionSkill } from "./paseo-fixed-skill-invocation.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import {
 	openPiPodDaemon,
@@ -98,18 +98,23 @@ export function openPaseoSessionDriver(
 	template: ProviderTemplate,
 	profile: PaseoDriverProfile,
 	stdioCandidate?: { validUntil: number; sourceCommit?: string },
-	paseoFixedSkill?: PaseoFixedSkillInstallation,
+	paseoFixedSkill?: PaseoSessionSkill,
 	configuredConnection?: PaseoSessionConnection,
 ) {
 	const {
 		prepareSession,
+		pilotCodexSession,
 		openOriginalNativeSession,
 		retireOriginalNativeSession,
 		...options
 	} = profile;
 	if (
+		(pilotCodexSession && (template !== "codex" || stdioCandidate)) ||
 		(paseoFixedSkill &&
-			(!stdioCandidate || paseoFixedSkill.template !== template)) ||
+			(paseoFixedSkill.template !== template ||
+				("revalidate" in paseoFixedSkill
+					? !pilotCodexSession
+					: !stdioCandidate))) ||
 		(configuredConnection && !stdioCandidate?.sourceCommit)
 	)
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
@@ -124,6 +129,7 @@ export function openPaseoSessionDriver(
 		workspaceRoot: piPodPaths.workspaces,
 		paseoCommandDiscovery: true,
 		paseoStdioCandidate: stdioCandidate !== undefined,
+		pilotCodexSession,
 		paseoFixedSkill,
 		// The companion binds the SDK process tree to the Host connection.
 		retireSession: retireOriginalNativeSession ?? (async () => {}),
@@ -303,6 +309,7 @@ export function openPaseoSessionDriver(
 				});
 				daemon = await openPiPodDaemon({
 					...prepared.permit,
+					pilotCodexSession,
 					...(paseoConnection &&
 						connectionTool &&
 						connectionTurn &&
@@ -339,20 +346,26 @@ export function openPaseoSessionDriver(
 							},
 						}),
 					...(stdioCandidate && { stdioCandidate: true }),
-					...(stdioCandidate &&
+					...((stdioCandidate || pilotCodexSession) &&
 						template === "codex" && { observeCodexCompaction: true }),
-					...(paseoFixedSkill && {
-						paseoFixedSkill: {
-							provider: template,
-							sourceCommit: paseoFixedSkill.sourceRevision,
-						},
-					}),
+					...(paseoFixedSkill &&
+						"revalidate" in paseoFixedSkill && { workspaceSummary: true }),
+					...(stdioCandidate &&
+						paseoFixedSkill && {
+							paseoFixedSkill: {
+								provider: template,
+								sourceCommit: paseoFixedSkill.sourceRevision,
+							},
+						}),
 					sessionRef: session.runtimeSessionRef,
 					effort: session.selection.reasoningLevel,
 				});
+				if (pilotCodexSession && !daemon.codexObservation)
+					throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 				const { PaseoTransport } = await import("./paseo-transport.js");
 				transport = new PaseoTransport({
 					template,
+					pilotCodexSession,
 					stdioCandidate,
 					paseoConnection: daemon.paseoConnection,
 					model: prepared.model,

@@ -60,6 +60,7 @@ import type {
 	RuntimeNativeSkillBindingRequestV1,
 	RuntimeNativeSkillCommandV1,
 	RuntimeOperationFactInputV1,
+	RuntimeOriginalEvidenceBinding,
 } from "./driver.js";
 import {
 	driverRequestDigest as digest,
@@ -85,12 +86,13 @@ import {
 } from "./native-metadata-projection.js";
 import type { PaseoCodexCompactBinding } from "./paseo-codex-compaction.js";
 import type { openPaseoConnectionTurn } from "./paseo-connection-turn.js";
-import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
 import { verifyPaseoFixedSkill } from "./paseo-fixed-skill.js";
 import {
 	nativePaseoSkillName,
 	type PaseoFixedSkillInvocation,
+	type PaseoSessionSkill,
 	projectPaseoFixedSkill,
+	validPaseoSkillParameter,
 } from "./paseo-fixed-skill-invocation.js";
 import { PiCompanionNotReady } from "./paseo-pod.js";
 import {
@@ -182,6 +184,7 @@ export interface SessionRuntimeModelOption {
 export interface SessionRuntimeDriverOptions {
 	readonly paseoCommandDiscovery?: boolean;
 	readonly paseoStdioCandidate?: boolean;
+	readonly pilotCodexSession?: true;
 	readonly openCodeReviewVersion?: string;
 	/** Shared workspace mount in dedicated Pi Pods. Driver journals stay in path. */
 	readonly workspaceRoot?: string;
@@ -227,7 +230,7 @@ export interface SessionRuntimeDriverOptions {
 	readonly skillDirectory?: RuntimeFilesystemSkillDirectoryV1;
 	/** Native prompt expansion supplied by the pinned Driver adapter (Pi only for now). */
 	readonly nativeSkillPrompt?: (name: string, parameters: string) => string;
-	readonly paseoFixedSkill?: PaseoFixedSkillInstallation;
+	readonly paseoFixedSkill?: PaseoSessionSkill;
 	/** Fixed provenance version for the native command directory. */
 	readonly nativeCommandSourceVersion?: string;
 	readonly cursorPrefix: string;
@@ -251,6 +254,11 @@ export interface NativeSessionOptions {
 	};
 	/** An explicit Skill selection created by the Host under the original Invocation. */
 	readonly paseoCodexSkill?: {
+		readonly workspaceSummary?: {
+			readonly original: RuntimeOriginalEvidenceBinding;
+			assertCurrent(): void;
+			revalidate(): Promise<void>;
+		};
 		readonly selection: import("./paseo-codex-compaction.js").PaseoCodexSkillSelection;
 		readonly authority: RuntimeNativeInvocationAuthorityV1;
 		readonly recordNativeAcceptance: (
@@ -773,7 +781,13 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						value.kind === action.kind,
 				)
 				.at(-1);
-			if (!fact || (fact.phase !== "intent" && fact.phase !== "started"))
+			if (
+				!fact ||
+				(fact.phase !== "intent" && fact.phase !== "started") ||
+				(this.options.pilotCodexSession &&
+					action.kind === "tool" &&
+					(fact.kind !== "tool" || action.toolId !== fact.toolId))
+			)
 				runtimeAuthorizationDenied();
 		} else if (action.kind === "tool") {
 			runtimeAuthorizationDenied();
@@ -782,7 +796,11 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 
 	createNativeSkillCommand(command: RuntimeNativeSkillCommandV1) {
 		const fixed = this.options.paseoFixedSkill;
-		if (this.options.paseoStdioCandidate && !fixed) nativeSkillUnsupported();
+		if (
+			(this.options.paseoStdioCandidate || this.options.pilotCodexSession) &&
+			!fixed
+		)
+			nativeSkillUnsupported();
 		this.handles
 			.get(command.nativeSessionRef)
 			?.native.assertUnambiguousSkill?.(command.capabilityName);
@@ -811,8 +829,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			nativeSkillUnsupported();
 		if (
 			fixed &&
-			((command.parameters !== "format=brief" &&
-				command.parameters !== "format=bullets") ||
+			(!validPaseoSkillParameter(fixed, command.parameters) ||
 				createHash("sha256").update(command.parameters).digest("hex") !==
 					command.parametersDigest ||
 				entry.packageDigest !== command.packageDigest ||
@@ -858,7 +875,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	}
 
 	resolveNativeSkillBinding(input: RuntimeNativeSkillBindingRequestV1) {
-		if (this.options.paseoStdioCandidate) {
+		if (this.options.paseoStdioCandidate || this.options.pilotCodexSession) {
 			const fixed = this.options.paseoFixedSkill;
 			if (
 				!fixed ||
@@ -1987,7 +2004,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		).parse(value);
 		if (this.closed) unavailable();
 		const candidateSkill =
-			this.options.paseoStdioCandidate &&
+			(this.options.paseoStdioCandidate || this.options.pilotCodexSession) &&
 			command.kind === "submit-turn" &&
 			command.nativeSkill !== undefined;
 		const binding = await this.binding(command, !candidateSkill);
@@ -2292,9 +2309,13 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		const nativeSkill =
 			command.kind === "submit-turn" ? command.nativeSkill : undefined;
 		let fixedParameter: PaseoFixedSkillInvocation["parameter"] | undefined;
+		let workspaceSummary: NonNullable<
+			NativeSessionOptions["paseoCodexSkill"]
+		>["workspaceSummary"];
 		if (fixedSkill && skillAuthority) {
 			if (browser) nativeSkillUnsupported();
-			const source = skillAuthority.assertCurrent().scope;
+			const original = skillAuthority.assertCurrent();
+			const source = original.scope;
 			const projection = projectPaseoFixedSkill(
 				fixedSkill,
 				ref,
@@ -2316,20 +2337,24 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				nativeSkill.packageDigest !== fixedSkill.packageSha256 ||
 				nativeSkill.manifestDigest !== fixedSkill.manifestSha256 ||
 				commandInput.attachments.length ||
-				!("text" in commandInput)
+				!("text" in commandInput) ||
+				typeof commandInput.text !== "string"
 			)
 				nativeSkillUnsupported();
-			if (
-				commandInput.text ===
-				`/${nativePaseoSkillName(fixedSkill)} format=brief`
-			)
-				fixedParameter = "format=brief";
-			else if (
-				commandInput.text ===
-				`/${nativePaseoSkillName(fixedSkill)} format=bullets`
-			)
-				fixedParameter = "format=bullets";
-			else nativeSkillUnsupported();
+			const prefix = `/${nativePaseoSkillName(fixedSkill)} `;
+			if (!commandInput.text.startsWith(prefix)) nativeSkillUnsupported();
+			fixedParameter = commandInput.text.slice(prefix.length);
+			if (!validPaseoSkillParameter(fixedSkill, fixedParameter))
+				nativeSkillUnsupported();
+			if ("revalidate" in fixedSkill) {
+				if (original.principal.kind !== "user") nativeSkillUnsupported();
+				await fixedSkill.revalidate();
+				workspaceSummary = {
+					original: structuredClone(original),
+					assertCurrent: () => skillAuthority.assertOperationCurrent(),
+					revalidate: fixedSkill.revalidate,
+				};
+			}
 			await skillAuthority.revalidate();
 		}
 		if (
@@ -2673,6 +2698,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				...(paseoSkillInvocation?.provider === "codex" && fixedSkill
 					? {
 							paseoCodexSkill: {
+								workspaceSummary,
 								authority: paseoSkillInvocation.authority,
 								selection: {
 									name: paseoSkillInvocation.name,
@@ -3118,7 +3144,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		let revalidationFailure: { readonly error: unknown } | undefined;
 		try {
 			const nativeCheckpoint = await native.checkpoint?.();
-			if (skillEvidence && fixedSkill && skillAuthority) {
+			if (fixedSkill && "revalidate" in fixedSkill && skillAuthority) {
+				await fixedSkill.revalidate();
+				await skillAuthority.revalidate();
+			} else if (skillEvidence && fixedSkill && skillAuthority) {
 				const verified = await verifyPaseoFixedSkill(
 					fixedSkill.template,
 					fixedSkill.sourceRevision,
@@ -3831,7 +3860,8 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					unavailable();
 				const stoppedCodexCandidate =
 					status === "cancelled" &&
-					this.options.paseoStdioCandidate &&
+					(this.options.paseoStdioCandidate ||
+						this.options.pilotCodexSession) &&
 					this.options.cursorPrefix === "codex" &&
 					(turn.codexCompaction !== undefined ||
 						turn.paseoSkill?.acceptance !== undefined);
@@ -4129,9 +4159,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			});
 		}
 		if (selector === "skills") {
-			if (this.options.paseoStdioCandidate) {
+			if (this.options.paseoStdioCandidate || this.options.pilotCodexSession) {
 				const skill = this.options.paseoFixedSkill;
 				if (!skill) nativeMetadataUnsupported();
+				if ("revalidate" in skill) await skill.revalidate();
 				const native = await this.discoverNativeCommands({
 					...nativeRead,
 					requireFixedSkillSource: true,

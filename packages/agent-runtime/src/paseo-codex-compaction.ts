@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Socket } from "node:net";
 import { z } from "zod";
+import { isCodexWorkspaceReadPath } from "./codex-workspace-read-tool.js";
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
 const nativeTurnFields = {
@@ -20,9 +21,17 @@ const skillSourceSchema = z.strictObject({
 	name: identifier,
 	path: z.string().max(192),
 });
-const skillSelectionSchema = skillSourceSchema.extend({
-	parameter: z.enum(["format=brief", "format=bullets"]),
-});
+const skillSelectionSchema = skillSourceSchema
+	.extend({
+		parameter: z.string(),
+	})
+	.refine(({ name, path, parameter }) =>
+		name === "workspace-summary"
+			? path === "/opt/codex/agent-infra-skills/workspace-summary/SKILL.md" &&
+				isCodexWorkspaceReadPath(parameter) &&
+				Buffer.byteLength(JSON.stringify(parameter)) <= 192
+			: parameter === "format=brief" || parameter === "format=bullets",
+	);
 export type PaseoCodexSkillSource = z.infer<typeof skillSourceSchema>;
 export type PaseoCodexSkillSelection = z.infer<typeof skillSelectionSchema>;
 
