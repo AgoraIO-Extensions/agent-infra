@@ -246,6 +246,68 @@ const successorSecret = `sh.helm.release.v1.${release}.v30`;
 const deploymentRevision = "deployment.kubernetes.io/revision";
 const exchangeEgress = "PLATFORM_WORKER_FILE_EXCHANGE_EGRESS";
 
+// Linux cutime + cstime (fields 16 and 17) count CPU ticks of reaped children
+// across the process, including any descendants they waited for. Keep raw ticks.
+function reapedTicks() {
+	if (process.platform !== "linux") return;
+	try {
+		const stat = readFileSync("/proc/self/stat", "utf8");
+		const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+		return Number(fields[13]) + Number(fields[14]);
+	} catch {
+		// Missing process accounting must not change the test outcome.
+	}
+}
+
+function recoveryTiming(sample) {
+	let phase;
+	function end() {
+		if (!phase) return;
+		const now = performance.now();
+		const cpu = process.cpuUsage(phase.cpu);
+		const ticks = reapedTicks() - phase.ticks;
+		console.error(
+			`${phase.label} end atMs=${now.toFixed(1)} calls=${phase.calls}`,
+			`syncMs=${phase.syncMs.toFixed(1)} parentCpuUs=${cpu.user + cpu.system}`,
+			`reapedTicks=${Number.isSafeInteger(ticks) && ticks >= 0 ? ticks : "na"}`,
+		);
+		phase = undefined;
+	}
+
+	// One pair per contiguous review batch or native preflight. The synchronous
+	// call includes startup and execution. Its return or throw is not a verdict.
+	function measure(file, args, invoke) {
+		const review =
+			file === "kubectl" &&
+			args[5] === "create" &&
+			args[6] === "--raw" &&
+			(args[7] === "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews" ||
+				args[7] === "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews");
+		if (!review) end();
+		if (!review && file !== process.execPath) return invoke();
+		if (!phase) {
+			const label = `[recovery-timing] sample=${sample} ${review ? "reviews" : "preflight"}`;
+			console.error(`${label} begin atMs=${performance.now().toFixed(1)}`);
+			phase = {
+				label,
+				calls: 0,
+				syncMs: 0,
+				cpu: process.cpuUsage(),
+				ticks: reapedTicks(),
+			};
+		}
+		const start = performance.now();
+		try {
+			return invoke();
+		} finally {
+			phase.syncMs += performance.now() - start;
+			phase.calls++;
+			if (!review) end();
+		}
+	}
+	return { measure, end };
+}
+
 function maintenanceFixture(
 	t,
 	{
@@ -565,11 +627,13 @@ function maintenanceFixture(
 	const admittedDryRuns = new Set();
 	const runNative = (stage, file, args, options, denialProbe = false) => {
 		try {
-			return execFileSync(file, args, {
-				...options,
-				encoding: "utf8",
-				stdio: options.stdio ?? ["pipe", "pipe", "pipe"],
-			});
+			return recoveryWindow.timing.measure(file, args, () =>
+				execFileSync(file, args, {
+					...options,
+					encoding: "utf8",
+					stdio: options.stdio ?? ["pipe", "pipe", "pipe"],
+				}),
+			);
 		} catch (error) {
 			// These deliberate dry-run denials prove the fixture's admission boundary.
 			if (
@@ -1763,6 +1827,7 @@ const preflightFailures = {
 	},
 };
 describe("protected recovery qualification", () => {
+	let sample = 0;
 	for (const mode of [
 		...Object.keys(preflightFailures),
 		...Object.keys(cleanupScenarios),
@@ -1906,6 +1971,7 @@ describe("protected recovery qualification", () => {
 		mode,
 		{ later = false, fourth, expiredFourth = false, mirror = false } = {},
 	) {
+		const timing = recoveryTiming(++sample);
 		if (
 			spawnSync("kubectl", ["version", "--client"], { stdio: "ignore" })
 				.status !== 0
@@ -2161,6 +2227,7 @@ describe("protected recovery qualification", () => {
 			t.mock.method(Date, "now", () => clock ?? actualNow());
 		const preflightFailure = preflightFailures[mode];
 		const recoveryWindow = {
+			timing,
 			forwardPort,
 			scope,
 			mode,
@@ -2236,6 +2303,8 @@ describe("protected recovery qualification", () => {
 			);
 		}
 		const result = await fixture.start();
+		// A denied review may be the last native call.
+		timing.end();
 		const snapshot = async () => {
 			try {
 				const response = await fetch(recoveryWindow.url + "/_fixture", {
