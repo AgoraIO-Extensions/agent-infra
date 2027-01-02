@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
-import { types } from "node:util";
+import { isDeepStrictEqual, types } from "node:util";
 import {
 	type NativeInvocationProjectionV1,
 	NativeInvocationProjectionV1Schema,
@@ -43,6 +43,7 @@ import {
 } from "./execution-failure-facts.js";
 import { platformDatabaseUrlFromEnvironment } from "./migrate.js";
 import postgres from "./observed-postgres.js";
+import { readPaseoStdioSessionBindingV1 } from "./preview-candidate-admission.js";
 import {
 	conversationSandboxReadBindingSql,
 	readSessionSandboxRuntimeState,
@@ -1150,6 +1151,68 @@ async function readExecutions(
 		order by e.created_at, e.execution_id
 	`);
 	return rows.map(execution);
+}
+
+/** Only project private facts from the original admission. A journal may survive a restore. */
+async function readSkillEvidence(
+	transaction: postgres.TransactionSql,
+	scope: ConversationQueryScopeV1,
+	execution: ConversationQueryExecutionV1,
+): Promise<SkillEvidenceProjectionV1 | undefined> {
+	const { agentId, conversationId, executionId } = execution;
+	if (!agentId || execution.nativeInvocation?.kind !== "skill") return;
+	const [row] = await transaction<{ skill_evidence: unknown }[]>`
+		select e.skill_evidence from platform.conversation_executions e
+		join platform.outbox_items o on o.id = 'conversation:native-capability:' || e.execution_id
+			and o.operation = 'conversation.native-capability.invoke.v1'
+			and o.payload->>'capabilityId' = e.skill_evidence #>> '{bytes,payload,capabilityId}'
+			and o.payload->>'directoryRevision' = e.skill_evidence #>> '{bytes,payload,directoryRevision}'
+			and o.payload->>'parametersDigest' = e.skill_evidence #>> '{bytes,payload,parametersDigest}'
+		join platform.task_authorization_records t on t.execution_id = e.execution_id and t.revoked_at is null
+			and t.boundary #>> '{principal,id}' = e.actor_id
+			and t.boundary #>> '{principal,kind}' = 'user'
+			and t.boundary->>'agentId' = e.agent_id and t.boundary->>'channelId' = e.channel_id
+			and t.boundary->>'agentAuthorizationRevision' = e.authorization_revision
+		where e.conversation_id = ${conversationId} and e.execution_id = ${executionId}
+			and e.runtime_submit_protocol = 'v4' and e.channel_id = 'web' and e.principal_type = 'user'
+			and e.actor_id = ${scope.actorId} and e.channel_id = ${scope.channelId}
+			and e.principal_type = ${scope.principal?.kind ?? "user"}
+			and not exists (select 1 from platform.platform_user_disables d where d.user_id=e.actor_id)
+	`;
+	const journal = RuntimeSkillEvidenceJournalV1Schema.safeParse(
+		row?.skill_evidence,
+	);
+	if (!journal.success) return;
+	const { bytes, native } = journal.data;
+	const { fact, ...binding } = bytes.payload;
+	if (
+		bytes.executionId !== executionId ||
+		fact !== "bytes_verified" ||
+		binding.version !== execution.nativeInvocation.version
+	)
+		return;
+	// The optional receipt cannot make an independently authorized result unreadable.
+	const original = await readPaseoStdioSessionBindingV1(
+		transaction,
+		conversationId,
+		agentId,
+	).catch(() => undefined);
+	if (
+		original?.provider !== binding.provider ||
+		original.sourceCommit !== binding.sourceCommit
+	)
+		return;
+	const accepted =
+		native?.executionId === executionId &&
+		native.adapterEventKey !== bytes.adapterEventKey &&
+		native.cursor !== bytes.cursor &&
+		isDeepStrictEqual(native.payload, { ...binding, fact: "native_accepted" });
+	return {
+		byteVerification: { status: "verified" },
+		nativeAcceptance: accepted
+			? { status: "verified" }
+			: { status: "unverified", reason: "NATIVE_ACCEPTANCE_UNCONFIRMED" },
+	};
 }
 
 async function readEvents(
@@ -2811,34 +2874,15 @@ export class PostgresConversationQueryV1 {
 					readEvents(transaction, conversationId, { executionId }),
 				]);
 				if (!executionItem) return undefined;
-				if (executionItem.nativeInvocation?.kind !== "skill")
-					return { execution: executionItem, events };
-				const [row] = await transaction<{ skill_evidence: unknown }[]>`
-					select e.skill_evidence from platform.conversation_executions e
-					where e.conversation_id = ${conversationId} and e.execution_id = ${executionId}
-						and e.actor_id = ${readScope.actorId} and e.channel_id = ${readScope.channelId}
-						and e.principal_type = ${readScope.principal?.kind ?? "user"}
-						and not exists (select 1 from platform.platform_user_disables d where d.user_id=e.actor_id)
-						and not exists (select 1 from platform.task_authorization_records t
-							where t.execution_id=e.execution_id and t.revoked_at is not null)
-				`;
-				const evidence = RuntimeSkillEvidenceJournalV1Schema.safeParse(
-					row?.skill_evidence,
+				const skillEvidence = await readSkillEvidence(
+					transaction,
+					readScope,
+					executionItem,
 				);
 				return {
 					execution: executionItem,
 					events,
-					...(evidence.success && {
-						skillEvidence: {
-							byteVerification: { status: "verified" as const },
-							nativeAcceptance: evidence.data.native
-								? { status: "verified" as const }
-								: {
-										status: "unverified" as const,
-										reason: "NATIVE_ACCEPTANCE_UNCONFIRMED" as const,
-									},
-						},
-					}),
+					...(skillEvidence && { skillEvidence }),
 				};
 			});
 		} catch (error) {
